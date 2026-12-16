@@ -15,7 +15,7 @@ release: ## 编译 release 版（产出 target/release/typst-writer）
 	cargo build --release -p tw-app
 
 run: ## 启动应用（可带文档：make run ARGS=path/to/doc.typ）
-	cargo run -q -p tw-app -- $(ARGS)
+	cargo run -q -p tw-app --bin typst-writer -- $(ARGS)
 
 check: ## 快速类型检查（不产物）
 	cargo check --workspace

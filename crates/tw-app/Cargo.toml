@@ -1,6 +1,7 @@
 [package]
 name = "tw-app"
 description = "GPUI application shell for typst-writer"
+default-run = "typst-writer"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

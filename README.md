@@ -42,7 +42,7 @@ cargo build --release -p tw-app
 ## 快速开始
 
 ```sh
-cargo run -p tw-app
+cargo run -p tw-app --bin typst-writer
 ```
 
 ## 开发
