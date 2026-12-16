@@ -1,32 +1,19 @@
-//! Right pane: live preview (rendered pages) or symbol palette, depending
-//! on the active tab. Also implements the click-to-source jump.
+//! Preview pane, symbol drawer, and click-to-source jump.
 
 use std::sync::{Arc, Mutex};
 
 use gpui::{
-    Bounds, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels,
+    Bounds, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels, Role,
     StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, canvas, div,
     prelude::FluentBuilder as _, px, rems,
 };
 use gpui_component::{ActiveTheme, input::Input};
 use tw_symbols::Category;
 
-use crate::settings::RightTab;
-use crate::workspace::WorkspaceView;
+use crate::workspace::{PANE_HEADER_HEIGHT, WorkspaceView, ZoomTarget, zoom_control};
 
 impl WorkspaceView {
-    pub(crate) fn render_right_pane(
-        &mut self,
-        window: &mut Window,
-        cx: &mut gpui::Context<Self>,
-    ) -> gpui::Div {
-        match self.settings.right_tab {
-            RightTab::Preview => self.render_preview_pane(window, cx),
-            RightTab::Symbols => self.render_symbols_pane(window, cx),
-        }
-    }
-
-    fn render_preview_pane(
+    pub(crate) fn render_preview_pane(
         &mut self,
         _window: &mut Window,
         cx: &mut gpui::Context<Self>,
@@ -44,6 +31,7 @@ impl WorkspaceView {
 
         div()
             .size_full()
+            .debug_selector(|| "preview-pane".into())
             .flex()
             .flex_col()
             .bg(theme.muted)
@@ -53,18 +41,58 @@ impl WorkspaceView {
                     .items_center()
                     .gap_2()
                     .px_3()
-                    .h(px(30.))
+                    .h(px(PANE_HEADER_HEIGHT))
                     .bg(theme.background)
                     .border_b_1()
                     .border_color(theme.border)
                     .text_size(rems(0.75))
                     .text_color(theme.muted_foreground)
-                    .child(gpui::SharedString::from(status))
-                    .child(gpui::div().flex_1())
-                    .child(gpui::SharedString::from(format!(
-                        "缩放 {:.0}%",
-                        self.settings.zoom * 100.0
-                    ))),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(gpui::SharedString::from(status)),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child("缩放")
+                            .child(zoom_control(
+                                "preview-zoom-out",
+                                "-",
+                                "缩小渲染区",
+                                self.settings.zoom > crate::settings::MIN_ZOOM,
+                                ZoomTarget::Preview,
+                                -crate::settings::ZOOM_STEP,
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .id("preview-zoom-label")
+                                    .role(Role::Label)
+                                    .aria_label(gpui::SharedString::from(format!(
+                                        "渲染区缩放 {:.0}%",
+                                        self.settings.zoom * 100.0
+                                    )))
+                                    .child(gpui::SharedString::from(format!(
+                                        "{:.0}%",
+                                        self.settings.zoom * 100.0
+                                    ))),
+                            )
+                            .child(zoom_control(
+                                "preview-zoom-in",
+                                "+",
+                                "放大渲染区",
+                                self.settings.zoom < crate::settings::MAX_ZOOM,
+                                ZoomTarget::Preview,
+                                crate::settings::ZOOM_STEP,
+                                cx,
+                            )),
+                    ),
             )
             .child(
                 // Plain scrollable list. Page display sizes are computed
@@ -138,6 +166,7 @@ impl WorkspaceView {
             items.push(
                 div()
                     .id(gpui::ElementId::Name(format!("page-{i}").into()))
+                    .debug_selector(move || format!("page-{i}"))
                     .w(display_w)
                     .h(display_h)
                     .child(
@@ -191,11 +220,11 @@ impl WorkspaceView {
         items
     }
 
-    fn render_symbols_pane(
+    pub(crate) fn render_symbols_drawer(
         &mut self,
         _window: &mut Window,
         cx: &mut gpui::Context<Self>,
-    ) -> gpui::Div {
+    ) -> impl IntoElement {
         let theme = cx.theme().clone();
         let query = self.symbol_query.read(cx).value().trim().to_string();
         let favorites: Vec<usize> = self
@@ -212,10 +241,56 @@ impl WorkspaceView {
             .collect();
 
         div()
-            .size_full()
+            .id("symbols-drawer")
+            .debug_selector(|| "symbols-drawer".into())
+            .role(Role::Complementary)
+            .aria_label("符号面板")
+            .occlude()
+            .absolute()
+            .top(px(PANE_HEADER_HEIGHT))
+            .right_0()
+            .bottom_0()
+            .w_full()
+            .max_w(px(360.))
             .flex()
             .flex_col()
             .bg(theme.background)
+            .border_l_1()
+            .border_color(theme.border)
+            .shadow_lg()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .h(px(34.))
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .text_size(rems(0.8))
+                    .text_color(theme.foreground)
+                    .child(div().flex_1().child("符号面板"))
+                    .child(
+                        div()
+                            .id("symbols-close")
+                            .debug_selector(|| "symbols-close".into())
+                            .role(Role::Button)
+                            .aria_label("关闭符号面板")
+                            .cursor_pointer()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .text_color(theme.muted_foreground)
+                            .hover(|style| style.bg(theme.secondary_hover))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.set_symbols_visible(false, cx);
+                                }),
+                            )
+                            .child("关闭"),
+                    ),
+            )
             .child(
                 div()
                     .px_3()

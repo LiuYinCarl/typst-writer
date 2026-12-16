@@ -4,6 +4,13 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+/// Minimum supported content zoom for both the source editor and preview.
+pub const MIN_ZOOM: f32 = 0.25;
+/// Maximum supported content zoom for both the source editor and preview.
+pub const MAX_ZOOM: f32 = 4.0;
+/// Increment applied by the pane zoom controls.
+pub const ZOOM_STEP: f32 = 0.1;
+
 /// Which side the preview pane occupies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PreviewSide {
@@ -13,32 +20,28 @@ pub enum PreviewSide {
     Left,
 }
 
-/// What the non-editor pane shows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RightTab {
-    /// Live rendered pages.
-    Preview,
-    /// Symbol palette.
-    Symbols,
-}
-
 /// User settings persisted across runs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Settings {
     pub preview_side: PreviewSide,
-    pub right_tab: RightTab,
     pub diagnostics_visible: bool,
     /// Preview zoom multiplier applied on top of fit-width.
     pub zoom: f32,
+    /// Source editor font-size multiplier.
+    pub editor_zoom: f32,
+    /// Whether the symbol drawer is open over the source editor.
+    pub symbols_visible: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             preview_side: PreviewSide::Right,
-            right_tab: RightTab::Preview,
             diagnostics_visible: false,
             zoom: 1.0,
+            editor_zoom: 1.0,
+            symbols_visible: false,
         }
     }
 }
@@ -46,12 +49,24 @@ impl Default for Settings {
 impl Settings {
     /// Clamp values that can come from a hand-edited file.
     pub fn sanitized(mut self) -> Self {
-        if !self.zoom.is_finite() {
-            self.zoom = 1.0;
-        }
-        self.zoom = self.zoom.clamp(0.25, 4.0);
+        self.zoom = clamped_zoom(self.zoom);
+        self.editor_zoom = clamped_zoom(self.editor_zoom);
         self
     }
+}
+
+/// Clamp a zoom factor to the supported range and round it to whole-percent
+/// precision so repeated +/- steps do not accumulate floating-point drift.
+pub fn clamped_zoom(zoom: f32) -> f32 {
+    if !zoom.is_finite() {
+        return 1.0;
+    }
+    (zoom.clamp(MIN_ZOOM, MAX_ZOOM) * 100.0).round() / 100.0
+}
+
+/// Apply one zoom step and clamp the result.
+pub fn adjusted_zoom(current: f32, delta: f32) -> f32 {
+    clamped_zoom(current + delta)
 }
 
 /// Load settings from `path`; missing or corrupt files yield defaults.
@@ -91,9 +106,10 @@ mod tests {
     fn defaults_are_sane() {
         let s = Settings::default();
         assert_eq!(s.preview_side, PreviewSide::Right);
-        assert_eq!(s.right_tab, RightTab::Preview);
         assert!(!s.diagnostics_visible);
         assert_eq!(s.zoom, 1.0);
+        assert_eq!(s.editor_zoom, 1.0);
+        assert!(!s.symbols_visible);
     }
 
     #[test]
@@ -102,9 +118,10 @@ mod tests {
         let path = dir.path().join("settings.json");
         let s = Settings {
             preview_side: PreviewSide::Left,
-            right_tab: RightTab::Symbols,
             diagnostics_visible: true,
             zoom: 1.5,
+            editor_zoom: 1.2,
+            symbols_visible: true,
         };
         save(&path, &s).unwrap();
         let loaded = load(&path);
@@ -130,14 +147,51 @@ mod tests {
     fn sanitize_clamps_zoom() {
         let s = Settings {
             zoom: 99.0,
+            editor_zoom: 0.01,
             ..Settings::default()
         };
-        assert_eq!(s.sanitized().zoom, 4.0);
+        let sanitized = s.sanitized();
+        assert_eq!(sanitized.zoom, 4.0);
+        assert_eq!(sanitized.editor_zoom, 0.25);
         let s = Settings {
             zoom: f32::NAN,
+            editor_zoom: f32::INFINITY,
             ..Settings::default()
         };
-        assert_eq!(s.sanitized().zoom, 1.0);
+        let sanitized = s.sanitized();
+        assert_eq!(sanitized.zoom, 1.0);
+        assert_eq!(sanitized.editor_zoom, 1.0);
+    }
+
+    #[test]
+    fn zoom_steps_are_clamped_and_rounded() {
+        assert_eq!(adjusted_zoom(1.0, ZOOM_STEP), 1.1);
+        assert_eq!(adjusted_zoom(MAX_ZOOM, ZOOM_STEP), MAX_ZOOM);
+        assert_eq!(adjusted_zoom(MIN_ZOOM, -ZOOM_STEP), MIN_ZOOM);
+        assert_eq!(adjusted_zoom(f32::NAN, ZOOM_STEP), 1.0);
+    }
+
+    #[test]
+    fn legacy_settings_load_without_new_pane_fields() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "preview_side": "Left",
+                "right_tab": "Symbols",
+                "diagnostics_visible": true,
+                "zoom": 1.5
+            }"#,
+        )
+        .unwrap();
+
+        let loaded = load(&path);
+        assert_eq!(loaded.preview_side, PreviewSide::Left);
+        assert!(loaded.diagnostics_visible);
+        assert_eq!(loaded.zoom, 1.5);
+        assert_eq!(loaded.editor_zoom, 1.0);
+        assert!(!loaded.symbols_visible);
     }
 
     #[test]

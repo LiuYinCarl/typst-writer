@@ -10,8 +10,8 @@ use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
-    ParentElement as _, Pixels, Render, SharedString, Styled as _, Window, div,
-    prelude::FluentBuilder as _, px, rems,
+    ParentElement as _, Pixels, Render, Role, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Window, div, prelude::FluentBuilder as _, px, rems,
 };
 use gpui_component::input::{Editor, EditorState, InputEvent, InputState};
 use gpui_component::{ActiveTheme, h_resizable, resizable_panel};
@@ -21,10 +21,10 @@ use tw_typst_engine::{Engine, EngineError, EngineEvent};
 
 use crate::bridge;
 use crate::diagnostics_panel::DiagEntry;
-use crate::settings::{self, PreviewSide, RightTab, Settings};
+use crate::settings::{self, PreviewSide, Settings};
 use crate::{
     ExportPdf, New, Open, RefreshPreview, Save, SaveAs, ToggleDiagnostics, TogglePreviewSide,
-    ToggleSymbolsTab,
+    ToggleSymbols,
 };
 
 /// Document shown for a new/empty workspace.
@@ -63,6 +63,9 @@ fn main() {
 
 /// How long typing waits before triggering a compile / LSP sync.
 const COMPILE_DEBOUNCE: Duration = Duration::from_millis(150);
+
+/// Shared height of the editor and preview pane headers.
+pub(crate) const PANE_HEADER_HEIGHT: f32 = 30.0;
 
 /// Compile status shown in the toolbar and status bar.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -727,18 +730,33 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// Switch the right pane between preview and the symbol palette.
-    pub fn set_right_tab(&mut self, tab: RightTab, cx: &mut Context<Self>) {
-        self.settings.right_tab = tab;
+    /// Show or hide the symbol drawer over the source editor.
+    pub fn set_symbols_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.settings.symbols_visible == visible {
+            return;
+        }
+        self.settings.symbols_visible = visible;
         self.save_settings();
         cx.notify();
     }
 
-    fn toggle_tab(&mut self, cx: &mut Context<Self>) {
-        self.settings.right_tab = match self.settings.right_tab {
-            RightTab::Preview => RightTab::Symbols,
-            RightTab::Symbols => RightTab::Preview,
-        };
+    fn toggle_symbols(&mut self, cx: &mut Context<Self>) {
+        self.set_symbols_visible(!self.settings.symbols_visible, cx);
+    }
+
+    /// Current `(editor, preview)` zoom levels, exposed for UI verification.
+    pub fn zoom_levels(&self) -> (f32, f32) {
+        (self.settings.editor_zoom, self.settings.zoom)
+    }
+
+    fn adjust_editor_zoom(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.settings.editor_zoom = settings::adjusted_zoom(self.settings.editor_zoom, delta);
+        self.save_settings();
+        cx.notify();
+    }
+
+    fn adjust_preview_zoom(&mut self, delta: f32, cx: &mut Context<Self>) {
+        self.settings.zoom = settings::adjusted_zoom(self.settings.zoom, delta);
         self.save_settings();
         cx.notify();
     }
@@ -804,11 +822,70 @@ impl WorkspaceView {
             .child(lsp_state)
     }
 
-    fn render_editor_pane(&self, cx: &gpui::App) -> gpui::Div {
-        div()
+    fn render_editor_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
+        let theme = cx.theme().clone();
+        let editor_zoom = self.settings.editor_zoom;
+        let editor = Editor::new(&self.editor)
             .size_full()
-            .bg(cx.theme().background)
-            .child(Editor::new(&self.editor).h_full())
+            .text_size(theme.mono_font_size * editor_zoom);
+
+        let mut pane = div()
+            .size_full()
+            .debug_selector(|| "editor-pane".into())
+            .relative()
+            .flex()
+            .flex_col()
+            .bg(theme.background)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .h(px(PANE_HEADER_HEIGHT))
+                    .bg(theme.background)
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .text_size(rems(0.75))
+                    .text_color(theme.muted_foreground)
+                    .child("源码")
+                    .child(div().flex_1())
+                    .child("缩放")
+                    .child(zoom_control(
+                        "editor-zoom-out",
+                        "-",
+                        "缩小输入区",
+                        editor_zoom > settings::MIN_ZOOM,
+                        ZoomTarget::Editor,
+                        -settings::ZOOM_STEP,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .id("editor-zoom-label")
+                            .role(Role::Label)
+                            .aria_label(SharedString::from(format!(
+                                "输入区缩放 {:.0}%",
+                                editor_zoom * 100.0
+                            )))
+                            .child(SharedString::from(format!("{:.0}%", editor_zoom * 100.0))),
+                    )
+                    .child(zoom_control(
+                        "editor-zoom-in",
+                        "+",
+                        "放大输入区",
+                        editor_zoom < settings::MAX_ZOOM,
+                        ZoomTarget::Editor,
+                        settings::ZOOM_STEP,
+                        cx,
+                    )),
+            )
+            .child(div().flex_1().min_h_0().child(editor));
+
+        if self.settings.symbols_visible {
+            pane = pane.child(self.render_symbols_drawer(window, cx));
+        }
+        pane
     }
 
     pub(crate) fn effective_diagnostics(&self, cx: &App) -> Vec<DiagEntry> {
@@ -862,10 +939,11 @@ impl Render for WorkspaceView {
         self.drain_pending_open(window, cx);
         let theme = cx.theme().clone();
 
-        let editor_pane = self.render_editor_pane(cx);
+        let editor_pane = self.render_editor_pane(window, cx);
+        let preview_pane = self.render_preview_pane(window, cx);
         let (left, right) = match self.settings.preview_side {
-            PreviewSide::Right => (editor_pane, self.render_right_pane(window, cx)),
-            PreviewSide::Left => (self.render_right_pane(window, cx), editor_pane),
+            PreviewSide::Right => (editor_pane, preview_pane),
+            PreviewSide::Left => (preview_pane, editor_pane),
         };
 
         div()
@@ -882,7 +960,7 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|this, _: &SaveAs, window, cx| this.handle_save_as(window, cx)))
             .on_action(cx.listener(|this, _: &ExportPdf, _, cx| this.handle_export_pdf(cx)))
             .on_action(cx.listener(|this, _: &TogglePreviewSide, _, cx| this.toggle_side(cx)))
-            .on_action(cx.listener(|this, _: &ToggleSymbolsTab, _, cx| this.toggle_tab(cx)))
+            .on_action(cx.listener(|this, _: &ToggleSymbols, _, cx| this.toggle_symbols(cx)))
             .on_action(
                 cx.listener(|this, _: &ToggleDiagnostics, _, cx| this.toggle_diagnostics(cx)),
             )
@@ -925,17 +1003,15 @@ impl Render for WorkspaceView {
                     )
                     .child(
                         div()
-                            .id("btn-tab")
+                            .id("btn-symbols")
+                            .debug_selector(|| "btn-symbols".into())
                             .on_mouse_down(
                                 gpui::MouseButton::Left,
-                                cx.listener(|this, _, _, cx| this.toggle_tab(cx)),
+                                cx.listener(|this, _, _, cx| this.toggle_symbols(cx)),
                             )
                             .child(self.render_toolbar_button(
-                                match self.settings.right_tab {
-                                    RightTab::Preview => "符号面板",
-                                    RightTab::Symbols => "预览",
-                                },
-                                false,
+                                "符号面板",
+                                self.settings.symbols_visible,
                                 cx,
                             )),
                     )
@@ -963,9 +1039,19 @@ impl Render for WorkspaceView {
                     ),
             )
             .child(
-                h_resizable("main-split")
-                    .child(resizable_panel().child(left))
-                    .child(resizable_panel().child(right)),
+                div().flex_1().min_h_0().child(
+                    h_resizable("main-split")
+                        .child(
+                            resizable_panel()
+                                .size_range(px(280.)..px(5000.))
+                                .child(left),
+                        )
+                        .child(
+                            resizable_panel()
+                                .size_range(px(280.)..px(5000.))
+                                .child(right),
+                        ),
+                ),
             )
             .when(self.settings.diagnostics_visible, |this| {
                 this.child(crate::diagnostics_panel::render(self, window, cx))
@@ -991,6 +1077,59 @@ fn document_root(path: Option<&Path>) -> Option<PathBuf> {
 /// Typst resource roots are always absolute.
 fn absolute_path(path: PathBuf) -> PathBuf {
     std::path::absolute(&path).unwrap_or(path)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ZoomTarget {
+    Editor,
+    Preview,
+}
+
+pub(crate) fn zoom_control(
+    id: &'static str,
+    label: &'static str,
+    aria_label: &'static str,
+    enabled: bool,
+    target: ZoomTarget,
+    delta: f32,
+    cx: &mut Context<WorkspaceView>,
+) -> impl IntoElement {
+    let theme = cx.theme().clone();
+    let background = theme.secondary;
+    let hover_background = theme.secondary_hover;
+    let foreground = if enabled {
+        theme.secondary_foreground
+    } else {
+        theme.muted_foreground
+    };
+
+    div()
+        .id(id)
+        .debug_selector(move || id.to_owned())
+        .role(Role::Button)
+        .aria_label(aria_label)
+        .size(px(22.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_sm()
+        .text_size(rems(0.8))
+        .bg(background)
+        .text_color(foreground)
+        .when(enabled, |button| {
+            button
+                .cursor_pointer()
+                .hover(move |style| style.bg(hover_background))
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| match target {
+                        ZoomTarget::Editor => this.adjust_editor_zoom(delta, cx),
+                        ZoomTarget::Preview => this.adjust_preview_zoom(delta, cx),
+                    }),
+                )
+        })
+        .when(!enabled, |button| button.opacity(0.45))
+        .child(label)
 }
 
 /// Convert a tw-lsp range into an `lsp_types` range.

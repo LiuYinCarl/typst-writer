@@ -28,7 +28,7 @@ actions!(
         SaveAs,
         ExportPdf,
         TogglePreviewSide,
-        ToggleSymbolsTab,
+        ToggleSymbols,
         ToggleDiagnostics,
         RefreshPreview,
     ]
@@ -72,7 +72,7 @@ pub fn app_menus() -> Vec<Menu> {
             disabled: false,
             items: vec![
                 MenuItem::action("Toggle Preview Side", TogglePreviewSide),
-                MenuItem::action("Show Symbols", ToggleSymbolsTab),
+                MenuItem::action("Toggle Symbols Panel", ToggleSymbols),
                 MenuItem::action("Toggle Diagnostics Panel", ToggleDiagnostics),
                 MenuItem::action("Refresh Preview", RefreshPreview),
             ],
