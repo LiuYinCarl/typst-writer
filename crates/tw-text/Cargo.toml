@@ -1,0 +1,22 @@
+[package]
+name = "tw-text"
+description = "Text foundation for typst-writer: rope wrapper and coordinate conversions"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+# ropey 2.0-beta gates char/utf16 metrics behind features; the default set
+# only enables line metrics. Enable what TextBuffer's API needs. The version
+# itself stays pinned by the workspace (=2.0.0-beta.1).
+ropey = { workspace = true, features = ["metric_chars", "metric_utf16"] }
+unicode-segmentation.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+pretty_assertions.workspace = true
+
+[lints]
+workspace = true

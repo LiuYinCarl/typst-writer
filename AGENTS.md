@@ -1,0 +1,75 @@
+# AGENTS.md
+
+AI 代理与贡献者的开发说明。事实与命令以本文件为准。
+
+## 项目概览（五项决策）
+
+1. **语言与最低版本**：Rust，edition 2024，MSRV 1.92（由 typst 0.15 决定；本地工具链 1.100）。
+2. **依赖管理器**：cargo（workspace，`crates/*` 多 crate 布局）。
+3. **许可证**：Apache-2.0（默认选择，如需闭源商用可改，修改时同步 Cargo.toml `license` 字段）。
+4. **CI 平台与目标平台**：GitHub Actions，runner `macos-15`（macOS 是 GPUI 一级平台，也是本项目首发平台；Linux CI 待 gpui Linux 支持稳定后加入）。
+5. **发布渠道**：暂定本地开发 / GitHub Release（未定，首次发布前确认）。
+
+## 目录结构
+
+```
+crates/
+  tw-text/          文本底座：rope 封装、字节/UTF-16/行列坐标换算、编辑操作
+  tw-editor-core/   缓冲区模型：撤销/重做、选区、查找、字数统计（纯逻辑，无 UI）
+  tw-typst-engine/  进程内 typst：World 实现、专用线程编译、页面位图渲染、双向跳转、PDF 导出
+  tw-lsp/           tinymist LSP 客户端：JSON-RPC over stdio、诊断/补全/hover/格式化、UTF-16 位置换算
+  tw-symbols/       符号面板数据：codex 符号枚举、分类、模糊搜索、收藏/最近使用
+  tw-app/           GPUI 应用壳（bin: typst-writer）：分栏布局、预览面板、符号面板、诊断列表
+```
+
+## 常用命令
+
+日常一律走 Makefile（`make help` 看全部）；底层等价命令如下。
+
+```sh
+make build                         # 编译 debug 版（= cargo build --workspace）
+make run ARGS=path/to/doc.typ      # 启动应用并打开文档
+make check                         # 快速类型检查
+make test                          # 全部测试（= cargo test --workspace）
+make clippy                        # lint 门禁（-D warnings）
+make fmt-check                     # 格式门禁
+make coverage                      # 覆盖率门禁（library crates，阈值 85）
+make gate                          # 完整门禁链（fmt-check + clippy + test + coverage）
+make deps-dup                      # 盘点依赖图多版本 crate + 关键锁定不变量
+make deps-deny                     # cargo-deny 依赖政策（许可证/公告/来源，见 deny.toml）
+make deps-update                   # cargo update 后自动复跑 deps-dup + gate
+make smoke SECONDS=10              # 构建 + 冒烟启动（scripts/smoke.sh）
+scripts/coverage.sh 90             # 临时提高覆盖率阈值
+```
+
+## 覆盖率口径
+
+- 门禁对象：`--workspace --exclude tw-app`（即全部 library crate）。
+- `tw-app`（GPUI UI 壳）不计入：其代码绑定窗口/GPU 状态，无法在单元测试环境执行；
+  可抽出的纯逻辑应放到对应 library crate 中接受测试。
+- 工具：cargo-llvm-cov；阈值写死在 `scripts/coverage.sh`（默认 85，按实测留余量上调）。
+
+## 版本锁定纪律（重要）
+
+- typst 全家桶（typst / typst-assets / typst-ide / typst-pdf / typst-render）使用 `=0.15.1`
+  精确锁定，升级时必须整体同步升级并跑全量测试（上游 minor 含破坏性变更）。
+- gpui 升级必须与 gpui_platform 系 crate 成对进行；gpui-component 1.0.0 官方依赖
+  `gpui =0.3.0`，升级 gpui 前先确认 gpui-component 是否已跟进。
+- ropey 使用 `=2.0.0-beta.1`（gpui-component 1.0.0 同款，rope 类型可能跨 crate 交互）。
+
+## 领域约束
+
+- tinymist 以外部子进程（`tinymist lsp`，stdio JSON-RPC）接入，位置编码硬编码 UTF-16；
+  所有 LSP 位置 ↔ 编辑器字节偏移的换算必须经过 tw-text 的坐标工具，禁止散落手写换算。
+- typst 编译必须运行在专用线程（comemo 记忆化是 thread-local 的），禁止在多线程间共享
+  同一 World 实例并发编译。
+- 预览渲染管线：typst compile -> typst-render(Pixmap RGBA) -> GPUI RenderImage，页级缓存。
+- 数学符号插入优先直接插入 Unicode 字符（typst 数学模式原生支持），名称形式作为备选。
+
+## 代码与提交约定
+
+- 源码与注释不使用 emoji / 装饰性 unicode 符号；注释不引用 issue 编号。
+- 提交信息遵循 Conventional Commits（`feat:` / `fix:` / `docs:` / `chore:` ...）。
+- 合并前门禁全绿：fmt / clippy / test / coverage。
+- 多代理并行开发时按 crate 目录划分所有权，不跨目录改动；workspace 级文件
+  （根 Cargo.toml、CI、scripts）由主会话统一维护。

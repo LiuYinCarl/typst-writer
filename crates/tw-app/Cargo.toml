@@ -1,0 +1,46 @@
+[package]
+name = "tw-app"
+description = "GPUI application shell for typst-writer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "typst-writer"
+path = "src/main.rs"
+
+[[bin]]
+name = "text-probe"
+path = "src/bin/text-probe.rs"
+
+[dependencies]
+tw-text.workspace = true
+tw-editor-core.workspace = true
+tw-typst-engine.workspace = true
+tw-lsp.workspace = true
+tw-symbols.workspace = true
+gpui.workspace = true
+# font-kit is what installs the CoreText font source into the text system;
+# without it gpui_platform's empty default feature set yields an app that
+# renders no text at all (see zed-industries/gpui#144).
+gpui_platform = { workspace = true, features = ["font-kit"] }
+gpui-base.workspace = true
+gpui-component.workspace = true
+url.workspace = true
+tree-sitter-typst.workspace = true
+lsp-types.workspace = true
+image.workspace = true
+futures.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+pretty_assertions.workspace = true
+gpui = { workspace = true, features = ["test-support"] }
+
+[lints]
+workspace = true

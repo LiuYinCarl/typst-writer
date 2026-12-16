@@ -1,0 +1,109 @@
+//! Integration test against a real tinymist process.
+//!
+//! Skipped unless a `tinymist` binary is on PATH; excluded from the default
+//! `cargo test` run via `#[ignore]` and run explicitly with
+//! `cargo test -p tw-lsp -- --ignored`.
+//!
+//! The opened document deliberately contains a compile error: tinymist only
+//! pushes `publishDiagnostics` when a document actually has diagnostics, and a
+//! fully clean document produces no notification at all.
+
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use tw_lsp::{ClientConfig, LspEvent, ServerCommand, file_uri_from_path, spawn};
+
+/// Document with one guaranteed compile error (`unknown variable: boom`).
+const DOCUMENT: &str = "#set page(width: 10cm)\n= Heading\nHello #boom()\n";
+
+fn find_tinymist() -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    std::env::split_paths(&paths)
+        .map(|dir| dir.join("tinymist"))
+        .find(|candidate| candidate.is_file())
+}
+
+fn assert_diagnostics_arrive(
+    events: &crossbeam_channel::Receiver<LspEvent>,
+    uri: &str,
+    timeout: Duration,
+) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        match events.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(LspEvent::PublishDiagnostics {
+                uri: pushed,
+                diagnostics,
+                ..
+            }) if pushed == uri => {
+                assert!(
+                    diagnostics
+                        .iter()
+                        .any(|diagnostic| diagnostic.severity == Some(1)),
+                    "expected at least one error diagnostic for {uri}, got: {diagnostics:?}"
+                );
+                return;
+            }
+            Ok(_) => continue,
+            Err(_) => break,
+        }
+    }
+    panic!("no publishDiagnostics for {uri} within {timeout:?}");
+}
+
+#[test]
+#[ignore = "requires the tinymist binary on PATH"]
+fn real_server_handshake() {
+    let Some(binary) = find_tinymist() else {
+        #[allow(clippy::print_stderr)]
+        {
+            eprintln!("skipping real_server_handshake: tinymist not found on PATH");
+        }
+        return;
+    };
+
+    let workspace_root: &Path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("crate lives in <root>/crates/tw-lsp");
+
+    let config = ClientConfig {
+        server_command: ServerCommand {
+            program: binary.to_string_lossy().into_owned(),
+            args: vec!["lsp".to_owned()],
+        },
+        ..ClientConfig::default()
+    };
+    let (handle, events) = spawn(config).expect("failed to spawn tinymist");
+
+    let capabilities = handle
+        .initialize(Some(
+            workspace_root.to_str().expect("workspace root is utf-8"),
+        ))
+        .expect("initialize handshake");
+    assert!(
+        capabilities
+            .get("capabilities")
+            .is_some_and(|caps| caps.is_object()),
+        "server capabilities must be an object: {capabilities}"
+    );
+
+    let document = tempfile::Builder::new()
+        .prefix("tw_lsp_real_")
+        .suffix(".typ")
+        .tempfile()
+        .expect("temp document");
+    document
+        .as_file()
+        .write_all(DOCUMENT.as_bytes())
+        .expect("write temp document");
+
+    let uri = file_uri_from_path(document.path().to_str().expect("temp path is utf-8"));
+    handle.did_open(&uri, DOCUMENT);
+    assert_diagnostics_arrive(&events, &uri, Duration::from_secs(3));
+
+    handle.did_change(&uri, 2, DOCUMENT);
+
+    handle.shutdown_exit();
+}

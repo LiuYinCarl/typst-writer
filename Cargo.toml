@@ -1,0 +1,72 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+
+[workspace.dependencies]
+# Internal crates
+tw-text = { path = "crates/tw-text" }
+tw-editor-core = { path = "crates/tw-editor-core" }
+tw-typst-engine = { path = "crates/tw-typst-engine" }
+tw-lsp = { path = "crates/tw-lsp" }
+tw-symbols = { path = "crates/tw-symbols" }
+
+# UI framework (Zed's GPUI) -- gpui/gpui_platform must be upgraded in lockstep
+gpui = "=0.3.0"
+gpui_platform = "=0.3.0"
+gpui-component = { version = "1.0.0", features = ["tree-sitter"] }
+tree-sitter-typst = "0.1.3"
+lsp-types = "0.97"
+gpui-base = "1.0.0"
+url = "2"
+
+# Text
+ropey = "=2.0.0-beta.1"
+unicode-segmentation = "1"
+
+# Typst toolchain -- all typst-family crates must stay on one exact version
+typst = "=0.15.1"
+typst-assets = { version = "=0.15.1", features = ["fonts"] }
+typst-ide = "=0.15.1"
+typst-pdf = "=0.15.1"
+typst-render = "=0.15.1"
+tiny-skia = "0.12"
+codex = "0.3"
+
+# Common
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+crossbeam-channel = "0.5"
+log = "0.4"
+futures = "0.3"
+image = "0.25"
+anyhow = "1"
+
+# Dev / test
+tempfile = "3"
+proptest = "1"
+pretty_assertions = "1"
+
+[profile.dev.package."*"]
+# Optimize dependencies even in dev builds: typst layout in debug builds is
+# orders of magnitude slower, which would make preview tests unusable.
+opt-level = 1
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

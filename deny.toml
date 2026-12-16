@@ -1,0 +1,60 @@
+# Dependency policy for typst-writer.
+#
+# Local:  make deps-deny (cargo deny check)
+# CI:     .github/workflows/ci.yml (job "deny")
+# Docs:   https://embarkstudios.github.io/cargo-deny/
+#
+# 版本纪律背景：typst 全家桶 / gpui / ropey / lsp-types 等关键依赖在根
+# Cargo.toml 用 `=` 精确锁定，保证关键路径永远只有单一版本。传递依赖的
+# 多版本问题由本文件的 [bans] 报告（见 make deps-dup）。
+
+[advisories]
+# 不做静默压制。传递依赖收到 RUSTSEC 公告且暂时无法修复时，在此处附带
+# 原因与上游链接逐条加入，而不是关掉检查。
+ignore = [
+    # quick-xml 0.38.4 的两个 DoS 公告。补丁只发布在 0.39+，而依赖方
+    # usvg 0.47（typst 0.15.1 锁定）要求 ^0.38，下游无法在不破坏编译的
+    # 前提下升级；待 typst 升级 usvg 后移除这两条。
+    # 仅影响解析不可信 SVG 的场景（本应用预览本地文档，风险面小）。
+    # https://rustsec.org/advisories/RUSTSEC-2026-0194
+    "RUSTSEC-2026-0194",
+    # https://rustsec.org/advisories/RUSTSEC-2026-0195
+    "RUSTSEC-2026-0195",
+]
+
+[licenses]
+# 只允许宽松许可证。本列表覆盖当前依赖图；新增依赖先审查再入表。
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "Zlib",
+    "CC0-1.0",
+    "MPL-2.0",
+    "CDLA-Permissive-2.0",
+    "0BSD",
+    "BSL-1.0",
+    "NCSA",
+]
+confidence-threshold = 0.9
+
+[bans]
+# 多版本报告但不拦截：它们通常来自传递依赖，下游无法直接修复
+#（与 svnui 同一口径）。关键依赖的单一版本由 = 精确锁保证。
+multiple-versions = "warn"
+# workspace 继承（`.workspace = true`）在依赖使用点不带版本号，会被本检查
+# 误报为通配符；版本事实统一由根 Cargo.toml 的 [workspace.dependencies]
+# 管理，故降为 warn。
+wildcards = "warn"
+
+[sources]
+# 只信任 crates.io；不允许 git 或其他 registry 依赖。
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

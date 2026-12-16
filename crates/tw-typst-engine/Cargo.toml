@@ -1,0 +1,26 @@
+[package]
+name = "tw-typst-engine"
+description = "In-process Typst engine for typst-writer: compile, render, jump, export"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+typst.workspace = true
+typst-assets.workspace = true
+typst-ide.workspace = true
+# PagedDocument and Page live in typst-layout (not re-exported by typst).
+typst-layout = "=0.15.1"
+typst-pdf.workspace = true
+typst-render.workspace = true
+tiny-skia.workspace = true
+crossbeam-channel.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+pretty_assertions.workspace = true
+
+[lints]
+workspace = true

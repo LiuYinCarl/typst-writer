@@ -1,0 +1,243 @@
+//! Conversion bridges between engine output, LSP types and GPUI images.
+//!
+//! Pure functions with unit tests; no GPUI rendering beyond `RenderImage`
+//! construction.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use gpui::{Pixels, RenderImage, px};
+use image::{Frame, ImageBuffer, Rgba};
+use tw_text::Utf16Pos;
+
+/// Swizzle an RGBA8 buffer to BGRA8 (the format `RenderImage` expects).
+///
+/// Only R and B channels swap; G and A stay in place. A trailing partial
+/// pixel (input length not a multiple of 4) is copied verbatim.
+pub fn rgba_to_bgra(rgba: &[u8]) -> Vec<u8> {
+    let mut out = rgba.to_vec();
+    let (pixels, _tail) = out.as_chunks_mut::<4>();
+    for px in pixels {
+        px.swap(0, 2);
+    }
+    out
+}
+
+/// Build a GPUI `RenderImage` from an engine page bitmap.
+pub fn page_to_render_image(page: &tw_typst_engine::PageImage) -> Result<Arc<RenderImage>, String> {
+    let bgra = rgba_to_bgra(&page.rgba);
+    let buffer = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(page.width_px, page.height_px, bgra)
+        .ok_or_else(|| {
+            format!(
+                "page pixel buffer size mismatch: expected {}x{}",
+                page.width_px, page.height_px
+            )
+        })?;
+    let frame = Frame::new(buffer);
+    Ok(Arc::new(RenderImage::new(vec![frame])))
+}
+
+/// Convert a byte range in `text` to an LSP (UTF-16) range.
+pub fn byte_range_to_lsp_range(
+    text: &str,
+    range: std::ops::Range<usize>,
+) -> Option<lsp_types::Range> {
+    let start = tw_text::byte_to_utf16_pos(text, range.start)?;
+    let end = tw_text::byte_to_utf16_pos(text, range.end)?;
+    Some(lsp_range(start, end))
+}
+
+/// Convert an LSP (UTF-16) range to a byte range in `text`.
+// Currently exercised by tests only; needed for future preview-side source
+// highlighting.
+#[allow(dead_code)]
+pub fn lsp_range_to_byte_range(
+    text: &str,
+    range: lsp_types::Range,
+) -> Option<std::ops::Range<usize>> {
+    let start = utf16_pos_to_byte(text, range.start)?;
+    let end = utf16_pos_to_byte(text, range.end)?;
+    Some(start..end)
+}
+
+#[allow(dead_code)]
+fn utf16_pos_to_byte(text: &str, pos: lsp_types::Position) -> Option<usize> {
+    tw_text::utf16_pos_to_byte(
+        text,
+        Utf16Pos {
+            line: pos.line,
+            character: pos.character,
+        },
+    )
+}
+
+fn lsp_range(start: Utf16Pos, end: Utf16Pos) -> lsp_types::Range {
+    lsp_types::Range {
+        start: lsp_types::Position {
+            line: start.line,
+            character: start.character,
+        },
+        end: lsp_types::Position {
+            line: end.line,
+            character: end.character,
+        },
+    }
+}
+
+/// Default application data directory (macOS-first, with a Unix fallback).
+pub fn app_data_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let mut path = PathBuf::from(home);
+    if cfg!(target_os = "macos") {
+        path.push("Library/Application Support/typst-writer");
+    } else {
+        path.push(".config/typst-writer");
+    }
+    Some(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rgba_to_bgra_swaps_red_and_blue() {
+        assert_eq!(rgba_to_bgra(&[255, 0, 0, 255]), vec![0, 0, 255, 255]);
+        assert_eq!(rgba_to_bgra(&[0, 255, 0, 128]), vec![0, 255, 0, 128]);
+        assert_eq!(
+            rgba_to_bgra(&[1, 2, 3, 4, 5, 6, 7, 8]),
+            vec![3, 2, 1, 4, 7, 6, 5, 8]
+        );
+    }
+
+    #[test]
+    fn rgba_to_bgra_keeps_partial_tail() {
+        assert_eq!(rgba_to_bgra(&[1, 2, 3, 4, 9]), vec![3, 2, 1, 4, 9]);
+        assert_eq!(rgba_to_bgra(&[]), Vec::<u8>::new());
+    }
+
+    #[test]
+    fn page_to_render_image_roundtrip() {
+        let page = tw_typst_engine::PageImage {
+            rgba: vec![255, 0, 0, 255, 0, 0, 255, 255],
+            width_px: 2,
+            height_px: 1,
+            width_pt: 2.0,
+            height_pt: 1.0,
+        };
+        let img = page_to_render_image(&page).unwrap();
+        assert_eq!(
+            img.size(0),
+            gpui::size(gpui::DevicePixels(2), gpui::DevicePixels(1))
+        );
+        // Stored BGRA: first pixel bytes are [0, 0, 255, 255].
+        assert_eq!(img.as_bytes(0).unwrap(), &[0, 0, 255, 255, 255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn page_to_render_image_rejects_bad_size() {
+        let page = tw_typst_engine::PageImage {
+            rgba: vec![0, 0, 0, 0],
+            width_px: 4,
+            height_px: 4,
+            width_pt: 1.0,
+            height_pt: 1.0,
+        };
+        assert!(page_to_render_image(&page).is_err());
+    }
+
+    #[test]
+    fn lsp_range_conversion_roundtrip_with_cjk() {
+        let text = "你好 world\n第二行";
+        let range = 3..9; // 好 + " worl"
+        let lsp = byte_range_to_lsp_range(text, range.clone()).unwrap();
+        assert_eq!(lsp.start.line, 0);
+        assert_eq!(lsp.start.character, 1);
+        assert_eq!(lsp.end.line, 0);
+        // Bytes 3..9 = 好 + " wo" -> UTF-16 columns 1..5.
+        assert_eq!(lsp.end.character, 5);
+        let back = lsp_range_to_byte_range(text, lsp).unwrap();
+        assert_eq!(back, range);
+    }
+
+    #[test]
+    fn lsp_range_conversion_rejects_invalid() {
+        let text = "ab";
+        let bad = lsp_types::Range {
+            start: lsp_types::Position {
+                line: 5,
+                character: 0,
+            },
+            end: lsp_types::Position {
+                line: 5,
+                character: 1,
+            },
+        };
+        assert!(lsp_range_to_byte_range(text, bad).is_none());
+        assert!(byte_range_to_lsp_range(text, 0..1).is_some());
+        assert!(byte_range_to_lsp_range(text, 0..2).is_some());
+        assert!(byte_range_to_lsp_range(text, 0..3).is_none());
+    }
+
+    #[test]
+    fn app_data_dir_under_home() {
+        let dir = app_data_dir().expect("HOME should be set in tests");
+        let home = std::env::var("HOME").unwrap();
+        assert!(dir.starts_with(home));
+        assert!(dir.ends_with("typst-writer"));
+    }
+}
+
+/// Compute the on-screen size for a rendered page.
+///
+/// `pane_w` is the measured preview pane width in logical pixels; `zoom`
+/// scales it. The page keeps its aspect ratio (`page_w`/`page_h` are the
+/// page's size in logical pixels, i.e. bitmap pixels divided by
+/// `pixel_per_pt`). The result is clamped so degenerate inputs cannot
+/// produce zero-size elements.
+pub fn display_page_size(pane_w: Pixels, zoom: f32, page_w: f64, page_h: f64) -> (Pixels, Pixels) {
+    let zoom = if zoom.is_finite() {
+        zoom.clamp(0.25, 4.0)
+    } else {
+        1.0
+    };
+    let width = (pane_w.to_f64() * f64::from(zoom)).max(120.0);
+    let width = width.min(4000.0);
+    let ratio = page_h / page_w.max(1.0);
+    let height = (width * ratio.max(0.1)).min(20000.0);
+    (px(width as f32), px(height as f32))
+}
+
+#[cfg(test)]
+mod sizing_tests {
+    use super::*;
+
+    #[test]
+    fn fits_pane_width_and_keeps_aspect() {
+        let (w, h) = display_page_size(px(900.0), 1.0, 595.0, 842.0);
+        assert_eq!(w, px(900.0));
+        // 900 * 842/595 = 1273.6...
+        assert!((h.to_f64() - 900.0 * 842.0 / 595.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn zoom_scales_both_dimensions() {
+        let (w1, h1) = display_page_size(px(900.0), 1.0, 595.0, 842.0);
+        let (w2, h2) = display_page_size(px(900.0), 2.0, 595.0, 842.0);
+        assert!((w2.to_f64() / w1.to_f64() - 2.0).abs() < 0.001);
+        assert!((h2.to_f64() / h1.to_f64() - 2.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn degenerate_inputs_are_clamped() {
+        // Non-finite zoom falls back to 1.0.
+        let (w, _) = display_page_size(px(900.0), f32::NAN, 595.0, 842.0);
+        assert_eq!(w, px(900.0));
+        // Degenerate page width still yields a positive height.
+        let (_, h) = display_page_size(px(900.0), 1.0, 0.0, 842.0);
+        assert!(h.to_f64() > 0.0);
+        // Minimum width clamp.
+        let (w, _) = display_page_size(px(10.0), 0.1, 595.0, 842.0);
+        assert_eq!(w, px(120.0));
+    }
+}

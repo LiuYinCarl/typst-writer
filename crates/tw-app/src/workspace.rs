@@ -1,0 +1,864 @@
+//! The main workspace: split layout with editor pane on one side and the
+//! preview / symbol pane on the other, plus toolbar, diagnostics panel and
+//! status bar.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use futures::StreamExt;
+use futures::channel::mpsc;
+use gpui::{
+    App, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
+    ParentElement as _, Pixels, Render, SharedString, Styled as _, Window, div,
+    prelude::FluentBuilder as _, px, rems,
+};
+use gpui_component::input::{Editor, EditorState, InputEvent, InputState};
+use gpui_component::{ActiveTheme, h_resizable, resizable_panel};
+use tw_editor_core::DocumentBuffer;
+use tw_symbols::SymbolCatalog;
+use tw_typst_engine::{Engine, EngineError, EngineEvent};
+
+use crate::bridge;
+use crate::diagnostics_panel::DiagEntry;
+use crate::settings::{self, PreviewSide, RightTab, Settings};
+use crate::{
+    ExportPdf, New, Open, RefreshPreview, Save, SaveAs, ToggleDiagnostics, TogglePreviewSide,
+    ToggleSymbolsTab,
+};
+
+/// Document shown for a new/empty workspace.
+pub const DEFAULT_DOC: &str = r#"#set page(width: 600pt, height: 848.5pt, margin: 2cm)
+= 你好，typst-writer
+
+这是一个 *Typst* 编辑器，左边写源码，右边实时预览。
+
+== 数学公式
+
+行内公式 $alpha + beta = gamma$，独立公式：
+
+$ integral_0^oo e^(-x^2) dif x = sqrt(pi)/2 $
+
+== 列表与代码
+
+- 支持 #emph[斜体]、#strong[粗体] 和 `等宽代码`
+- 双向跳转：点击预览中的文字，光标会跳到源码对应位置
+
+```rust
+fn main() {
+    println!("Hello, Typst!");
+}
+```
+
+== 符号面板
+
+点工具栏的"符号面板"按钮，可搜索并插入 α、β、∑、∫ 等符号。
+
+#table(
+  columns: 3,
+  [功能], [状态], [快捷键],
+  [实时预览], [已实现], [自动],
+  [PDF 导出], [已实现], [菜单栏],
+)"#;
+
+/// How long typing waits before triggering a compile / LSP sync.
+const COMPILE_DEBOUNCE: Duration = Duration::from_millis(150);
+
+/// Compile status shown in the toolbar and status bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompileStatus {
+    Compiling,
+    Ok(u64),
+    Failed(String),
+}
+
+pub struct WorkspaceView {
+    pub(crate) editor: Entity<EditorState>,
+    pub(crate) symbol_query: Entity<InputState>,
+    pub(crate) engine: Arc<Engine>,
+    pub(crate) lsp: Option<crate::providers::ConnectedLsp>,
+    pub(crate) lsp_bridge_ready: bool,
+    pub(crate) file_path: Option<PathBuf>,
+    pub(crate) pages: Vec<Arc<gpui::RenderImage>>,
+    pub(crate) page_sizes: Vec<(f64, f64)>,
+    pub(crate) preview_width: Arc<Mutex<Option<gpui::Pixels>>>,
+    pub(crate) page_bounds: Arc<Mutex<Vec<Option<gpui::Bounds<Pixels>>>>>,
+    pub(crate) engine_diagnostics: Vec<tw_typst_engine::Diagnostic>,
+    pub(crate) lsp_diagnostics: Vec<DiagEntry>,
+    pub(crate) last_output: Option<Arc<tw_typst_engine::CompileOutput>>,
+    pub(crate) compile_status: CompileStatus,
+    pub(crate) stats: tw_editor_core::DocStats,
+    pub(crate) settings: Settings,
+    pub(crate) settings_path: Option<PathBuf>,
+    pub(crate) catalog: SymbolCatalog,
+    pub(crate) usage: tw_symbols::UsageStore,
+    pub(crate) usage_path: Option<PathBuf>,
+    pub(crate) selected_category: Option<tw_symbols::Category>,
+    changed_version: u64,
+    compiled_version: u64,
+    pending_open: Option<PathBuf>,
+    pending_save_as: Option<PathBuf>,
+    pending_pdf: Option<Vec<u8>>,
+}
+
+impl EventEmitter<()> for WorkspaceView {}
+
+impl WorkspaceView {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>, initial_file: Option<PathBuf>) -> Self {
+        let settings_path = settings::settings_path();
+        let app_settings = settings_path
+            .as_deref()
+            .map(settings::load)
+            .unwrap_or_default();
+        let usage_path = bridge::app_data_dir().map(|dir| dir.join("symbol_usage.json"));
+        let usage = usage_path
+            .as_deref()
+            .map(tw_symbols::UsageStore::load)
+            .unwrap_or_default();
+
+        let editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("typst")
+                .default_value(DEFAULT_DOC)
+        });
+        let symbol_query = cx.new(|cx| InputState::new(window, cx).placeholder("搜索符号…"));
+
+        let engine = Arc::new(Engine::new(Default::default()).expect("engine init"));
+        engine.submit(DEFAULT_DOC.to_string());
+
+        let view = cx.entity();
+        cx.subscribe(&editor, move |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.on_editor_changed(cx);
+            }
+        })
+        .detach();
+        let _ = &view;
+
+        cx.subscribe(&symbol_query, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+                let _ = this;
+            }
+        })
+        .detach();
+
+        let mut this = Self {
+            editor,
+            symbol_query,
+            engine,
+            lsp: None,
+            lsp_bridge_ready: false,
+            file_path: None,
+            pages: Vec::new(),
+            page_bounds: Arc::new(Mutex::new(Vec::new())),
+            page_sizes: Vec::new(),
+            preview_width: Arc::new(Mutex::new(None)),
+            engine_diagnostics: Vec::new(),
+            lsp_diagnostics: Vec::new(),
+            last_output: None,
+            compile_status: CompileStatus::Compiling,
+            stats: DocumentBuffer::from_str(DEFAULT_DOC).stats(),
+            settings: app_settings,
+            settings_path,
+            catalog: SymbolCatalog::build(),
+            usage,
+            usage_path,
+            selected_category: None,
+            changed_version: 1,
+            compiled_version: 0,
+            pending_open: None,
+            pending_save_as: None,
+            pending_pdf: None,
+        };
+
+        // Open the document passed on the command line, if any. Note
+        // `set_value` suppresses change events, so the engine and stats are
+        // updated explicitly here.
+        if let Some(path) = initial_file {
+            match std::fs::read_to_string(&path) {
+                Ok(text) => {
+                    this.file_path = Some(path.clone());
+                    this.editor.update(cx, |ed, cx| {
+                        ed.set_value(text.clone(), window, cx);
+                    });
+                    this.stats = DocumentBuffer::from_str(&text).stats();
+                    this.engine.submit(text);
+                }
+                Err(e) => {
+                    this.compile_status =
+                        CompileStatus::Failed(format!("无法读取 {}: {e}", path.display()));
+                }
+            }
+        }
+
+        this.spawn_engine_pump(cx);
+        this.spawn_lsp(cx);
+        this
+    }
+
+    fn spawn_engine_pump(&mut self, cx: &mut Context<Self>) {
+        let events = self.engine.events();
+        let (tx, rx) = mpsc::unbounded::<EngineEvent>();
+        std::thread::spawn(move || {
+            while let Ok(event) = events.recv() {
+                if tx.unbounded_send(event).is_err() {
+                    break;
+                }
+            }
+        });
+
+        cx.spawn(async move |this, cx| {
+            let mut rx = rx;
+            while let Some(event) = rx.next().await {
+                let EngineEvent::Compiled(output) = event;
+                let pages = output
+                    .pages
+                    .iter()
+                    .map(bridge::page_to_render_image)
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap_or_default();
+                let sizes = output
+                    .pages
+                    .iter()
+                    // Page size in typographic points; independent of
+                    // pixel_per_pt so preview math never depends on the
+                    // render resolution.
+                    .map(|p| (p.width_pt, p.height_pt))
+                    .collect::<Vec<_>>();
+                let version = output.version;
+                let diagnostics = output.diagnostics.clone();
+                let status = if output
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.severity == tw_typst_engine::Severity::Error)
+                {
+                    CompileStatus::Failed(format!(
+                        "{} 个错误",
+                        output
+                            .diagnostics
+                            .iter()
+                            .filter(|d| d.severity == tw_typst_engine::Severity::Error)
+                            .count()
+                    ))
+                } else {
+                    CompileStatus::Ok(output.compile_ms)
+                };
+                let output = Arc::clone(&output);
+                this.update(cx, |this, cx| {
+                    this.compiled_version = version;
+                    this.pages = pages;
+                    this.page_sizes = sizes;
+                    *this.page_bounds.lock().unwrap() = vec![None; this.pages.len()];
+                    this.last_output = Some(output);
+                    this.compile_status = status;
+                    this.engine_diagnostics = diagnostics;
+                    if !this.lsp_bridge_ready {
+                        let text = this.editor_text(cx);
+                        this.apply_editor_diagnostics(&text, cx);
+                    }
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    fn spawn_lsp(&mut self, cx: &mut Context<Self>) {
+        let config = tw_lsp::ClientConfig::default();
+        let spawned = tw_lsp::spawn(config);
+        let (client, events) = match spawned {
+            Ok(pair) => pair,
+            Err(_) => return,
+        };
+        let uri = self
+            .file_path
+            .as_deref()
+            .map(crate::providers::path_to_uri)
+            .unwrap_or_else(|| "file:///untitled.typ".to_string());
+        client.initialize(None).ok();
+        let text = self.editor_text(cx);
+        client.did_open(&uri, &text);
+
+        // Wire the tinymist-backed providers into the editor (completion,
+        // hover, go-to-definition).
+        let bridge = std::rc::Rc::new(crate::providers::LspBridge {
+            client: client.clone(),
+            uri: uri.clone(),
+        });
+        self.editor.update(cx, |ed, _| {
+            let lsp = ed.lsp_mut();
+            lsp.completion_provider = Some(bridge.clone());
+            lsp.hover_provider = Some(bridge.clone());
+            lsp.definition_provider = Some(bridge.clone());
+        });
+
+        self.lsp = Some(crate::providers::ConnectedLsp {
+            client,
+            uri: uri.clone(),
+        });
+        self.lsp_bridge_ready = true;
+
+        // Pump tinymist notifications into the UI.
+        let (tx, rx) = mpsc::unbounded::<tw_lsp::LspEvent>();
+        std::thread::spawn(move || {
+            while let Ok(event) = events.recv() {
+                if tx.unbounded_send(event).is_err() {
+                    break;
+                }
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let mut rx = rx;
+            while let Some(event) = rx.next().await {
+                this.update(cx, |this, cx| this.on_lsp_event(event, cx))
+                    .ok();
+            }
+        })
+        .detach();
+    }
+
+    fn on_lsp_event(&mut self, event: tw_lsp::LspEvent, cx: &mut Context<Self>) {
+        match event {
+            tw_lsp::LspEvent::PublishDiagnostics { diagnostics, .. } => {
+                let text = self.editor_text(cx);
+                self.lsp_diagnostics = diagnostics
+                    .iter()
+                    .map(|d| DiagEntry {
+                        severity: d.severity.unwrap_or(2),
+                        message: d.message.clone(),
+                        range: lsp_range(d.range),
+                        line_label: d
+                            .range
+                            .start
+                            .line
+                            .checked_add(1)
+                            .map(|l| l.to_string())
+                            .unwrap_or_default(),
+                    })
+                    .collect();
+                if self.lsp_bridge_ready {
+                    self.apply_editor_diagnostics(&text, cx);
+                }
+                cx.notify();
+            }
+            tw_lsp::LspEvent::ServerMessage { .. } => {}
+            tw_lsp::LspEvent::Exited(_) => {
+                self.lsp_bridge_ready = false;
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn editor_text(&self, cx: &App) -> String {
+        self.editor.read(cx).value().to_string()
+    }
+
+    fn on_editor_changed(&mut self, cx: &mut Context<Self>) {
+        let text = self.editor_text(cx);
+        self.stats = DocumentBuffer::from_str(&text).stats();
+        self.changed_version += 1;
+        let version = self.changed_version;
+
+        self.engine.submit(text.clone());
+        if let Some(lsp) = self.lsp.as_ref() {
+            lsp.client.did_change(&lsp.uri, version as i32, &text);
+        }
+
+        // Debounced follow-up: nothing to do for tinymist (it pushes
+        // diagnostics), but if it is absent we surface engine diagnostics on
+        // the editor squiggles as soon as the compile lands.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(COMPILE_DEBOUNCE).await;
+            this.update(cx, |this, cx| {
+                if this.changed_version == version && !this.lsp_bridge_ready {
+                    let text = this.editor_text(cx);
+                    this.apply_editor_diagnostics(&text, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn apply_editor_diagnostics(&mut self, text: &str, cx: &mut Context<Self>) {
+        let source = if self.lsp_bridge_ready {
+            self.lsp_diagnostics
+                .iter()
+                .map(|d| (d.range, d.message.clone(), d.severity))
+                .collect::<Vec<_>>()
+        } else {
+            self.engine_diagnostics
+                .iter()
+                .filter_map(|d| {
+                    let range = d.range.clone()?;
+                    let lsp = bridge::byte_range_to_lsp_range(text, range)?;
+                    let severity = match d.severity {
+                        tw_typst_engine::Severity::Error => 1,
+                        tw_typst_engine::Severity::Warning => 2,
+                    };
+                    Some((lsp, d.message.clone(), severity))
+                })
+                .collect()
+        };
+
+        self.editor.update(cx, |ed, cx| {
+            let rope = gpui_component::Rope::from(text);
+            let Some(set) = ed.diagnostics_mut() else {
+                return;
+            };
+            set.reset(&rope);
+            for (range, message, severity) in source {
+                let sev = match severity {
+                    1 => lsp_types::DiagnosticSeverity::ERROR,
+                    _ => lsp_types::DiagnosticSeverity::WARNING,
+                };
+                set.push(
+                    gpui_base::input::Diagnostic::new(range.start..range.end, message)
+                        .with_severity(sev)
+                        .with_source("typst"),
+                );
+            }
+            cx.notify();
+        });
+    }
+
+    pub fn save_settings(&mut self) {
+        if let Some(path) = self.settings_path.clone() {
+            settings::save(&path, &self.settings).ok();
+        }
+    }
+
+    pub fn save_usage(&mut self) {
+        if let Some(path) = self.usage_path.clone() {
+            self.usage.save(&path).ok();
+        }
+    }
+
+    pub(crate) fn insert_symbol(
+        &mut self,
+        entry: &tw_symbols::SymbolEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = tw_symbols::unicode_form(entry);
+        self.editor.update(cx, |ed, cx| {
+            ed.insert(text, window, cx);
+        });
+        self.usage.record_use(&entry.path);
+        self.save_usage();
+        cx.notify();
+    }
+
+    pub(crate) fn jump_to_byte(
+        &mut self,
+        byte: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = self.editor_text(cx);
+        let Some(pos) = tw_text::byte_to_utf16_pos(&text, byte) else {
+            return;
+        };
+        self.editor.update(cx, |ed, cx| {
+            ed.set_cursor_position(
+                lsp_types::Position {
+                    line: pos.line,
+                    character: pos.character,
+                },
+                window,
+                cx,
+            );
+        });
+        cx.notify();
+    }
+
+    fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            self.compile_status = CompileStatus::Failed(format!("无法读取 {}", path.display()));
+            cx.notify();
+            return;
+        };
+        self.file_path = Some(path.clone());
+        self.editor.update(cx, |ed, cx| {
+            ed.set_value(text, window, cx);
+        });
+        if let Some(lsp) = self.lsp.as_ref() {
+            lsp.client.did_open(
+                &crate::providers::path_to_uri(&path),
+                &std::fs::read_to_string(&path).unwrap_or_default(),
+            );
+        }
+        cx.notify();
+    }
+
+    fn write_to_path(&mut self, path: PathBuf, _window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.editor_text(cx);
+        match std::fs::write(&path, text) {
+            Ok(()) => {
+                self.file_path = Some(path.clone());
+            }
+            Err(e) => {
+                self.compile_status = CompileStatus::Failed(format!("保存失败：{e}"));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn handle_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.file_path.clone() {
+            Some(path) => self.write_to_path(path, window, cx),
+            None => self.handle_save_as(window, cx),
+        }
+    }
+
+    pub fn handle_save_as(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let task = cx.prompt_for_new_path(std::path::Path::new(""), None);
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(path))) = task.await else {
+                return;
+            };
+            let _ = window;
+            this.update(cx, |this, cx| {
+                this.pending_save_as = Some(path);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn handle_open(&mut self, cx: &mut Context<Self>) {
+        let task = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = task.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                // Window access for set_value happens in drain_pending_open
+                // on the next frame.
+                this.pending_open = Some(path);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn handle_export_pdf(&mut self, cx: &mut Context<Self>) {
+        let engine = Arc::clone(&self.engine);
+        let task = cx.background_spawn(async move { engine.export_pdf(Duration::from_secs(10)) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| match result {
+                Ok(bytes) => {
+                    this.compile_status = CompileStatus::Ok(0);
+                    this.pending_pdf = Some(bytes);
+                    cx.notify();
+                }
+                Err(EngineError::Timeout) => {
+                    this.compile_status = CompileStatus::Failed("导出超时".to_string());
+                    cx.notify();
+                }
+                Err(e) => {
+                    this.compile_status = CompileStatus::Failed(format!("导出失败：{e}"));
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn drain_pending_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(path) = self.pending_open.take() {
+            self.open_path(path, window, cx);
+        }
+        if let Some(path) = self.pending_save_as.take() {
+            self.write_to_path(path, window, cx);
+        }
+        if let Some(bytes) = self.pending_pdf.take() {
+            let task = cx.prompt_for_new_path(std::path::Path::new(""), None);
+            cx.spawn(async move |this, cx| {
+                let Ok(Ok(Some(path))) = task.await else {
+                    return;
+                };
+                let mut pdf_path = path;
+                pdf_path.set_extension("pdf");
+                let result = std::fs::write(&pdf_path, bytes);
+                this.update(cx, |this, cx| {
+                    this.compile_status = match result {
+                        Ok(()) => CompileStatus::Ok(0),
+                        Err(e) => CompileStatus::Failed(format!("PDF 写入失败：{e}")),
+                    };
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
+    }
+
+    fn toggle_side(&mut self, cx: &mut Context<Self>) {
+        self.settings.preview_side = match self.settings.preview_side {
+            PreviewSide::Right => PreviewSide::Left,
+            PreviewSide::Left => PreviewSide::Right,
+        };
+        self.save_settings();
+        cx.notify();
+    }
+
+    /// Switch the right pane between preview and the symbol palette.
+    pub fn set_right_tab(&mut self, tab: RightTab, cx: &mut Context<Self>) {
+        self.settings.right_tab = tab;
+        self.save_settings();
+        cx.notify();
+    }
+
+    fn toggle_tab(&mut self, cx: &mut Context<Self>) {
+        self.settings.right_tab = match self.settings.right_tab {
+            RightTab::Preview => RightTab::Symbols,
+            RightTab::Symbols => RightTab::Preview,
+        };
+        self.save_settings();
+        cx.notify();
+    }
+
+    fn toggle_diagnostics(&mut self, cx: &mut Context<Self>) {
+        self.settings.diagnostics_visible = !self.settings.diagnostics_visible;
+        self.save_settings();
+        cx.notify();
+    }
+
+    fn render_toolbar_button(&self, label: &str, active: bool, cx: &gpui::App) -> gpui::Div {
+        let theme = cx.theme().clone();
+        let (fg, bg) = if active {
+            (theme.accent_foreground, theme.accent)
+        } else {
+            (theme.secondary_foreground, theme.secondary)
+        };
+        div()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .text_size(rems(0.8))
+            .text_color(fg)
+            .bg(bg)
+            .hover(move |s| s.bg(theme.secondary_hover))
+            .cursor_pointer()
+            .child(label.to_string())
+    }
+
+    fn render_status_bar(&self, cx: &gpui::App) -> gpui::Div {
+        let theme = cx.theme().clone();
+        let (status_text, status_color) = match &self.compile_status {
+            CompileStatus::Compiling => ("编译中…".to_string(), theme.muted_foreground),
+            CompileStatus::Ok(ms) => (format!("已编译（{ms}ms）"), theme.success),
+            CompileStatus::Failed(e) => (format!("错误：{e}"), theme.danger),
+        };
+        let lsp_state = if self.lsp_bridge_ready {
+            "tinymist 已连接"
+        } else {
+            "tinymist 未连接（仅本地检查）"
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .px_3()
+            .h(px(26.))
+            .w_full()
+            .bg(theme.background)
+            .border_t_1()
+            .border_color(theme.border)
+            .text_size(rems(0.75))
+            .text_color(theme.muted_foreground)
+            .child(
+                div()
+                    .text_color(status_color)
+                    .child(gpui::SharedString::from(status_text)),
+            )
+            .child(format!(
+                "{} 字 / {} 词 / {} 行",
+                self.stats.chars, self.stats.words, self.stats.lines
+            ))
+            .child(lsp_state)
+    }
+
+    fn render_editor_pane(&self, cx: &gpui::App) -> gpui::Div {
+        div()
+            .size_full()
+            .bg(cx.theme().background)
+            .child(Editor::new(&self.editor).h_full())
+    }
+
+    pub(crate) fn effective_diagnostics(&self, cx: &App) -> Vec<DiagEntry> {
+        if self.lsp_bridge_ready {
+            self.lsp_diagnostics.clone()
+        } else {
+            let text = self.editor_text(cx);
+            self.engine_diagnostics
+                .iter()
+                .filter_map(|d| {
+                    let range = d.range.clone()?;
+                    let lsp = bridge::byte_range_to_lsp_range(&text, range)?;
+                    Some(DiagEntry {
+                        severity: match d.severity {
+                            tw_typst_engine::Severity::Error => 1,
+                            tw_typst_engine::Severity::Warning => 2,
+                        },
+                        message: d.message.clone(),
+                        range: lsp,
+                        line_label: (lsp.start.line + 1).to_string(),
+                    })
+                })
+                .collect()
+        }
+    }
+}
+
+impl Render for WorkspaceView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.drain_pending_open(window, cx);
+        let theme = cx.theme().clone();
+
+        let editor_pane = self.render_editor_pane(cx);
+        let (left, right) = match self.settings.preview_side {
+            PreviewSide::Right => (editor_pane, self.render_right_pane(window, cx)),
+            PreviewSide::Left => (self.render_right_pane(window, cx), editor_pane),
+        };
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(theme.background)
+            .text_color(theme.foreground)
+            .on_action(cx.listener(|this, _: &New, window, cx| {
+                this.file_path = None;
+                this.editor.update(cx, |ed, cx| {
+                    ed.set_value(String::new(), window, cx);
+                });
+                this.engine.submit(this.editor_text(cx));
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &Open, _, cx| this.handle_open(cx)))
+            .on_action(cx.listener(|this, _: &Save, window, cx| this.handle_save(window, cx)))
+            .on_action(cx.listener(|this, _: &SaveAs, window, cx| this.handle_save_as(window, cx)))
+            .on_action(cx.listener(|this, _: &ExportPdf, _, cx| this.handle_export_pdf(cx)))
+            .on_action(cx.listener(|this, _: &TogglePreviewSide, _, cx| this.toggle_side(cx)))
+            .on_action(cx.listener(|this, _: &ToggleSymbolsTab, _, cx| this.toggle_tab(cx)))
+            .on_action(
+                cx.listener(|this, _: &ToggleDiagnostics, _, cx| this.toggle_diagnostics(cx)),
+            )
+            .on_action(cx.listener(|this, _: &RefreshPreview, _, cx| {
+                this.engine.submit(this.editor_text(cx));
+                this.compile_status = CompileStatus::Compiling;
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .h(px(38.))
+                    .w_full()
+                    .bg(theme.background)
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(
+                        div()
+                            .text_size(rems(0.9))
+                            .text_color(theme.foreground)
+                            .child(SharedString::from(
+                                self.file_path
+                                    .as_ref()
+                                    .map(|p| p.display().to_string())
+                                    .unwrap_or_else(|| "未命名.typ".into()),
+                            )),
+                    )
+                    .child(gpui::div().flex_1())
+                    .child(
+                        div()
+                            .id("btn-side")
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.toggle_side(cx)),
+                            )
+                            .child(self.render_toolbar_button("预览换边", false, cx)),
+                    )
+                    .child(
+                        div()
+                            .id("btn-tab")
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.toggle_tab(cx)),
+                            )
+                            .child(self.render_toolbar_button(
+                                match self.settings.right_tab {
+                                    RightTab::Preview => "符号面板",
+                                    RightTab::Symbols => "预览",
+                                },
+                                false,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("btn-diag")
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.toggle_diagnostics(cx)),
+                            )
+                            .child(self.render_toolbar_button(
+                                "诊断",
+                                self.settings.diagnostics_visible,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("btn-pdf")
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.handle_export_pdf(cx)),
+                            )
+                            .child(self.render_toolbar_button("导出 PDF", false, cx)),
+                    ),
+            )
+            .child(
+                h_resizable("main-split")
+                    .child(resizable_panel().child(left))
+                    .child(resizable_panel().child(right)),
+            )
+            .when(self.settings.diagnostics_visible, |this| {
+                this.child(crate::diagnostics_panel::render(self, window, cx))
+            })
+            .child(self.render_status_bar(cx))
+    }
+}
+
+/// Convert a tw-lsp range into an `lsp_types` range.
+fn lsp_range(range: tw_lsp::LspRange) -> lsp_types::Range {
+    lsp_types::Range {
+        start: lsp_types::Position {
+            line: range.start.line,
+            character: range.start.character,
+        },
+        end: lsp_types::Position {
+            line: range.end.line,
+            character: range.end.character,
+        },
+    }
+}

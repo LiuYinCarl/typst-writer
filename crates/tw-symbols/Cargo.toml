@@ -1,0 +1,20 @@
+[package]
+name = "tw-symbols"
+description = "Symbol catalog for typst-writer: codex enumeration, categories, search, favorites"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+codex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+pretty_assertions.workspace = true
+
+[lints]
+workspace = true

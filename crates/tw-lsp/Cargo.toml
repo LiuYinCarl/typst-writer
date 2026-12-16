@@ -1,0 +1,23 @@
+[package]
+name = "tw-lsp"
+description = "tinymist LSP client for typst-writer: JSON-RPC over stdio, diagnostics, completion"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+crossbeam-channel.workspace = true
+thiserror.workspace = true
+log.workspace = true
+percent-encoding = "2"
+
+[dev-dependencies]
+proptest.workspace = true
+pretty_assertions.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true
