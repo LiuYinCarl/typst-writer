@@ -1,5 +1,7 @@
 //! Bottom diagnostics list.
 
+use std::path::PathBuf;
+
 use gpui::{
     InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
@@ -20,6 +22,10 @@ pub struct DiagEntry {
     pub message: String,
     pub range: Range,
     pub line_label: String,
+    /// Set for diagnostics that belong to another source file (for example a
+    /// failed `#include`). Those rows are informative only because the editor
+    /// currently edits a single main file.
+    pub file: Option<PathBuf>,
 }
 
 pub fn render(
@@ -31,7 +37,8 @@ pub fn render(
     let entries = this.effective_diagnostics(cx);
     let rows: Vec<gpui::AnyElement> = entries
         .iter()
-        .map(|entry| {
+        .enumerate()
+        .map(|(index, entry)| {
             let (chip_text, chip_color) = match entry.severity {
                 1 => ("E", theme.danger),
                 2 => ("W", theme.warning),
@@ -39,10 +46,14 @@ pub fn render(
             };
             let line = entry.range.start.line;
             let character = entry.range.start.character;
+            let location = match &entry.file {
+                Some(path) if entry.line_label.is_empty() => path.display().to_string(),
+                Some(path) => format!("{}:{}", path.display(), entry.line_label),
+                None => format!("行 {}", entry.line_label),
+            };
+            let external = entry.file.is_some();
             div()
-                .id(gpui::ElementId::Name(
-                    format!("diag-{}-{}-{}", line, character, entry.message.len()).into(),
-                ))
+                .id(gpui::ElementId::Name(format!("diag-{index}").into()))
                 .flex()
                 .items_center()
                 .gap_2()
@@ -50,9 +61,13 @@ pub fn render(
                 .py_0p5()
                 .text_size(rems(0.75))
                 .hover(|el| el.bg(theme.secondary_hover))
-                .cursor_pointer()
+                .when(!external, |el| el.cursor_pointer())
                 .on_mouse_down(MouseButton::Left, {
+                    let file = entry.file.clone();
                     cx.listener(move |this, _, window, cx| {
+                        if file.is_some() {
+                            return;
+                        }
                         let text = this.editor_text(cx);
                         if let Some(byte) =
                             tw_text::utf16_pos_to_byte(&text, Utf16Pos { line, character })
@@ -72,7 +87,7 @@ pub fn render(
                 .child(
                     div()
                         .text_color(theme.muted_foreground)
-                        .child(gpui::SharedString::from(format!("行 {}", entry.line_label))),
+                        .child(gpui::SharedString::from(location)),
                 )
                 .child(
                     div()

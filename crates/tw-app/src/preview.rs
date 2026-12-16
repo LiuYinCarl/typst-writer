@@ -74,7 +74,9 @@ impl WorkspaceView {
                     .id("preview-scroll")
                     .relative()
                     .flex_1()
-                    .overflow_y_scroll()
+                    // Zoomed pages can exceed the pane width; both axes must
+                    // remain reachable instead of clipping the right side.
+                    .overflow_scroll()
                     .child(
                         canvas(
                             {
@@ -327,21 +329,22 @@ impl WorkspaceView {
         let mut elements = Vec::new();
         if !favorites.is_empty() {
             elements.push(section_label("收藏", &theme));
-            elements.push(grid_of(self, favorites, cx));
+            elements.push(grid_of(self, favorites, "favorites", cx));
         }
         if !recent.is_empty() {
             elements.push(section_label("最近使用", &theme));
-            elements.push(grid_of(self, recent, cx));
+            elements.push(grid_of(self, recent, "recent", cx));
         }
         if !query.is_empty() {
             elements.push(section_label(&format!("搜索：{query}"), &theme));
         }
-        elements.push(grid_of(self, &entries, cx));
+        elements.push(grid_of(self, &entries, "entries", cx));
         return elements;
 
         fn grid_of(
             this: &WorkspaceView,
             indices: &[usize],
+            section: &str,
             cx: &mut gpui::Context<WorkspaceView>,
         ) -> gpui::AnyElement {
             let theme = cx.theme().clone();
@@ -353,7 +356,9 @@ impl WorkspaceView {
                 let name = entry.path.clone();
                 cells.push(
                     div()
-                        .id(gpui::ElementId::Name(format!("sym-{name}").into()))
+                        .id(gpui::ElementId::Name(
+                            format!("sym-{section}-{name}").into(),
+                        ))
                         .flex()
                         .flex_col()
                         .items_center()
@@ -420,8 +425,21 @@ fn handle_page_click(
     let Some(output) = this.last_output.clone() else {
         return;
     };
-    let x = (click.x - bounds.origin.x).to_f64().max(0.0);
-    let y = (click.y - bounds.origin.y).to_f64().max(0.0);
+    let Some(page_image) = output.pages.get(page) else {
+        return;
+    };
+    let local_x = (click.x - bounds.origin.x).to_f64().max(0.0);
+    let local_y = (click.y - bounds.origin.y).to_f64().max(0.0);
+    let Some((x, y)) = crate::bridge::display_point_to_page_pixel(
+        local_x,
+        local_y,
+        bounds.size.width.to_f64(),
+        bounds.size.height.to_f64(),
+        page_image.width_px,
+        page_image.height_px,
+    ) else {
+        return;
+    };
     if let Some(range) = output.jump_from_click(page, x, y) {
         let start = range.start;
         this.jump_to_byte(start, window, cx);

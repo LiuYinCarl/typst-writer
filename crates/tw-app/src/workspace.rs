@@ -2,7 +2,7 @@
 //! preview / symbol pane on the other, plus toolbar, diagnostics panel and
 //! status bar.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -176,9 +176,11 @@ impl WorkspaceView {
         // `set_value` suppresses change events, so the engine and stats are
         // updated explicitly here.
         if let Some(path) = initial_file {
+            let path = absolute_path(path);
             match std::fs::read_to_string(&path) {
                 Ok(text) => {
                     this.file_path = Some(path.clone());
+                    this.engine.set_root_dir(document_root(Some(&path)));
                     this.editor.update(cx, |ed, cx| {
                         ed.set_value(text.clone(), window, cx);
                     });
@@ -272,27 +274,23 @@ impl WorkspaceView {
             Ok(pair) => pair,
             Err(_) => return,
         };
-        let uri = self
+        let uri = document_uri(self.file_path.as_deref());
+        let root_path = self
             .file_path
             .as_deref()
-            .map(crate::providers::path_to_uri)
-            .unwrap_or_else(|| "file:///untitled.typ".to_string());
-        client.initialize(None).ok();
+            .and_then(Path::parent)
+            .filter(|path| !path.as_os_str().is_empty())
+            .and_then(Path::to_str);
+        if let Err(error) = client.initialize(root_path) {
+            log::warn!("tw-app: tinymist initialize failed: {error}");
+            return;
+        }
         let text = self.editor_text(cx);
         client.did_open(&uri, &text);
 
         // Wire the tinymist-backed providers into the editor (completion,
         // hover, go-to-definition).
-        let bridge = std::rc::Rc::new(crate::providers::LspBridge {
-            client: client.clone(),
-            uri: uri.clone(),
-        });
-        self.editor.update(cx, |ed, _| {
-            let lsp = ed.lsp_mut();
-            lsp.completion_provider = Some(bridge.clone());
-            lsp.hover_provider = Some(bridge.clone());
-            lsp.definition_provider = Some(bridge.clone());
-        });
+        self.install_lsp_providers(client.clone(), uri.clone(), cx);
 
         self.lsp = Some(crate::providers::ConnectedLsp {
             client,
@@ -321,7 +319,24 @@ impl WorkspaceView {
 
     fn on_lsp_event(&mut self, event: tw_lsp::LspEvent, cx: &mut Context<Self>) {
         match event {
-            tw_lsp::LspEvent::PublishDiagnostics { diagnostics, .. } => {
+            tw_lsp::LspEvent::PublishDiagnostics {
+                uri,
+                version,
+                diagnostics,
+            } => {
+                let Some(active) = self.lsp.as_ref() else {
+                    return;
+                };
+                // Ignore diagnostics left over from a previous document or
+                // an older edit version. Tinymist reports batching latency,
+                // so results can arrive after the editor has moved on.
+                if active.uri != uri
+                    || version.is_some_and(|version| {
+                        version < 0 || Some(version as u64) != Some(self.changed_version)
+                    })
+                {
+                    return;
+                }
                 let text = self.editor_text(cx);
                 self.lsp_diagnostics = diagnostics
                     .iter()
@@ -336,6 +351,7 @@ impl WorkspaceView {
                             .checked_add(1)
                             .map(|l| l.to_string())
                             .unwrap_or_default(),
+                        file: None,
                     })
                     .collect();
                 if self.lsp_bridge_ready {
@@ -345,9 +361,57 @@ impl WorkspaceView {
             }
             tw_lsp::LspEvent::ServerMessage { .. } => {}
             tw_lsp::LspEvent::Exited(_) => {
+                self.lsp = None;
                 self.lsp_bridge_ready = false;
+                self.lsp_diagnostics.clear();
+                self.clear_lsp_providers(cx);
+                let text = self.editor_text(cx);
+                self.apply_editor_diagnostics(&text, cx);
                 cx.notify();
             }
+        }
+    }
+
+    fn install_lsp_providers(
+        &self,
+        client: tw_lsp::ClientHandle,
+        uri: String,
+        cx: &mut Context<Self>,
+    ) {
+        let bridge = std::rc::Rc::new(crate::providers::LspBridge { client, uri });
+        self.editor.update(cx, |ed, cx| {
+            let lsp = ed.lsp_mut();
+            lsp.completion_provider = Some(bridge.clone());
+            lsp.hover_provider = Some(bridge.clone());
+            lsp.definition_provider = Some(bridge.clone());
+            ed.refresh(cx);
+        });
+    }
+
+    fn clear_lsp_providers(&self, cx: &mut Context<Self>) {
+        self.editor.update(cx, |ed, cx| {
+            let lsp = ed.lsp_mut();
+            lsp.completion_provider = None;
+            lsp.hover_provider = None;
+            lsp.definition_provider = None;
+            ed.refresh(cx);
+        });
+    }
+
+    /// Reset the language server's view to a newly loaded document and
+    /// re-point all editor providers at its URI.
+    fn reset_lsp_document(&mut self, uri: String, text: &str, cx: &mut Context<Self>) {
+        self.lsp_diagnostics.clear();
+        self.changed_version = 1;
+        if let Some(lsp) = self.lsp.as_ref() {
+            let old_uri = lsp.uri.clone();
+            let client = lsp.client.clone();
+            client.did_close(&old_uri);
+            client.did_open(&uri, text);
+            if let Some(lsp) = self.lsp.as_mut() {
+                lsp.uri = uri.clone();
+            }
+            self.install_lsp_providers(client, uri, cx);
         }
     }
 
@@ -392,6 +456,9 @@ impl WorkspaceView {
         } else {
             self.engine_diagnostics
                 .iter()
+                // Byte ranges for diagnostics in other files are relative to
+                // those files and must not be painted onto the main editor.
+                .filter(|d| d.file.is_none())
                 .filter_map(|d| {
                     let range = d.range.clone()?;
                     let lsp = bridge::byte_range_to_lsp_range(text, range)?;
@@ -413,7 +480,10 @@ impl WorkspaceView {
             for (range, message, severity) in source {
                 let sev = match severity {
                     1 => lsp_types::DiagnosticSeverity::ERROR,
-                    _ => lsp_types::DiagnosticSeverity::WARNING,
+                    2 => lsp_types::DiagnosticSeverity::WARNING,
+                    3 => lsp_types::DiagnosticSeverity::INFORMATION,
+                    4 => lsp_types::DiagnosticSeverity::HINT,
+                    _ => lsp_types::DiagnosticSeverity::INFORMATION,
                 };
                 set.push(
                     gpui_base::input::Diagnostic::new(range.start..range.end, message)
@@ -433,7 +503,15 @@ impl WorkspaceView {
 
     pub fn save_usage(&mut self) {
         if let Some(path) = self.usage_path.clone() {
-            self.usage.save(&path).ok();
+            if let Some(parent) = path.parent()
+                && let Err(error) = std::fs::create_dir_all(parent)
+            {
+                log::warn!("tw-app: failed to create data directory: {error}");
+                return;
+            }
+            if let Err(error) = self.usage.save(&path) {
+                log::warn!("tw-app: failed to save symbol usage: {error}");
+            }
         }
     }
 
@@ -475,30 +553,61 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    fn load_document(
+        &mut self,
+        text: String,
+        path: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let root_dir = document_root(path.as_deref());
+        self.file_path = path;
+        let uri = document_uri(self.file_path.as_deref());
+        self.editor.update(cx, |ed, cx| {
+            ed.set_value(text.clone(), window, cx);
+        });
+        self.stats = DocumentBuffer::from_str(&text).stats();
+        self.engine_diagnostics.clear();
+        self.lsp_diagnostics.clear();
+        self.last_output = None;
+        self.compiled_version = 0;
+        self.pages.clear();
+        self.page_sizes.clear();
+        self.page_bounds.lock().unwrap().clear();
+        self.compile_status = CompileStatus::Compiling;
+        self.engine.set_root_dir(root_dir);
+        self.engine.submit(text.clone());
+        self.reset_lsp_document(uri, &text, cx);
+        self.apply_editor_diagnostics(&text, cx);
+        cx.notify();
+    }
+
     fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let path = absolute_path(path);
         let Ok(text) = std::fs::read_to_string(&path) else {
             self.compile_status = CompileStatus::Failed(format!("无法读取 {}", path.display()));
             cx.notify();
             return;
         };
-        self.file_path = Some(path.clone());
-        self.editor.update(cx, |ed, cx| {
-            ed.set_value(text, window, cx);
-        });
-        if let Some(lsp) = self.lsp.as_ref() {
-            lsp.client.did_open(
-                &crate::providers::path_to_uri(&path),
-                &std::fs::read_to_string(&path).unwrap_or_default(),
-            );
-        }
-        cx.notify();
+        self.load_document(text, Some(path), window, cx);
     }
 
     fn write_to_path(&mut self, path: PathBuf, _window: &mut Window, cx: &mut Context<Self>) {
+        let path = absolute_path(path);
         let text = self.editor_text(cx);
-        match std::fs::write(&path, text) {
+        let path_changed = self.file_path.as_deref() != Some(path.as_path());
+        match std::fs::write(&path, &text) {
             Ok(()) => {
-                self.file_path = Some(path.clone());
+                self.file_path = Some(path);
+                if path_changed {
+                    let uri = document_uri(self.file_path.as_deref());
+                    self.engine
+                        .set_root_dir(document_root(self.file_path.as_deref()));
+                    self.engine.submit(text.clone());
+                    self.compile_status = CompileStatus::Compiling;
+                    self.reset_lsp_document(uri, &text, cx);
+                    self.apply_editor_diagnostics(&text, cx);
+                }
             }
             Err(e) => {
                 self.compile_status = CompileStatus::Failed(format!("保存失败：{e}"));
@@ -710,16 +819,37 @@ impl WorkspaceView {
             self.engine_diagnostics
                 .iter()
                 .filter_map(|d| {
-                    let range = d.range.clone()?;
-                    let lsp = bridge::byte_range_to_lsp_range(&text, range)?;
+                    let (range, line_label) = if d.file.is_some() {
+                        // External-file byte ranges cannot be converted with
+                        // the main document's text. The row stays informative
+                        // and displays the originating path instead.
+                        (
+                            lsp_types::Range {
+                                start: lsp_types::Position {
+                                    line: 0,
+                                    character: 0,
+                                },
+                                end: lsp_types::Position {
+                                    line: 0,
+                                    character: 0,
+                                },
+                            },
+                            String::new(),
+                        )
+                    } else {
+                        let byte_range = d.range.clone()?;
+                        let range = bridge::byte_range_to_lsp_range(&text, byte_range)?;
+                        (range, (range.start.line + 1).to_string())
+                    };
                     Some(DiagEntry {
                         severity: match d.severity {
                             tw_typst_engine::Severity::Error => 1,
                             tw_typst_engine::Severity::Warning => 2,
                         },
                         message: d.message.clone(),
-                        range: lsp,
-                        line_label: (lsp.start.line + 1).to_string(),
+                        range,
+                        line_label,
+                        file: d.file.clone(),
                     })
                 })
                 .collect()
@@ -745,12 +875,7 @@ impl Render for WorkspaceView {
             .bg(theme.background)
             .text_color(theme.foreground)
             .on_action(cx.listener(|this, _: &New, window, cx| {
-                this.file_path = None;
-                this.editor.update(cx, |ed, cx| {
-                    ed.set_value(String::new(), window, cx);
-                });
-                this.engine.submit(this.editor_text(cx));
-                cx.notify();
+                this.load_document(String::new(), None, window, cx);
             }))
             .on_action(cx.listener(|this, _: &Open, _, cx| this.handle_open(cx)))
             .on_action(cx.listener(|this, _: &Save, window, cx| this.handle_save(window, cx)))
@@ -849,6 +974,25 @@ impl Render for WorkspaceView {
     }
 }
 
+/// URI used for the active editor document.
+fn document_uri(path: Option<&Path>) -> String {
+    path.map(crate::providers::path_to_uri)
+        .unwrap_or_else(|| "file:///untitled.typ".to_string())
+}
+
+/// Directory used by the Typst engine to resolve relative resources.
+fn document_root(path: Option<&Path>) -> Option<PathBuf> {
+    path.and_then(Path::parent)
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+}
+
+/// Resolve a user-supplied path against the current directory so LSP URIs and
+/// Typst resource roots are always absolute.
+fn absolute_path(path: PathBuf) -> PathBuf {
+    std::path::absolute(&path).unwrap_or(path)
+}
+
 /// Convert a tw-lsp range into an `lsp_types` range.
 fn lsp_range(range: tw_lsp::LspRange) -> lsp_types::Range {
     lsp_types::Range {
@@ -860,5 +1004,41 @@ fn lsp_range(range: tw_lsp::LspRange) -> lsp_types::Range {
             line: range.end.line,
             character: range.end.character,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn document_uri_uses_untitled_fallback_and_encodes_paths() {
+        assert_eq!(document_uri(None), "file:///untitled.typ");
+        let uri = document_uri(Some(Path::new("/tmp/my notes/文档.typ")));
+        assert!(uri.starts_with("file:///tmp/my%20notes/"));
+        assert!(uri.ends_with(".typ"));
+    }
+
+    #[test]
+    fn document_root_is_the_parent_directory() {
+        assert_eq!(
+            document_root(Some(Path::new("/tmp/project/main.typ"))),
+            Some(PathBuf::from("/tmp/project"))
+        );
+        assert_eq!(
+            document_root(Some(Path::new("/main.typ"))),
+            Some(PathBuf::from("/"))
+        );
+        assert_eq!(document_root(None), None);
+    }
+
+    #[test]
+    fn absolute_path_resolves_against_the_working_directory() {
+        let resolved = absolute_path(PathBuf::from("relative-doc.typ"));
+        assert!(resolved.is_absolute());
+        assert_eq!(
+            resolved.file_name(),
+            Some(std::ffi::OsStr::new("relative-doc.typ"))
+        );
     }
 }

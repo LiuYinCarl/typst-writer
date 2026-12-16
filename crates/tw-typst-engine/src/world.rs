@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use jiff::Zoned;
 use typst::LibraryExt;
 use typst::diag::{FileError, FileResult, PackageError};
 use typst::foundations::{Bytes, Datetime, Duration};
@@ -165,6 +166,10 @@ impl TwWorld {
         self.source = Arc::new(Source::new(self.main_id, text));
     }
 
+    pub fn set_root_dir(&mut self, root_dir: Option<PathBuf>) {
+        self.root_dir = root_dir;
+    }
+
     /// Human-facing path for a file id: resolved against `root_dir` when the
     /// file belongs to the project and a root is configured.
     pub fn file_path(&self, id: FileId) -> PathBuf {
@@ -263,25 +268,17 @@ impl World for TwWorld {
     }
 
     fn today(&self, offset: Option<Duration>) -> Option<Datetime> {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
-        let mut secs = now.as_secs() as i64;
-        if let Some(offset) = offset {
-            // typst `Duration` exposes its parts via `decompose`.
-            let [weeks, days, hours, minutes, seconds] = offset.decompose();
-            secs +=
-                weeks * 7 * 24 * 3600 + days * 24 * 3600 + hours * 3600 + minutes * 60 + seconds;
+        match offset {
+            // Typst's World contract requires the local date/time when no
+            // explicit offset is requested.
+            None => local_datetime(),
+            Some(offset) => {
+                let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+                let now_secs = i64::try_from(now.as_secs()).ok()?;
+                let secs = now_secs.checked_add(duration_seconds(offset)?)?;
+                datetime_from_unix_seconds(secs)
+            }
         }
-        let days = secs.div_euclid(24 * 3600);
-        let time_of_day = secs.rem_euclid(24 * 3600);
-        let (year, month, day) = civil_from_days(days);
-        Datetime::from_ymd_hms(
-            year as i32,
-            month,
-            day,
-            (time_of_day / 3600) as u8,
-            ((time_of_day % 3600) / 60) as u8,
-            (time_of_day % 60) as u8,
-        )
     }
 }
 
@@ -303,8 +300,51 @@ pub(crate) fn main_file_id() -> FileId {
     })
 }
 
+/// Current date and time in the operating system's local timezone.
+fn local_datetime() -> Option<Datetime> {
+    let now = Zoned::now();
+    Datetime::from_ymd_hms(
+        i32::from(now.year()),
+        u8::try_from(now.month()).ok()?,
+        u8::try_from(now.day()).ok()?,
+        u8::try_from(now.hour()).ok()?,
+        u8::try_from(now.minute()).ok()?,
+        u8::try_from(now.second()).ok()?,
+    )
+}
+
+/// Convert Typst's calendar-based duration into a checked number of seconds.
+fn duration_seconds(offset: Duration) -> Option<i64> {
+    let [weeks, days, hours, minutes, seconds] = offset.decompose();
+    let parts = [
+        weeks.checked_mul(7 * 24 * 60 * 60)?,
+        days.checked_mul(24 * 60 * 60)?,
+        hours.checked_mul(60 * 60)?,
+        minutes.checked_mul(60)?,
+        seconds,
+    ];
+    parts
+        .into_iter()
+        .try_fold(0i64, |total, part| total.checked_add(part))
+}
+
+/// Convert seconds since the Unix epoch into a Typst date-time value.
+fn datetime_from_unix_seconds(secs: i64) -> Option<Datetime> {
+    let days = secs.div_euclid(24 * 60 * 60);
+    let time_of_day = secs.rem_euclid(24 * 60 * 60);
+    let (year, month, day) = civil_from_days(days);
+    Datetime::from_ymd_hms(
+        i32::try_from(year).ok()?,
+        month,
+        day,
+        (time_of_day / 3600) as u8,
+        ((time_of_day % 3600) / 60) as u8,
+        (time_of_day % 60) as u8,
+    )
+}
+
 /// Convert days since the Unix epoch into a civil (year, month, day) triple.
-/// Howard Hinnant's algorithm; keeps the engine free of a timezone crate.
+/// Howard Hinnant's algorithm, used for explicit UTC offsets.
 fn civil_from_days(days: i64) -> (i64, u8, u8) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -317,4 +357,61 @@ fn civil_from_days(days: i64) -> (i64, u8, u8) {
     let month = if mp < 10 { mp + 3 } else { mp - 9 } as u8;
     let year = if month <= 2 { year + 1 } else { year };
     (year, month, day)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unix_epoch_converts_to_expected_datetime() {
+        let datetime = datetime_from_unix_seconds(0).expect("epoch is valid");
+        assert_eq!(datetime.year(), Some(1970));
+        assert_eq!(datetime.month(), Some(1));
+        assert_eq!(datetime.day(), Some(1));
+        assert_eq!(datetime.hour(), Some(0));
+        assert_eq!(datetime.minute(), Some(0));
+        assert_eq!(datetime.second(), Some(0));
+    }
+
+    #[test]
+    fn unix_timestamp_conversion_handles_leap_day_and_negative_time() {
+        let leap = datetime_from_unix_seconds(1_709_164_800).expect("valid timestamp");
+        assert_eq!(leap.year(), Some(2024));
+        assert_eq!(leap.month(), Some(2));
+        assert_eq!(leap.day(), Some(29));
+        assert_eq!(leap.hour(), Some(0));
+
+        let before_epoch = datetime_from_unix_seconds(-1).expect("valid timestamp");
+        assert_eq!(before_epoch.year(), Some(1969));
+        assert_eq!(before_epoch.month(), Some(12));
+        assert_eq!(before_epoch.day(), Some(31));
+        assert_eq!(before_epoch.hour(), Some(23));
+        assert_eq!(before_epoch.minute(), Some(59));
+        assert_eq!(before_epoch.second(), Some(59));
+    }
+
+    #[test]
+    fn local_datetime_tracks_the_system_timezone() {
+        for _ in 0..3 {
+            let expected = Zoned::now();
+            let actual = local_datetime().expect("local clock is available");
+            let same_date = actual.year() == Some(i32::from(expected.year()))
+                && actual.month() == u8::try_from(expected.month()).ok()
+                && actual.day() == u8::try_from(expected.day()).ok();
+            if same_date {
+                // Allow a one-second boundary crossing while the test reads
+                // the clock.
+                let actual_secs = i64::from(actual.hour().unwrap()) * 3600
+                    + i64::from(actual.minute().unwrap()) * 60
+                    + i64::from(actual.second().unwrap());
+                let expected_secs = i64::from(expected.hour()) * 3600
+                    + i64::from(expected.minute()) * 60
+                    + i64::from(expected.second());
+                assert!((actual_secs - expected_secs).abs() <= 1);
+                return;
+            }
+        }
+        panic!("local_datetime did not match the system timezone");
+    }
 }

@@ -55,6 +55,7 @@ log = "0.4"
 futures = "0.3"
 image = "0.25"
 anyhow = "1"
+jiff = "0.2"
 
 # Dev / test
 tempfile = "3"

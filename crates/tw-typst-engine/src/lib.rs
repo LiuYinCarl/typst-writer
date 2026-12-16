@@ -98,6 +98,13 @@ impl Engine {
         let _ = self.cmd_tx.send(actor::Cmd::Submit { source });
     }
 
+    /// Update the root directory used to resolve relative resources such as
+    /// includes and images. Pass `None` for an unsaved/untitled document.
+    /// Takes effect on the next submitted source or blocking compile.
+    pub fn set_root_dir(&self, root_dir: Option<std::path::PathBuf>) {
+        let _ = self.cmd_tx.send(actor::Cmd::SetRoot { root_dir });
+    }
+
     /// The bounded stream of compiled outputs. Multiple receivers share one
     /// queue: each event is delivered to exactly one of them.
     pub fn events(&self) -> Receiver<EngineEvent> {

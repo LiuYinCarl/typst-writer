@@ -45,12 +45,15 @@ impl Default for EngineConfig {
 fn default_font_dirs() -> Vec<PathBuf> {
     #[cfg(target_os = "macos")]
     {
-        vec![
+        let mut dirs = vec![
             PathBuf::from("/System/Library/Fonts"),
             PathBuf::from("/System/Library/Fonts/Supplemental"),
             PathBuf::from("/Library/Fonts"),
-            PathBuf::from("~/Library/Fonts"),
-        ]
+        ];
+        if let Some(home) = std::env::var_os("HOME") {
+            dirs.push(PathBuf::from(home).join("Library/Fonts"));
+        }
+        dirs
     }
     #[cfg(not(target_os = "macos"))]
     {

@@ -65,8 +65,13 @@ const PATH_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
     .add(b'<')
     .add(b'>')
     .add(b'?')
+    .add(b'[')
+    .add(b'\\')
+    .add(b']')
+    .add(b'^')
     .add(b'`')
     .add(b'{')
+    .add(b'|')
     .add(b'}')
     .add(b'%');
 
@@ -160,6 +165,10 @@ mod tests {
         assert_eq!(
             file_uri_from_path("/weird#name%.typ"),
             "file:///weird%23name%25.typ"
+        );
+        assert_eq!(
+            file_uri_from_path("/tmp/a[b]^|\\c.typ"),
+            "file:///tmp/a%5Bb%5D%5E%7C%5Cc.typ"
         );
     }
 }

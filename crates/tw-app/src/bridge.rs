@@ -208,6 +208,37 @@ pub fn display_page_size(pane_w: Pixels, zoom: f32, page_w: f64, page_h: f64) ->
     (px(width as f32), px(height as f32))
 }
 
+/// Map a click in display coordinates (logical pixels) back to the rendered
+/// page bitmap's pixel coordinates.
+///
+/// `CompileOutput::jump_from_click` expects bitmap pixels at the engine's
+/// render resolution, while the preview scales the image to fit the pane and
+/// apply zoom. Without this inverse scale, click-to-source jumps drift toward
+/// the top-left whenever the displayed size differs from the bitmap size.
+pub fn display_point_to_page_pixel(
+    local_x: f64,
+    local_y: f64,
+    display_w: f64,
+    display_h: f64,
+    page_w_px: u32,
+    page_h_px: u32,
+) -> Option<(f64, f64)> {
+    if page_w_px == 0
+        || page_h_px == 0
+        || !local_x.is_finite()
+        || !local_y.is_finite()
+        || !display_w.is_finite()
+        || !display_h.is_finite()
+        || display_w <= 0.0
+        || display_h <= 0.0
+    {
+        return None;
+    }
+    let x = local_x * f64::from(page_w_px) / display_w;
+    let y = local_y * f64::from(page_h_px) / display_h;
+    (x.is_finite() && y.is_finite()).then_some((x, y))
+}
+
 #[cfg(test)]
 mod sizing_tests {
     use super::*;
@@ -239,5 +270,23 @@ mod sizing_tests {
         // Minimum width clamp.
         let (w, _) = display_page_size(px(10.0), 0.1, 595.0, 842.0);
         assert_eq!(w, px(120.0));
+    }
+
+    #[test]
+    fn display_click_is_scaled_back_to_page_bitmap_pixels() {
+        // A 1190x1680 bitmap shown at half size in a 595x840 viewport.
+        let (x, y) = display_point_to_page_pixel(297.5, 420.0, 595.0, 840.0, 1190, 1680).unwrap();
+        assert!((x - 595.0).abs() < f64::EPSILON);
+        assert!((y - 840.0).abs() < f64::EPSILON);
+
+        let (x, y) = display_point_to_page_pixel(0.0, 0.0, 595.0, 840.0, 1190, 1680).unwrap();
+        assert_eq!((x, y), (0.0, 0.0));
+    }
+
+    #[test]
+    fn display_click_scaling_rejects_degenerate_dimensions() {
+        assert!(display_point_to_page_pixel(0.0, 0.0, 0.0, 100.0, 10, 10).is_none());
+        assert!(display_point_to_page_pixel(0.0, 0.0, 100.0, 100.0, 0, 10).is_none());
+        assert!(display_point_to_page_pixel(f64::NAN, 0.0, 100.0, 100.0, 10, 10).is_none());
     }
 }

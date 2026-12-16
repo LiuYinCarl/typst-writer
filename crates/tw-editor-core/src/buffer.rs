@@ -135,6 +135,11 @@ impl DocumentBuffer {
         }
     }
 
+    /// Whether an explicit transaction is currently open.
+    pub(crate) fn in_transaction(&self) -> bool {
+        self.open_group.is_some()
+    }
+
     /// Undoes the most recent undo group.
     ///
     /// If a transaction is currently open, it is committed first (its

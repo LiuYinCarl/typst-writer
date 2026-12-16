@@ -6998,6 +6998,7 @@ name = "tw-typst-engine"
 version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
+ "jiff 0.2.46",
  "pretty_assertions",
  "tempfile",
  "thiserror 2.0.21",

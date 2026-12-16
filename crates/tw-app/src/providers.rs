@@ -33,8 +33,14 @@ impl CompletionProvider for LspBridge {
         let position = rope_offset_to_position(text, offset);
         cx.background_spawn(async move {
             let value = client.completion(&uri, position.line, position.character)?;
-            let response = completion_response_from_value(value)
-                .ok_or_else(|| anyhow::anyhow!("invalid completion response"))?;
+            let response = match value {
+                // A JSON null result means "no completion items", which is
+                // valid LSP output and should be an empty list rather than an
+                // error surfaced to the editor.
+                None => CompletionResponse::Array(Vec::new()),
+                Some(value) => completion_response_from_value(Some(value))
+                    .ok_or_else(|| anyhow::anyhow!("invalid completion response"))?,
+            };
             Ok(response)
         })
     }

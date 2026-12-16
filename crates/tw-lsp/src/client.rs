@@ -2,8 +2,8 @@
 //! automatic answers for server-to-client requests.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -88,9 +88,17 @@ pub enum LspEvent {
 }
 
 /// Non-blocking handle to a running language server client. Cheap to clone.
-#[derive(Clone)]
 pub struct ClientHandle {
     inner: Arc<Inner>,
+}
+
+impl Clone for ClientHandle {
+    fn clone(&self) -> Self {
+        self.inner.active_handles.fetch_add(1, Ordering::AcqRel);
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
 }
 
 impl std::fmt::Debug for ClientHandle {
@@ -104,11 +112,14 @@ struct Inner {
     writer: Mutex<Option<Sender<WriterCommand>>>,
     pending: Mutex<HashMap<i64, Sender<Result<Value, LspError>>>>,
     next_id: AtomicI64,
+    active_handles: AtomicUsize,
     closed: AtomicBool,
+    shutdown_lock: Mutex<()>,
+    reader_done: Mutex<bool>,
+    reader_done_cv: Condvar,
     request_timeout: Duration,
     initialization_options: Option<Value>,
     configuration: Option<Value>,
-    reader_done: Receiver<()>,
 }
 
 impl Drop for Inner {
@@ -126,7 +137,11 @@ impl Drop for ClientHandle {
     fn drop(&mut self) {
         // When the last handle goes away without an explicit shutdown, close
         // the server's stdin so a well-behaved server exits instead of leaking.
-        if Arc::strong_count(&self.inner) == 1 {
+        // The reader thread also owns an `Arc<Inner>`, so handle ownership must
+        // be tracked separately from the `Arc` strong count.
+        if self.inner.active_handles.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.inner.closed.store(true, Ordering::SeqCst);
+            *lock(&self.inner.writer) = None;
             self.inner.transport.close_send();
         }
     }
@@ -158,7 +173,6 @@ pub(crate) fn start(
 ) -> (ClientHandle, Receiver<LspEvent>) {
     let (writer_tx, writer_rx) = unbounded::<WriterCommand>();
     let (events_tx, events_rx) = unbounded::<LspEvent>();
-    let (done_tx, done_rx) = bounded::<()>(1);
 
     let writer_transport = transport.clone();
     thread::Builder::new()
@@ -184,18 +198,21 @@ pub(crate) fn start(
         writer: Mutex::new(Some(writer_tx)),
         pending: Mutex::new(HashMap::new()),
         next_id: AtomicI64::new(1),
+        active_handles: AtomicUsize::new(1),
         closed: AtomicBool::new(false),
+        shutdown_lock: Mutex::new(()),
+        reader_done: Mutex::new(false),
+        reader_done_cv: Condvar::new(),
         request_timeout: config.request_timeout,
         initialization_options: config.initialization_options,
         configuration: config.configuration,
-        reader_done: done_rx,
     });
 
     let reader_inner = inner.clone();
     let reader_transport = inner.transport.clone();
     thread::Builder::new()
         .name("tw-lsp-reader".to_owned())
-        .spawn(move || reader_loop(reader_transport, reader_inner, events_tx, done_tx))
+        .spawn(move || reader_loop(reader_transport, reader_inner, events_tx))
         .expect("failed to spawn tw-lsp reader thread");
 
     (ClientHandle { inner }, events_rx)
@@ -203,12 +220,7 @@ pub(crate) fn start(
 
 /// Read loop: decode frames, dispatch messages, and tear down on end of stream
 /// or protocol failure.
-fn reader_loop(
-    transport: Arc<dyn Transport>,
-    inner: Arc<Inner>,
-    events: Sender<LspEvent>,
-    done: Sender<()>,
-) {
+fn reader_loop(transport: Arc<dyn Transport>, inner: Arc<Inner>, events: Sender<LspEvent>) {
     let mut decoder = FrameDecoder::new();
     let reason;
     loop {
@@ -220,7 +232,7 @@ fn reader_loop(
                     }
                 }
                 Err(error) => {
-                    reason = Some(format!("protocol error: {error}"));
+                    reason = Some(error.to_string());
                     break;
                 }
             },
@@ -237,7 +249,8 @@ fn reader_loop(
     inner.closed.store(true, Ordering::SeqCst);
     fail_all_pending(&inner);
     let _ = events.send(LspEvent::Exited(reason));
-    let _ = done.send(());
+    *lock(&inner.reader_done) = true;
+    inner.reader_done_cv.notify_all();
 }
 
 /// Route one decoded JSON-RPC message.
@@ -383,8 +396,22 @@ fn fail_all_pending(inner: &Inner) {
     }
 }
 
+/// Wait until the reader loop has finished, without consuming a one-shot signal.
+fn wait_reader_done(inner: &Inner, timeout: Duration) {
+    let done = lock(&inner.reader_done);
+    if *done {
+        return;
+    }
+    let _ = inner
+        .reader_done_cv
+        .wait_timeout_while(done, timeout, |finished| !*finished);
+}
+
 /// Queue framed bytes on the writer thread.
 fn send_to_writer(inner: &Inner, bytes: Vec<u8>) {
+    if inner.closed.load(Ordering::SeqCst) {
+        return;
+    }
     let writer = lock(&inner.writer).clone();
     if let Some(writer) = writer {
         let _ = writer.send(WriterCommand::Frame(bytes));
@@ -502,15 +529,16 @@ impl ClientHandle {
     /// for the writer to flush, close the client-to-server pipe, then wait
     /// for the reader thread to finish. Safe to call more than once.
     pub fn shutdown_exit(&self) {
+        let _shutdown = lock(&self.inner.shutdown_lock);
+        if lock(&self.inner.writer).is_none() {
+            return;
+        }
         let _ = self.request("shutdown", Value::Null);
         self.notify("exit", Value::Null);
         flush_writer(&self.inner);
         self.inner.transport.close_send();
         *lock(&self.inner.writer) = None;
-        let _ = self
-            .inner
-            .reader_done
-            .recv_timeout(self.inner.request_timeout.saturating_mul(2));
+        wait_reader_done(&self.inner, self.inner.request_timeout.saturating_mul(2));
     }
 
     /// Send a request at a `textDocument` position.
@@ -538,6 +566,13 @@ impl ClientHandle {
         let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
         let (reply, reply_rx) = bounded::<Result<Value, LspError>>(1);
         lock(&self.inner.pending).insert(id, reply);
+        // The reader may have observed EOF between the initial closed check
+        // and inserting into the pending map. Recheck so the request fails
+        // immediately instead of waiting for its full timeout.
+        if self.inner.closed.load(Ordering::SeqCst) {
+            lock(&self.inner.pending).remove(&id);
+            return Err(LspError::ConnectionClosed);
+        }
         let mut message = json!({ "jsonrpc": "2.0", "id": id, "method": method });
         if !params.is_null() {
             message["params"] = params;
@@ -572,6 +607,9 @@ impl ClientHandle {
 
     /// Queue bytes on the writer thread; fails only when the client is shut down.
     fn send_bytes(&self, bytes: Vec<u8>) -> Result<(), LspError> {
+        if self.inner.closed.load(Ordering::SeqCst) {
+            return Err(LspError::ConnectionClosed);
+        }
         let writer = lock(&self.inner.writer).clone();
         match writer {
             Some(writer) => writer
@@ -1042,6 +1080,25 @@ mod tests {
     }
 
     #[test]
+    fn dropping_last_handle_closes_transport_while_clones_keep_it_open() {
+        let (handle, _events, mock) = start_mock(ClientConfig::default());
+        let clone = handle.clone();
+
+        drop(handle);
+        assert!(
+            !mock.send_closed(),
+            "dropping one clone must leave the server connection open"
+        );
+
+        drop(clone);
+        assert!(
+            mock.send_closed(),
+            "dropping the last handle must close the server's stdin"
+        );
+        mock.server_eof();
+    }
+
+    #[test]
     fn concurrent_requests_are_matched_by_id() {
         let (handle, _events, mock) = start_mock(ClientConfig::default());
         let handle_for_completion = handle.clone();
@@ -1109,6 +1166,16 @@ mod tests {
 
         let event = wait_event(&events, |event| matches!(event, LspEvent::Exited(_)));
         assert!(matches!(event, LspEvent::Exited(None)));
+
+        // Repeating shutdown must return immediately, not wait on a signal
+        // that the first call already consumed.
+        let repeated = Instant::now();
+        handle.shutdown_exit();
+        assert!(
+            repeated.elapsed() < Duration::from_millis(300),
+            "repeated shutdown blocked for {:?}",
+            repeated.elapsed()
+        );
     }
 
     #[test]

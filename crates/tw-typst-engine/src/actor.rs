@@ -25,6 +25,9 @@ pub(crate) enum Cmd {
     /// Replace the main source. Multiple pending submits collapse into one
     /// compile of the newest source.
     Submit { source: String },
+    /// Change the disk root used to resolve includes, images and other
+    /// relative resources.
+    SetRoot { root_dir: Option<PathBuf> },
     /// Compile the newest source and deliver the output to the requester(s)
     /// in addition to the regular event stream.
     Compile { reply: Sender<Arc<CompileOutput>> },
@@ -65,31 +68,58 @@ fn run(actor: Actor) {
 
     let mut world = TwWorld::new(fonts, root_dir, package_cache_dirs, String::new());
     let mut pending: Option<String> = None;
+    let mut pending_root: Option<Option<PathBuf>> = None;
     let mut waiters: Vec<Sender<Arc<CompileOutput>>> = Vec::new();
     let mut pdf_replies: Vec<Sender<Result<Vec<u8>, EngineError>>> = Vec::new();
     let mut version: u64 = 0;
 
     let drain = |pending: &mut Option<String>,
+                 pending_root: &mut Option<Option<PathBuf>>,
                  waiters: &mut Vec<Sender<Arc<CompileOutput>>>,
                  pdf_replies: &mut Vec<Sender<Result<Vec<u8>, EngineError>>>,
                  cmd: Cmd| {
         match cmd {
             Cmd::Submit { source } => *pending = Some(source),
+            Cmd::SetRoot { root_dir } => *pending_root = Some(root_dir),
             Cmd::Compile { reply } => waiters.push(reply),
             Cmd::ExportPdf { reply } => pdf_replies.push(reply),
         }
     };
 
     while let Ok(cmd) = cmd_rx.recv() {
-        drain(&mut pending, &mut waiters, &mut pdf_replies, cmd);
+        drain(
+            &mut pending,
+            &mut pending_root,
+            &mut waiters,
+            &mut pdf_replies,
+            cmd,
+        );
         // Coalesce everything already queued: only the newest submit
         // survives; all waiters ride along on the single next compile.
         while let Ok(cmd) = cmd_rx.try_recv() {
-            drain(&mut pending, &mut waiters, &mut pdf_replies, cmd);
+            drain(
+                &mut pending,
+                &mut pending_root,
+                &mut waiters,
+                &mut pdf_replies,
+                cmd,
+            );
         }
 
+        if let Some(root_dir) = pending_root.take() {
+            world.set_root_dir(root_dir);
+        }
+
+        let has_source = pending.is_some();
         if let Some(source) = pending.take() {
             world.set_source(source);
+        }
+
+        // A root-only update has no new work to compile. Applying it lazily
+        // on the next source submission avoids publishing a stale preview
+        // between `set_root_dir` and the accompanying `submit`.
+        if !has_source && waiters.is_empty() && pdf_replies.is_empty() {
+            continue;
         }
 
         let output = Arc::new(compile_once(&world, pixel_per_pt, &mut version));

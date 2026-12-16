@@ -77,7 +77,12 @@ impl DocumentBuffer {
         if ranges.is_empty() {
             return 0;
         }
-        self.begin_transaction();
+        // If the caller already opened a transaction, these replacements must
+        // join it instead of committing it early.
+        let owns_transaction = !self.in_transaction();
+        if owns_transaction {
+            self.begin_transaction();
+        }
         let mut count = 0;
         // Apply in reverse so each edit's range still refers to untouched
         // text; undo and redo replay this recorded order correctly.
@@ -90,7 +95,9 @@ impl DocumentBuffer {
                 count += 1;
             }
         }
-        self.commit_transaction();
+        if owns_transaction {
+            self.commit_transaction();
+        }
         count
     }
 }

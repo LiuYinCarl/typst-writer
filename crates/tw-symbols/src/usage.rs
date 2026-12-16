@@ -49,10 +49,14 @@ impl UsageStore {
             return Self::default();
         };
         match serde_json::from_str::<UsageData>(&text) {
-            Ok(data) if data.format_version == FORMAT_VERSION => Self {
-                favorites: deduped(data.favorites),
-                recent: deduped(data.recent),
-            },
+            Ok(data) if data.format_version == FORMAT_VERSION => {
+                let mut recent = deduped(data.recent);
+                recent.truncate(MAX_RECENT);
+                Self {
+                    favorites: deduped(data.favorites),
+                    recent,
+                }
+            }
             _ => Self::default(),
         }
     }
@@ -262,6 +266,28 @@ mod tests {
         let loaded = UsageStore::load(&path);
         assert_eq!(loaded.favorites(), &["alpha".to_string()]);
         assert_eq!(loaded.recent(10), &["x".to_string()]);
+    }
+
+    #[test]
+    fn load_enforces_the_recent_limit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = store_path(&dir);
+        let data = UsageData {
+            format_version: FORMAT_VERSION,
+            favorites: Vec::new(),
+            recent: (0..(MAX_RECENT + 8))
+                .map(|index| format!("sym{index}"))
+                .collect(),
+        };
+        fs::write(&path, serde_json::to_string(&data).unwrap()).expect("write");
+
+        let loaded = UsageStore::load(&path);
+        assert_eq!(loaded.recent(usize::MAX).len(), MAX_RECENT);
+        assert_eq!(loaded.recent(1), &["sym0".to_string()]);
+        assert_eq!(
+            loaded.recent(MAX_RECENT).last(),
+            Some(&format!("sym{}", MAX_RECENT - 1))
+        );
     }
 
     #[test]

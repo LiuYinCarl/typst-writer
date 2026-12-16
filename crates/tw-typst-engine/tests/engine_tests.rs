@@ -397,6 +397,23 @@ fn root_dir_resolves_external_files() {
     assert_eq!(output.pages.len(), 1);
 }
 
+// Changing the document root updates resolution without rebuilding the engine.
+#[test]
+fn set_root_dir_updates_external_file_resolution() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(temp.path().join("data.txt"), "updated root").expect("write data file");
+
+    let engine = new_engine();
+    engine.submit("#read(\"data.txt\")".to_owned());
+    let missing = engine.compile_blocking(TIMEOUT).expect("compile succeeds");
+    assert!(!errors(&missing).is_empty());
+
+    engine.set_root_dir(Some(temp.path().to_path_buf()));
+    let output = engine.compile_blocking(TIMEOUT).expect("compile succeeds");
+    assert!(errors(&output).is_empty(), "{:?}", output.diagnostics);
+    assert_eq!(output.pages.len(), 1);
+}
+
 // A font directory containing an unparseable file is skipped, not fatal.
 #[test]
 fn broken_font_file_is_skipped() {
@@ -555,14 +572,30 @@ fn public_types_are_nameable() {
     let _: PathBuf = PathBuf::from("/tmp");
     let config = EngineConfig::default();
     assert_eq!(config.pixel_per_pt, 2.0);
-    assert_eq!(
-        config.font_dirs,
-        vec![
-            PathBuf::from("/System/Library/Fonts"),
-            PathBuf::from("/System/Library/Fonts/Supplemental"),
-            PathBuf::from("/Library/Fonts"),
-            PathBuf::from("~/Library/Fonts"),
-        ]
-    );
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(
+            &config.font_dirs[..3],
+            &[
+                PathBuf::from("/System/Library/Fonts"),
+                PathBuf::from("/System/Library/Fonts/Supplemental"),
+                PathBuf::from("/Library/Fonts"),
+            ]
+        );
+        let expected_user_dir =
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Fonts"));
+        assert_eq!(config.font_dirs.get(3), expected_user_dir.as_ref());
+        assert!(
+            config
+                .font_dirs
+                .iter()
+                .all(|dir| !dir.to_string_lossy().starts_with('~')),
+            "font paths must be expanded before filesystem access"
+        );
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        assert!(config.font_dirs.is_empty());
+    }
     assert_eq!(config.root_dir, None);
 }

@@ -12,6 +12,10 @@ use tw_app::settings::RightTab;
 use tw_app::workspace::WorkspaceView;
 
 fn setup(cx: &mut TestAppContext) -> (gpui::Entity<WorkspaceView>, &mut gpui::VisualTestContext) {
+    // WorkspaceView owns real background threads (compiler and tinymist event
+    // pumps), so this test intentionally mixes GPUI's test scheduler with
+    // external-thread wakeups.
+    cx.executor().allow_parking();
     cx.update(|cx| {
         gpui_component::init(cx);
         tw_app::register_typst_language(cx);

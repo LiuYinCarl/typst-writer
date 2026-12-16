@@ -338,6 +338,25 @@ mod tests {
     }
 
     #[test]
+    fn replace_all_preserves_an_open_outer_transaction() {
+        let mut buf = buf_with("a a");
+        buf.begin_transaction();
+        buf.apply(edit(0, 1, "A")).unwrap();
+        assert_eq!(buf.replace_all("a", "X", SearchOptions::default()), 1);
+        let end = buf.len_bytes();
+        buf.apply(edit(end, end, "!")).unwrap();
+        buf.commit_transaction();
+
+        assert_eq!(buf.text(), "A X!");
+        buf.undo().unwrap();
+        assert_eq!(buf.text(), "a a");
+        assert!(
+            !buf.can_undo(),
+            "replace_all must not split the outer group"
+        );
+    }
+
+    #[test]
     fn stats_rules() {
         let buf = buf_with("你好 world abc\nsecond 行");
         let stats = buf.stats();

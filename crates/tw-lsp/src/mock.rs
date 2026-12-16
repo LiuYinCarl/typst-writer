@@ -45,6 +45,11 @@ impl MockTransport {
         self.inbound_ready.notify_all();
     }
 
+    /// Whether the client has closed its write half of the connection.
+    pub(crate) fn send_closed(&self) -> bool {
+        self.send_closed.load(Ordering::SeqCst)
+    }
+
     /// Remove and return everything the client has written so far.
     pub(crate) fn take_sent(&self) -> Vec<u8> {
         std::mem::take(&mut *lock(&self.outbound))

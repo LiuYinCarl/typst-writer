@@ -34,9 +34,14 @@ fn assert_diagnostics_arrive(
         match events.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(LspEvent::PublishDiagnostics {
                 uri: pushed,
+                version,
                 diagnostics,
                 ..
             }) if pushed == uri => {
+                assert!(
+                    version.is_none() || version == Some(1),
+                    "unexpected diagnostics version {version:?}"
+                );
                 assert!(
                     diagnostics
                         .iter()

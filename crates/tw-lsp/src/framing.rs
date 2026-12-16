@@ -46,13 +46,6 @@ impl FrameDecoder {
     /// Feed the next raw chunk and return every message that became complete.
     pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<Value>, LspError> {
         self.buf.extend_from_slice(chunk);
-        if self.buf.len() > MAX_FRAME_SIZE + MAX_BUFFER_SLACK {
-            self.buf.clear();
-            return Err(LspError::Protocol(format!(
-                "incoming buffer grew past the {} byte frame limit without a complete header",
-                MAX_FRAME_SIZE
-            )));
-        }
         let mut messages = Vec::new();
         loop {
             match self.try_take_frame() {
@@ -62,7 +55,20 @@ impl FrameDecoder {
                     })?;
                     messages.push(value);
                 }
-                Ok(None) => return Ok(messages),
+                Ok(None) => {
+                    // Check only after draining all complete frames already
+                    // buffered: one chunk may legitimately contain several
+                    // large frames whose combined size exceeds a single
+                    // frame's limit.
+                    if self.buf.len() > MAX_FRAME_SIZE + MAX_BUFFER_SLACK {
+                        self.buf.clear();
+                        return Err(LspError::Protocol(format!(
+                            "incoming buffer grew past the {} byte frame limit without a complete frame",
+                            MAX_FRAME_SIZE
+                        )));
+                    }
+                    return Ok(messages);
+                }
                 Err(error) => {
                     // Framing itself is broken; drop the buffered bytes so the
                     // decoder can resynchronize on the next well-formed frame.
