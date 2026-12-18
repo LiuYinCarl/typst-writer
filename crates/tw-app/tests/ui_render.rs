@@ -427,16 +427,18 @@ fn window_shortcuts_open_and_export_without_panicking(cx: &mut TestAppContext) {
 #[gpui::test]
 fn menu_actions_dispatch_without_panicking(cx: &mut TestAppContext) {
     use tw_app::{
-        AlignCenter, CodeBlock, ExportHtml, ExportPng, Find, GotoLine, Heading1, InlineMath,
-        InsertLink, NewFromTemplate, Replace, SetThemeDark, SetThemeLight, SetThemeSystem,
-        TextColor, ToggleBold, ToggleLineNumbers, ToggleLivePreview,
+        AlignCenter, CodeBlock, ExportHtml, ExportPng, Find, GotoLine, Heading1, HeadingDemote,
+        HeadingPromote, InlineMath, InsertLink, NewFromTemplate, Replace, SetThemeDark,
+        SetThemeLight, SetThemeSystem, TextColor, ToggleBold, ToggleLineNumbers, ToggleLivePreview,
     };
     let (view, vcx) = setup(cx);
     vcx.simulate_resize(size(px(1200.), px(800.)));
     let _ = draw(vcx);
 
-    // Placeholder actions resolve to empty handlers today; dispatching the
-    // menu commands must neither panic nor disturb the layout.
+    // Placeholder actions resolve to empty handlers; the formatting ones
+    // (ToggleBold, Heading1, HeadingPromote/Demote, CodeBlock) edit the
+    // document. Dispatching the menu commands must neither panic nor
+    // disturb the layout.
     vcx.dispatch_action(NewFromTemplate);
     vcx.dispatch_action(ExportPng);
     vcx.dispatch_action(ExportHtml);
@@ -444,6 +446,8 @@ fn menu_actions_dispatch_without_panicking(cx: &mut TestAppContext) {
     vcx.dispatch_action(Replace);
     vcx.dispatch_action(ToggleBold);
     vcx.dispatch_action(Heading1);
+    vcx.dispatch_action(HeadingPromote);
+    vcx.dispatch_action(HeadingDemote);
     vcx.dispatch_action(CodeBlock);
     vcx.dispatch_action(AlignCenter);
     vcx.dispatch_action(TextColor);
@@ -592,5 +596,66 @@ fn toggle_bold_wraps_the_selection(cx: &mut TestAppContext) {
     assert!(
         text.starts_with("你好 world"),
         "second cmd-b should unwrap: {text}"
+    );
+}
+
+#[gpui::test]
+fn heading_promote_demote_and_code_block_edit_the_document(cx: &mut TestAppContext) {
+    use tw_app::{CodeBlock, HeadingDemote, HeadingPromote};
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+
+    // A two-line document with the heading line selected (== 二级标题 is
+    // 15 bytes).
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.editor_entity().update(cx, |editor, cx| {
+                editor.set_value("== 二级标题\n正文段落".to_string(), window, cx);
+                editor.set_selections(vec![(0..15, false)], cx);
+            });
+        });
+    });
+
+    // Demote deepens the heading by one level: == becomes ===.
+    vcx.dispatch_action(HeadingDemote);
+    vcx.run_until_parked();
+    let text = vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)));
+    assert!(
+        text.starts_with("=== 二级标题\n正文段落"),
+        "demote should deepen the heading: {text}"
+    );
+
+    // Promote flattens it back, one level per call.
+    vcx.dispatch_action(HeadingPromote);
+    vcx.run_until_parked();
+    let text = vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)));
+    assert!(
+        text.starts_with("== 二级标题\n正文段落"),
+        "promote should flatten the heading: {text}"
+    );
+
+    // The code block command fences the covered line verbatim.
+    vcx.dispatch_action(CodeBlock);
+    vcx.run_until_parked();
+    let text = vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)));
+    assert!(
+        text.starts_with("```\n== 二级标题\n```\n正文段落"),
+        "code block should fence the covered lines: {text}"
+    );
+
+    // Fences do not nest: with a fence line covered the command is a no-op.
+    vcx.update(|_window, cx| {
+        view.update(cx, |view, cx| {
+            view.editor_entity().update(cx, |editor, cx| {
+                editor.set_selections(vec![(0..3, false)], cx); // the opening fence
+            });
+        });
+    });
+    vcx.dispatch_action(CodeBlock);
+    vcx.run_until_parked();
+    let text = vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)));
+    assert!(
+        text.starts_with("```\n== 二级标题\n```\n正文段落"),
+        "a fence-covered selection must not nest fences: {text}"
     );
 }

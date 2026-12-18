@@ -28,11 +28,12 @@ use crate::title_bar::document_title;
 use crate::{
     About, AlignCenter, AlignLeft, AlignRight, BlockMath, Blockquote, BulletList, ClearFormatting,
     CodeBlock, ExportHtml, ExportPdf, ExportPng, Find, GotoLine, GotoOutline, Heading1, Heading2,
-    Heading3, InlineMath, InsertHorizontalRule, InsertImage, InsertLink, InsertOutline,
-    InsertTable, New, NewFromTemplate, Open, OpenTypstDocs, OrderedList, RefreshPreview, Replace,
-    Save, SaveAs, SetThemeDark, SetThemeLight, SetThemeSystem, TextColor, ToggleBold,
-    ToggleDiagnostics, ToggleHighlight, ToggleItalic, ToggleLineNumbers, ToggleLivePreview,
-    TogglePreviewSide, ToggleStrike, ToggleSymbols, ToggleUnderline, ZoomIn, ZoomOut, ZoomReset,
+    Heading3, HeadingDemote, HeadingPromote, InlineMath, InsertHorizontalRule, InsertImage,
+    InsertLink, InsertOutline, InsertTable, New, NewFromTemplate, Open, OpenTypstDocs, OrderedList,
+    RefreshPreview, Replace, Save, SaveAs, SetThemeDark, SetThemeLight, SetThemeSystem, TextColor,
+    ToggleBold, ToggleDiagnostics, ToggleHighlight, ToggleItalic, ToggleLineNumbers,
+    ToggleLivePreview, TogglePreviewSide, ToggleStrike, ToggleSymbols, ToggleUnderline, ZoomIn,
+    ZoomOut, ZoomReset,
 };
 
 /// Document shown for a new/empty workspace.
@@ -1317,7 +1318,6 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|_, _: &ExportHtml, _, _| {}))
             .on_action(cx.listener(|_, _: &Find, _, _| {}))
             .on_action(cx.listener(|_, _: &Replace, _, _| {}))
-            .on_action(cx.listener(|_, _: &CodeBlock, _, _| {}))
             .on_action(cx.listener(|_, _: &TextColor, _, _| {}))
             .on_action(cx.listener(|_, _: &InlineMath, _, _| {}))
             .on_action(cx.listener(|_, _: &BlockMath, _, _| {}))
@@ -1458,6 +1458,44 @@ impl Render for WorkspaceView {
                 this.apply_format(
                     |t, r| {
                         crate::format::transform_lines_plan(t, r, crate::format::LineOp::Heading(3))
+                    },
+                    window,
+                    cx,
+                )
+            }))
+            // Shift the covered heading levels by one; plain lines only gain
+            // a heading when demoting (positive shift), and promote never
+            // cancels a heading (see `LineOp::HeadingShift`).
+            .on_action(cx.listener(|this, _: &HeadingPromote, window, cx| {
+                this.apply_format(
+                    |t, r| {
+                        crate::format::transform_lines_plan(
+                            t,
+                            r,
+                            crate::format::LineOp::HeadingShift(-1),
+                        )
+                    },
+                    window,
+                    cx,
+                )
+            }))
+            .on_action(cx.listener(|this, _: &HeadingDemote, window, cx| {
+                this.apply_format(
+                    |t, r| {
+                        crate::format::transform_lines_plan(
+                            t,
+                            r,
+                            crate::format::LineOp::HeadingShift(1),
+                        )
+                    },
+                    window,
+                    cx,
+                )
+            }))
+            .on_action(cx.listener(|this, _: &CodeBlock, window, cx| {
+                this.apply_format(
+                    |t, r| {
+                        crate::format::transform_lines_plan(t, r, crate::format::LineOp::CodeFence)
                     },
                     window,
                     cx,
