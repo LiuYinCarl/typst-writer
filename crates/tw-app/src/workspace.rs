@@ -272,6 +272,10 @@ pub struct WorkspaceView {
     pub(crate) color_palette: Option<Entity<crate::color_palette::ColorPaletteOverlay>>,
     /// Mounted「跳转到行」dialog, `None` while closed.
     pub(crate) goto_dialog: Option<Entity<crate::goto_dialog::GotoDialog>>,
+    /// Mounted「插入链接」dialog, `None` while closed.
+    pub(crate) link_dialog: Option<Entity<crate::link_dialog::LinkDialog>>,
+    /// Mounted「插入表格」dialog, `None` while closed.
+    pub(crate) table_dialog: Option<Entity<crate::table_dialog::TableDialog>>,
     /// Whether the outline sidebar shows over the editor pane.
     pub(crate) outline_open: bool,
     /// Heading entries the outline panel lists, refreshed with a debounce on
@@ -385,6 +389,8 @@ impl WorkspaceView {
             template_picker: None,
             color_palette: None,
             goto_dialog: None,
+            link_dialog: None,
+            table_dialog: None,
             outline_open: false,
             outline_entries: Vec::new(),
             cursor_history: CursorHistory::default(),
@@ -465,6 +471,18 @@ impl WorkspaceView {
     #[doc(hidden)]
     pub fn close_goto_dialog_for_testing(&mut self) {
         self.goto_dialog = None;
+    }
+
+    /// Test hook: close the link dialog without driving its UI.
+    #[doc(hidden)]
+    pub fn close_link_dialog_for_testing(&mut self) {
+        self.link_dialog = None;
+    }
+
+    /// Test hook: close the table dialog without driving its UI.
+    #[doc(hidden)]
+    pub fn close_table_dialog_for_testing(&mut self) {
+        self.table_dialog = None;
     }
 
     pub fn focus_editor(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1036,6 +1054,191 @@ impl WorkspaceView {
             })
         }));
         cx.notify();
+    }
+
+    /// Open the「插入链接」dialog over the workspace. The display-text input
+    /// starts as the current selection when one exists; confirming wraps or
+    /// replaces it (see `insert_link`), cancelling closes.
+    fn open_link_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let workspace = cx.entity().downgrade();
+        let text = self.editor_text(cx);
+        let initial_text = self
+            .editor
+            .read(cx)
+            .selections()
+            .first()
+            .map(|(range, _)| range.clone())
+            .filter(|range| range.start < range.end)
+            .map(|range| text[range].to_string())
+            .unwrap_or_default();
+        let ws_insert = workspace.clone();
+        let ws_cancel = workspace;
+        self.link_dialog = Some(cx.new(|dialog_cx| {
+            crate::link_dialog::LinkDialog::new(
+                window,
+                dialog_cx,
+                &initial_text,
+                move |url, text, window, cx| {
+                    if let Some(workspace) = ws_insert.upgrade() {
+                        workspace.update(cx, |this, cx| {
+                            this.link_dialog = None;
+                            this.insert_link(url, text, window, cx);
+                        });
+                    }
+                },
+            )
+            .with_on_cancel(move |_, cx| {
+                if let Some(workspace) = ws_cancel.upgrade() {
+                    workspace.update(cx, |this, cx| {
+                        this.link_dialog = None;
+                        cx.notify();
+                    });
+                }
+            })
+        }));
+        cx.notify();
+    }
+
+    /// Apply a confirmed link: a non-empty live selection becomes the
+    /// display text of a wrapped `#link("url")[...]` call, otherwise the
+    /// snippet inserts at the caret as one undoable step.
+    fn insert_link(
+        &mut self,
+        url: String,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let range = self.primary_selection(cx);
+        if range.is_empty() {
+            let snippet = crate::link_dialog::link_snippet(&url, &text);
+            self.apply_format(
+                |t, r| crate::insert::insert_snippet(t, r, &snippet),
+                window,
+                cx,
+            );
+        } else {
+            let opener = format!("#link(\"{}\")[", crate::insert::escape_typst_string(&url));
+            self.apply_format(
+                move |t, r| crate::insert::wrap_selection_with(t, r, &opener, "]"),
+                window,
+                cx,
+            );
+        }
+        // The dialog held focus; typing belongs back in the document.
+        self.focus_editor(window, cx);
+        cx.notify();
+    }
+
+    /// Open the「插入表格」dialog over the workspace; confirming inserts a
+    /// `table_skeleton` at the caret as one undoable step, cancelling closes.
+    fn open_table_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let workspace = cx.entity().downgrade();
+        let ws_insert = workspace.clone();
+        let ws_cancel = workspace;
+        self.table_dialog = Some(cx.new(|dialog_cx| {
+            crate::table_dialog::TableDialog::new(
+                window,
+                dialog_cx,
+                move |rows, cols, window, cx| {
+                    if let Some(workspace) = ws_insert.upgrade() {
+                        workspace.update(cx, |this, cx| {
+                            this.table_dialog = None;
+                            let snippet = crate::insert::table_skeleton(rows, cols);
+                            this.apply_format(
+                                |t, r| crate::insert::insert_snippet(t, r, &snippet),
+                                window,
+                                cx,
+                            );
+                            this.focus_editor(window, cx);
+                            cx.notify();
+                        });
+                    }
+                },
+            )
+            .with_on_cancel(move |_, cx| {
+                if let Some(workspace) = ws_cancel.upgrade() {
+                    workspace.update(cx, |this, cx| {
+                        this.table_dialog = None;
+                        cx.notify();
+                    });
+                }
+            })
+        }));
+        cx.notify();
+    }
+
+    /// The「插入图片」command: pick an image, copy it next to the document
+    /// under `assets/` and reference it with a relative path, so the
+    /// document keeps compiling on other machines. The flow is deliberately
+    /// untitled-hostile: without a saved file there is no directory to keep
+    /// `assets/` beside, and guessing one (home dir, current dir) would
+    /// scatter images the document can not reliably find again -- so an
+    /// unsaved document aborts with a status-bar hint instead.
+    fn insert_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(document) = self.file_path.clone() else {
+            self.compile_status = CompileStatus::Failed("请先保存文档后再插入图像".to_string());
+            cx.notify();
+            return;
+        };
+        let task = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = task.await else {
+                return;
+            };
+            let Some(image) = paths.into_iter().next() else {
+                return;
+            };
+            if !crate::insert::is_supported_image(&image) {
+                this.update(cx, |this, cx| {
+                    this.compile_status =
+                        CompileStatus::Failed("仅支持插入 PNG、JPG、SVG 图像".to_string());
+                    cx.notify();
+                })
+                .ok();
+                return;
+            }
+            // The copy runs off the UI thread; slow volumes must not freeze
+            // the window while the file streams across.
+            let copied = cx
+                .background_spawn(
+                    async move { crate::insert::copy_image_to_assets(&document, &image) },
+                )
+                .await;
+            this.update_in(cx, |this, window, cx| match copied {
+                Ok(destination) => {
+                    let reference = crate::insert::asset_reference(&destination);
+                    let snippet = crate::insert::image_snippet(&reference);
+                    this.apply_format(
+                        |t, r| crate::insert::insert_snippet(t, r, &snippet),
+                        window,
+                        cx,
+                    );
+                    this.focus_editor(window, cx);
+                }
+                Err(error) => {
+                    this.compile_status = CompileStatus::Failed(format!("复制图像失败：{error}"));
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The editor's primary selection as a byte range.
+    fn primary_selection(&self, cx: &App) -> std::ops::Range<usize> {
+        self.editor
+            .read(cx)
+            .selections()
+            .first()
+            .map(|(range, _)| range.clone())
+            .unwrap_or_default()
     }
 
     /// Show or hide the outline sidebar. Opening re-parses the live text so
@@ -2149,13 +2352,46 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|this, _: &ExportHtml, _, cx| this.handle_export_html(cx)))
             .on_action(cx.listener(|_, _: &Find, _, _| {}))
             .on_action(cx.listener(|_, _: &Replace, _, _| {}))
-            .on_action(cx.listener(|_, _: &InlineMath, _, _| {}))
-            .on_action(cx.listener(|_, _: &BlockMath, _, _| {}))
-            .on_action(cx.listener(|_, _: &InsertTable, _, _| {}))
-            .on_action(cx.listener(|_, _: &InsertImage, _, _| {}))
-            .on_action(cx.listener(|_, _: &InsertLink, _, _| {}))
-            .on_action(cx.listener(|_, _: &InsertOutline, _, _| {}))
-            .on_action(cx.listener(|_, _: &InsertHorizontalRule, _, _| {}))
+            // Insert menu: snippets go through the same one-step undoable
+            // EditPlan channel as the format commands; the table and link
+            // commands open their dialogs first.
+            .on_action(cx.listener(|this, _: &InlineMath, window, cx| {
+                this.apply_format(
+                    |t, r| crate::insert::insert_snippet(t, r, crate::insert::INLINE_MATH),
+                    window,
+                    cx,
+                )
+            }))
+            .on_action(cx.listener(|this, _: &BlockMath, window, cx| {
+                this.apply_format(
+                    |t, r| crate::insert::insert_snippet(t, r, crate::insert::BLOCK_MATH),
+                    window,
+                    cx,
+                )
+            }))
+            .on_action(
+                cx.listener(|this, _: &InsertTable, window, cx| this.open_table_dialog(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &InsertImage, window, cx| this.insert_image(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &InsertLink, window, cx| this.open_link_dialog(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &InsertOutline, window, cx| {
+                this.apply_format(
+                    |t, r| crate::insert::insert_snippet(t, r, crate::insert::OUTLINE),
+                    window,
+                    cx,
+                )
+            }))
+            .on_action(cx.listener(|this, _: &InsertHorizontalRule, window, cx| {
+                this.apply_format(
+                    |t, r| crate::insert::insert_snippet(t, r, crate::insert::HORIZONTAL_RULE),
+                    window,
+                    cx,
+                )
+            }))
             // Navigation: the goto dialog, the outline sidebar and the
             // cursor history commands.
             .on_action(
@@ -2424,6 +2660,34 @@ impl Render for WorkspaceView {
                         .items_center()
                         .justify_center()
                         .debug_selector(|| "goto-line-overlay".into())
+                        .child(dialog),
+                )
+            })
+            .when_some(self.link_dialog.clone(), |this, dialog| {
+                this.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(gpui::black().opacity(0.35))
+                        .occlude()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .debug_selector(|| "link-dialog-overlay".into())
+                        .child(dialog),
+                )
+            })
+            .when_some(self.table_dialog.clone(), |this, dialog| {
+                this.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(gpui::black().opacity(0.35))
+                        .occlude()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .debug_selector(|| "table-dialog-overlay".into())
                         .child(dialog),
                 )
             })
