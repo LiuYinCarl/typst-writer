@@ -509,6 +509,15 @@ impl WorkspaceView {
             .update(cx, |editor, cx| editor.focus(window, cx));
     }
 
+    /// Open the editor's built-in search overlay; `replace_mode` adds the
+    /// replacement row. The overlay focuses its query field on the frame
+    /// that follows, seeds the query from the selection, and hands focus
+    /// back to the editor when it closes with Escape.
+    fn open_editor_search(&mut self, replace_mode: bool, cx: &mut Context<Self>) {
+        self.editor
+            .update(cx, |editor, cx| editor.open_search(replace_mode, cx));
+    }
+
     fn spawn_engine_pump(&mut self, cx: &mut Context<Self>) {
         let events = self.engine.events();
         let (tx, rx) = mpsc::unbounded::<EngineEvent>();
@@ -2412,8 +2421,20 @@ impl Render for WorkspaceView {
                 cx.listener(|this, _: &ExportPng, window, cx| this.handle_export_png(window, cx)),
             )
             .on_action(cx.listener(|this, _: &ExportHtml, _, cx| this.handle_export_html(cx)))
-            .on_action(cx.listener(|_, _: &Find, _, _| {}))
-            .on_action(cx.listener(|_, _: &Replace, _, _| {}))
+            // Find and replace open the editor's built-in search overlay
+            // (replace adds the replacement row). While the editor holds
+            // focus its own cmd-f binding opens the same overlay first, so
+            // these handlers answer the menu items and the keys pressed
+            // outside the editor.
+            .on_action(cx.listener(|this, _: &Find, _, cx| this.open_editor_search(false, cx)))
+            .on_action(cx.listener(|this, _: &Replace, _, cx| this.open_editor_search(true, cx)))
+            .on_action(cx.listener(|_, _: &InlineMath, _, _| {}))
+            .on_action(cx.listener(|_, _: &BlockMath, _, _| {}))
+            .on_action(cx.listener(|_, _: &InsertTable, _, _| {}))
+            .on_action(cx.listener(|_, _: &InsertImage, _, _| {}))
+            .on_action(cx.listener(|_, _: &InsertLink, _, _| {}))
+            .on_action(cx.listener(|_, _: &InsertOutline, _, _| {}))
+            .on_action(cx.listener(|_, _: &InsertHorizontalRule, _, _| {}))
             // Insert menu: snippets go through the same one-step undoable
             // EditPlan channel as the format commands; the table and link
             // commands open their dialogs first.
