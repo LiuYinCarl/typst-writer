@@ -1,30 +1,32 @@
-//! The main workspace: split layout with editor pane on one side and the
-//! preview / symbol pane on the other, plus toolbar, diagnostics panel and
-//! status bar.
+//! The main workspace: a unified title bar, a split of editor and preview
+//! panes each with a footer, the diagnostics panel and the status bar.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
-    App, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
-    ParentElement as _, Pixels, Render, Role, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Window, div, prelude::FluentBuilder as _, px, rems,
+    App, AppContext as _, Context, Entity, EventEmitter, Focusable as _, InteractiveElement as _,
+    IntoElement, ParentElement as _, Pixels, Render, SharedString, Styled as _, Subscription,
+    Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::input::{Editor, EditorState, InputEvent, InputState};
-use gpui_component::{ActiveTheme, h_resizable, resizable_panel};
+use gpui_component::{ActiveTheme, h_resizable, resizable_panel, v_flex};
 use tw_editor_core::DocumentBuffer;
 use tw_symbols::SymbolCatalog;
-use tw_typst_engine::{Engine, EngineError, EngineEvent};
+use tw_typst_engine::{Engine, EngineError, EngineEvent, Severity};
 
 use crate::bridge;
+use crate::controls::{pane_footer, with_zoom_gestures, zoom_stepper};
 use crate::diagnostics_panel::DiagEntry;
 use crate::settings::{self, PreviewSide, Settings};
+use crate::title_bar::document_title;
 use crate::{
     ExportPdf, New, Open, RefreshPreview, Save, SaveAs, ToggleDiagnostics, TogglePreviewSide,
-    ToggleSymbols,
+    ToggleSymbols, ZoomIn, ZoomOut, ZoomReset,
 };
 
 /// Document shown for a new/empty workspace.
@@ -52,7 +54,7 @@ fn main() {
 
 == 符号面板
 
-点工具栏的"符号面板"按钮，可搜索并插入 α、β、∑、∫ 等符号。
+点工具栏的“符号”按钮，可搜索并插入 α、β、∑、∫ 等符号。
 
 #table(
   columns: 3,
@@ -64,10 +66,7 @@ fn main() {
 /// How long typing waits before triggering a compile / LSP sync.
 const COMPILE_DEBOUNCE: Duration = Duration::from_millis(150);
 
-/// Shared height of the editor and preview pane headers.
-pub(crate) const PANE_HEADER_HEIGHT: f32 = 30.0;
-
-/// Compile status shown in the toolbar and status bar.
+/// Compile status shown in the status bar and the preview footer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompileStatus {
     Compiling,
@@ -75,8 +74,99 @@ pub enum CompileStatus {
     Failed(String),
 }
 
+/// Error and warning counts behind the diagnostics toolbar badge.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DiagnosticCounts {
+    pub errors: usize,
+    pub warns: usize,
+}
+
+impl DiagnosticCounts {
+    /// Count one diagnostic of the given LSP severity (1 = error,
+    /// 2 = warning; anything else is not shown in the badge).
+    pub fn add(&mut self, severity: u8) {
+        match severity {
+            1 => self.errors += 1,
+            2 => self.warns += 1,
+            _ => {}
+        }
+    }
+
+    /// Total of the problems the badge reports.
+    pub fn total(self) -> usize {
+        self.errors + self.warns
+    }
+}
+
+/// Which pane a zoom command applies to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ZoomTarget {
+    Editor,
+    Preview,
+}
+
+impl ZoomTarget {
+    /// The pane that owns zoom commands: the editor while it has focus,
+    /// otherwise the preview.
+    pub fn for_focus(editor_focused: bool) -> Self {
+        if editor_focused {
+            Self::Editor
+        } else {
+            Self::Preview
+        }
+    }
+}
+
+/// Confirmation mark left on a freshly inserted symbol tile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InsertedSymbol {
+    pub(crate) path: String,
+    pub(crate) until: Instant,
+}
+
+/// Line and column of the editor caret, shown in the editor footer. A view
+/// of its own, so moving the caret redraws this label and not the workspace.
+pub struct CursorStatus {
+    editor: Entity<EditorState>,
+    _subscription: Subscription,
+}
+
+impl CursorStatus {
+    fn new(editor: Entity<EditorState>, cx: &mut Context<Self>) -> Self {
+        // The editor reports every caret move, so observing it keeps the
+        // label current without the workspace re-rendering.
+        let subscription = cx.observe(&editor, |_, _, cx| cx.notify());
+        Self {
+            editor,
+            _subscription: subscription,
+        }
+    }
+}
+
+impl Render for CursorStatus {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let position = self.editor.read(cx).cursor_position();
+        div()
+            .debug_selector(|| "cursor-status".into())
+            .child(SharedString::from(cursor_label(
+                position.line,
+                position.character,
+            )))
+    }
+}
+
+/// The caret position as "行 3，列 7", counting from one.
+pub fn cursor_label(line: u32, character: u32) -> String {
+    format!(
+        "行 {}，列 {}",
+        line.saturating_add(1),
+        character.saturating_add(1)
+    )
+}
+
 pub struct WorkspaceView {
     pub(crate) editor: Entity<EditorState>,
+    pub(crate) cursor_status: Entity<CursorStatus>,
     pub(crate) symbol_query: Entity<InputState>,
     pub(crate) engine: Arc<Engine>,
     pub(crate) lsp: Option<crate::providers::ConnectedLsp>,
@@ -97,6 +187,12 @@ pub struct WorkspaceView {
     pub(crate) usage: tw_symbols::UsageStore,
     pub(crate) usage_path: Option<PathBuf>,
     pub(crate) selected_category: Option<tw_symbols::Category>,
+    pub(crate) inserted_symbol: Option<InsertedSymbol>,
+    /// Whether the text differs from what was last loaded or saved.
+    pub(crate) dirty: bool,
+    saved_digest: Option<u64>,
+    /// Window title last handed to the platform, to avoid resetting it.
+    window_title: String,
     changed_version: u64,
     compiled_version: u64,
     pending_open: Option<PathBuf>,
@@ -108,12 +204,29 @@ impl EventEmitter<()> for WorkspaceView {}
 
 impl WorkspaceView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>, initial_file: Option<PathBuf>) -> Self {
-        let settings_path = settings::settings_path();
+        // Persistence locations; tests pass `None` to run without touching
+        // the user's real settings or symbol-usage files.
+        Self::with_storage(
+            window,
+            cx,
+            initial_file,
+            settings::settings_path(),
+            bridge::app_data_dir().map(|dir| dir.join("symbol_usage.json")),
+        )
+    }
+
+    /// [`Self::new`] with explicit persistence paths.
+    pub fn with_storage(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        initial_file: Option<PathBuf>,
+        settings_path: Option<PathBuf>,
+        usage_path: Option<PathBuf>,
+    ) -> Self {
         let app_settings = settings_path
             .as_deref()
             .map(settings::load)
             .unwrap_or_default();
-        let usage_path = bridge::app_data_dir().map(|dir| dir.join("symbol_usage.json"));
         let usage = usage_path
             .as_deref()
             .map(tw_symbols::UsageStore::load)
@@ -124,30 +237,29 @@ impl WorkspaceView {
                 .language("typst")
                 .default_value(DEFAULT_DOC)
         });
-        let symbol_query = cx.new(|cx| InputState::new(window, cx).placeholder("搜索符号…"));
+        let symbol_query = cx.new(|cx| InputState::new(window, cx).placeholder("搜索符号"));
+        let cursor_status = cx.new(|cx| CursorStatus::new(editor.clone(), cx));
 
         let engine = Arc::new(Engine::new(Default::default()).expect("engine init"));
         engine.submit(DEFAULT_DOC.to_string());
 
-        let view = cx.entity();
         cx.subscribe(&editor, move |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 this.on_editor_changed(cx);
             }
         })
         .detach();
-        let _ = &view;
 
-        cx.subscribe(&symbol_query, |this, _, event: &InputEvent, cx| {
+        cx.subscribe(&symbol_query, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
-                let _ = this;
             }
         })
         .detach();
 
         let mut this = Self {
             editor,
+            cursor_status,
             symbol_query,
             engine,
             lsp: None,
@@ -168,6 +280,10 @@ impl WorkspaceView {
             usage,
             usage_path,
             selected_category: None,
+            inserted_symbol: None,
+            dirty: false,
+            saved_digest: Some(digest(DEFAULT_DOC)),
+            window_title: String::new(),
             changed_version: 1,
             compiled_version: 0,
             pending_open: None,
@@ -176,8 +292,8 @@ impl WorkspaceView {
         };
 
         // Open the document passed on the command line, if any. Note
-        // `set_value` suppresses change events, so the engine and stats are
-        // updated explicitly here.
+        // `set_value` suppresses change events, so the engine, stats and
+        // saved-state digest are updated explicitly here.
         if let Some(path) = initial_file {
             let path = absolute_path(path);
             match std::fs::read_to_string(&path) {
@@ -188,6 +304,7 @@ impl WorkspaceView {
                         ed.set_value(text.clone(), window, cx);
                     });
                     this.stats = DocumentBuffer::from_str(&text).stats();
+                    this.saved_digest = Some(digest(&text));
                     this.engine.submit(text);
                 }
                 Err(e) => {
@@ -200,6 +317,12 @@ impl WorkspaceView {
         this.spawn_engine_pump(cx);
         this.spawn_lsp(cx);
         this
+    }
+
+    /// Give keyboard focus to the document, where typing belongs.
+    pub fn focus_editor(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor
+            .update(cx, |editor, cx| editor.focus(window, cx));
     }
 
     fn spawn_engine_pump(&mut self, cx: &mut Context<Self>) {
@@ -236,14 +359,14 @@ impl WorkspaceView {
                 let status = if output
                     .diagnostics
                     .iter()
-                    .any(|d| d.severity == tw_typst_engine::Severity::Error)
+                    .any(|d| d.severity == Severity::Error)
                 {
                     CompileStatus::Failed(format!(
                         "{} 个错误",
                         output
                             .diagnostics
                             .iter()
-                            .filter(|d| d.severity == tw_typst_engine::Severity::Error)
+                            .filter(|d| d.severity == Severity::Error)
                             .count()
                     ))
                 } else {
@@ -422,9 +545,28 @@ impl WorkspaceView {
         self.editor.read(cx).value().to_string()
     }
 
+    /// Error and warning counts for whichever diagnostics source is live.
+    pub(crate) fn diagnostic_counts(&self) -> DiagnosticCounts {
+        let mut counts = DiagnosticCounts::default();
+        if self.lsp_bridge_ready {
+            for entry in &self.lsp_diagnostics {
+                counts.add(entry.severity);
+            }
+        } else {
+            for diagnostic in &self.engine_diagnostics {
+                counts.add(match diagnostic.severity {
+                    Severity::Error => 1,
+                    Severity::Warning => 2,
+                });
+            }
+        }
+        counts
+    }
+
     fn on_editor_changed(&mut self, cx: &mut Context<Self>) {
         let text = self.editor_text(cx);
         self.stats = DocumentBuffer::from_str(&text).stats();
+        self.dirty = Some(digest(&text)) != self.saved_digest;
         self.changed_version += 1;
         let version = self.changed_version;
 
@@ -466,8 +608,8 @@ impl WorkspaceView {
                     let range = d.range.clone()?;
                     let lsp = bridge::byte_range_to_lsp_range(text, range)?;
                     let severity = match d.severity {
-                        tw_typst_engine::Severity::Error => 1,
-                        tw_typst_engine::Severity::Warning => 2,
+                        Severity::Error => 1,
+                        Severity::Warning => 2,
                     };
                     Some((lsp, d.message.clone(), severity))
                 })
@@ -530,6 +672,36 @@ impl WorkspaceView {
         });
         self.usage.record_use(&entry.path);
         self.save_usage();
+        self.mark_inserted(entry.path.clone(), cx);
+        // Typing continues where the symbol landed, as it does after the
+        // system's own character picker.
+        self.focus_editor(window, cx);
+        cx.notify();
+    }
+
+    /// Show the confirmation mark on a tile, then clear it once it has been
+    /// on screen long enough to read.
+    fn mark_inserted(&mut self, path: String, cx: &mut Context<Self>) {
+        self.inserted_symbol = Some(InsertedSymbol {
+            path,
+            until: cx.background_executor().now() + crate::controls::INSERTED_FLASH,
+        });
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(crate::controls::INSERTED_FLASH)
+                .await;
+            this.update(cx, |this, cx| {
+                this.inserted_symbol = None;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(crate) fn toggle_favorite(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.usage.toggle_favorite(path);
+        self.save_usage();
         cx.notify();
     }
 
@@ -570,6 +742,8 @@ impl WorkspaceView {
             ed.set_value(text.clone(), window, cx);
         });
         self.stats = DocumentBuffer::from_str(&text).stats();
+        self.saved_digest = Some(digest(&text));
+        self.dirty = false;
         self.engine_diagnostics.clear();
         self.lsp_diagnostics.clear();
         self.last_output = None;
@@ -582,6 +756,7 @@ impl WorkspaceView {
         self.engine.submit(text.clone());
         self.reset_lsp_document(uri, &text, cx);
         self.apply_editor_diagnostics(&text, cx);
+        self.focus_editor(window, cx);
         cx.notify();
     }
 
@@ -602,6 +777,8 @@ impl WorkspaceView {
         match std::fs::write(&path, &text) {
             Ok(()) => {
                 self.file_path = Some(path);
+                self.saved_digest = Some(digest(&text));
+                self.dirty = false;
                 if path_changed {
                     let uri = document_uri(self.file_path.as_deref());
                     self.engine
@@ -721,7 +898,18 @@ impl WorkspaceView {
         }
     }
 
-    fn toggle_side(&mut self, cx: &mut Context<Self>) {
+    /// Keep the platform window title in step with the document, the way
+    /// document windows show "name — 已编辑" in the Window menu and
+    /// Mission Control.
+    fn sync_window_title(&mut self, window: &mut Window) {
+        let title = window_title(document_title(self.file_path.as_deref()), self.dirty);
+        if title != self.window_title {
+            self.window_title = title.clone();
+            window.set_window_title(&title);
+        }
+    }
+
+    pub(crate) fn toggle_side(&mut self, cx: &mut Context<Self>) {
         self.settings.preview_side = match self.settings.preview_side {
             PreviewSide::Right => PreviewSide::Left,
             PreviewSide::Left => PreviewSide::Right,
@@ -730,18 +918,39 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// Show or hide the symbol drawer over the source editor.
-    pub fn set_symbols_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+    /// Show or hide the symbol panel over the source editor.
+    pub fn set_symbols_visible(
+        &mut self,
+        visible: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.settings.symbols_visible == visible {
             return;
         }
         self.settings.symbols_visible = visible;
         self.save_settings();
+        if visible {
+            // Opening the panel is a request to look something up: start in
+            // the search field.
+            self.symbol_query
+                .update(cx, |query, cx| query.focus(window, cx));
+        } else {
+            self.focus_editor(window, cx);
+        }
         cx.notify();
     }
 
-    fn toggle_symbols(&mut self, cx: &mut Context<Self>) {
-        self.set_symbols_visible(!self.settings.symbols_visible, cx);
+    pub(crate) fn toggle_symbols(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let visible = !self.settings.symbols_visible;
+        self.set_symbols_visible(visible, window, cx);
+    }
+
+    /// Apply a zoom step (or a reset) to the pane that owns zoom commands.
+    fn zoom_focused(&mut self, delta: Option<f32>, window: &mut Window, cx: &mut Context<Self>) {
+        let editor_focused = self.editor.read(cx).focus_handle(cx).is_focused(window);
+        let target = ZoomTarget::for_focus(editor_focused);
+        self.adjust_zoom(target, delta.unwrap_or(0.0), cx);
     }
 
     /// Current `(editor, preview)` zoom levels, exposed for UI verification.
@@ -749,143 +958,89 @@ impl WorkspaceView {
         (self.settings.editor_zoom, self.settings.zoom)
     }
 
-    fn adjust_editor_zoom(&mut self, delta: f32, cx: &mut Context<Self>) {
-        self.settings.editor_zoom = settings::adjusted_zoom(self.settings.editor_zoom, delta);
+    /// Step or reset one pane's zoom. A `delta` of zero restores 100%.
+    pub(crate) fn adjust_zoom(&mut self, target: ZoomTarget, delta: f32, cx: &mut Context<Self>) {
+        let next = |current| {
+            if delta == 0.0 {
+                1.0
+            } else {
+                settings::adjusted_zoom(current, delta)
+            }
+        };
+        self.apply_zoom(target, next, cx);
+    }
+
+    /// Scale one pane's zoom by a continuous gesture factor (`0.1` is 10% in).
+    pub(crate) fn zoom_by_factor(
+        &mut self,
+        target: ZoomTarget,
+        factor: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_zoom(
+            target,
+            |current| settings::clamped_zoom(current * (1.0 + factor)),
+            cx,
+        );
+    }
+
+    fn apply_zoom(
+        &mut self,
+        target: ZoomTarget,
+        change: impl Fn(f32) -> f32,
+        cx: &mut Context<Self>,
+    ) {
+        match target {
+            ZoomTarget::Editor => self.settings.editor_zoom = change(self.settings.editor_zoom),
+            ZoomTarget::Preview => self.settings.zoom = change(self.settings.zoom),
+        }
         self.save_settings();
         cx.notify();
     }
 
-    fn adjust_preview_zoom(&mut self, delta: f32, cx: &mut Context<Self>) {
-        self.settings.zoom = settings::adjusted_zoom(self.settings.zoom, delta);
-        self.save_settings();
-        cx.notify();
-    }
-
-    fn toggle_diagnostics(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_diagnostics(&mut self, cx: &mut Context<Self>) {
         self.settings.diagnostics_visible = !self.settings.diagnostics_visible;
         self.save_settings();
         cx.notify();
     }
 
-    fn render_toolbar_button(&self, label: &str, active: bool, cx: &gpui::App) -> gpui::Div {
-        let theme = cx.theme().clone();
-        let (fg, bg) = if active {
-            (theme.accent_foreground, theme.accent)
-        } else {
-            (theme.secondary_foreground, theme.secondary)
-        };
-        div()
-            .px_2()
-            .py_1()
-            .rounded_sm()
-            .text_size(rems(0.8))
-            .text_color(fg)
-            .bg(bg)
-            .hover(move |s| s.bg(theme.secondary_hover))
-            .cursor_pointer()
-            .child(label.to_string())
-    }
-
-    fn render_status_bar(&self, cx: &gpui::App) -> gpui::Div {
-        let theme = cx.theme().clone();
-        let (status_text, status_color) = match &self.compile_status {
-            CompileStatus::Compiling => ("编译中…".to_string(), theme.muted_foreground),
-            CompileStatus::Ok(ms) => (format!("已编译（{ms}ms）"), theme.success),
-            CompileStatus::Failed(e) => (format!("错误：{e}"), theme.danger),
-        };
-        let lsp_state = if self.lsp_bridge_ready {
-            "tinymist 已连接"
-        } else {
-            "tinymist 未连接（仅本地检查）"
-        };
-        div()
-            .flex()
-            .items_center()
-            .gap_3()
-            .px_3()
-            .h(px(26.))
-            .w_full()
-            .bg(theme.background)
-            .border_t_1()
-            .border_color(theme.border)
-            .text_size(rems(0.75))
-            .text_color(theme.muted_foreground)
-            .child(
-                div()
-                    .text_color(status_color)
-                    .child(gpui::SharedString::from(status_text)),
-            )
-            .child(format!(
-                "{} 字 / {} 词 / {} 行",
-                self.stats.chars, self.stats.words, self.stats.lines
-            ))
-            .child(lsp_state)
-    }
-
-    fn render_editor_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
+    fn render_editor_pane(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
         let theme = cx.theme().clone();
         let editor_zoom = self.settings.editor_zoom;
         let editor = Editor::new(&self.editor)
             .size_full()
             .text_size(theme.mono_font_size * editor_zoom);
+        let symbols = self.render_symbols_panel(window, cx);
 
-        let mut pane = div()
-            .size_full()
-            .debug_selector(|| "editor-pane".into())
-            .relative()
-            .flex()
-            .flex_col()
-            .bg(theme.background)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_3()
-                    .h(px(PANE_HEADER_HEIGHT))
-                    .bg(theme.background)
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .text_size(rems(0.75))
-                    .text_color(theme.muted_foreground)
-                    .child("源码")
-                    .child(div().flex_1())
-                    .child("缩放")
-                    .child(zoom_control(
-                        "editor-zoom-out",
-                        "-",
-                        "缩小输入区",
-                        editor_zoom > settings::MIN_ZOOM,
-                        ZoomTarget::Editor,
-                        -settings::ZOOM_STEP,
-                        cx,
-                    ))
-                    .child(
-                        div()
-                            .id("editor-zoom-label")
-                            .role(Role::Label)
-                            .aria_label(SharedString::from(format!(
-                                "输入区缩放 {:.0}%",
-                                editor_zoom * 100.0
-                            )))
-                            .child(SharedString::from(format!("{:.0}%", editor_zoom * 100.0))),
-                    )
-                    .child(zoom_control(
-                        "editor-zoom-in",
-                        "+",
-                        "放大输入区",
-                        editor_zoom < settings::MAX_ZOOM,
-                        ZoomTarget::Editor,
-                        settings::ZOOM_STEP,
-                        cx,
-                    )),
-            )
-            .child(div().flex_1().min_h_0().child(editor));
+        let footer = pane_footer(cx)
+            .debug_selector(|| "editor-footer".into())
+            .child(self.cursor_status.clone())
+            .child(div().flex_1())
+            .child(zoom_stepper(
+                "editor",
+                "输入区",
+                editor_zoom,
+                ZoomTarget::Editor,
+                cx,
+            ));
 
-        if self.settings.symbols_visible {
-            pane = pane.child(self.render_symbols_drawer(window, cx));
-        }
-        pane
+        with_zoom_gestures(
+            v_flex()
+                .id("editor-pane")
+                .debug_selector(|| "editor-pane".into())
+                .size_full()
+                .relative()
+                .bg(theme.background)
+                .child(div().flex_1().min_h_0().child(editor))
+                .child(footer),
+            ZoomTarget::Editor,
+            cx,
+        )
+        .children(symbols)
     }
 
     pub(crate) fn effective_diagnostics(&self, cx: &App) -> Vec<DiagEntry> {
@@ -920,8 +1075,8 @@ impl WorkspaceView {
                     };
                     Some(DiagEntry {
                         severity: match d.severity {
-                            tw_typst_engine::Severity::Error => 1,
-                            tw_typst_engine::Severity::Warning => 2,
+                            Severity::Error => 1,
+                            Severity::Warning => 2,
                         },
                         message: d.message.clone(),
                         range,
@@ -937,20 +1092,18 @@ impl WorkspaceView {
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.drain_pending_open(window, cx);
+        self.sync_window_title(window);
         let theme = cx.theme().clone();
 
-        let editor_pane = self.render_editor_pane(window, cx);
-        let preview_pane = self.render_preview_pane(window, cx);
+        let editor_pane = self.render_editor_pane(window, cx).into_any_element();
+        let preview_pane = self.render_preview_pane(window, cx).into_any_element();
         let (left, right) = match self.settings.preview_side {
             PreviewSide::Right => (editor_pane, preview_pane),
             PreviewSide::Left => (preview_pane, editor_pane),
         };
 
-        div()
+        v_flex()
             .size_full()
-            .flex()
-            .flex_col()
-            .bg(theme.background)
             .text_color(theme.foreground)
             .on_action(cx.listener(|this, _: &New, window, cx| {
                 this.load_document(String::new(), None, window, cx);
@@ -960,7 +1113,9 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|this, _: &SaveAs, window, cx| this.handle_save_as(window, cx)))
             .on_action(cx.listener(|this, _: &ExportPdf, _, cx| this.handle_export_pdf(cx)))
             .on_action(cx.listener(|this, _: &TogglePreviewSide, _, cx| this.toggle_side(cx)))
-            .on_action(cx.listener(|this, _: &ToggleSymbols, _, cx| this.toggle_symbols(cx)))
+            .on_action(
+                cx.listener(|this, _: &ToggleSymbols, window, cx| this.toggle_symbols(window, cx)),
+            )
             .on_action(
                 cx.listener(|this, _: &ToggleDiagnostics, _, cx| this.toggle_diagnostics(cx)),
             )
@@ -969,95 +1124,54 @@ impl Render for WorkspaceView {
                 this.compile_status = CompileStatus::Compiling;
                 cx.notify();
             }))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_3()
-                    .h(px(38.))
-                    .w_full()
-                    .bg(theme.background)
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .child(
-                        div()
-                            .text_size(rems(0.9))
-                            .text_color(theme.foreground)
-                            .child(SharedString::from(
-                                self.file_path
-                                    .as_ref()
-                                    .map(|p| p.display().to_string())
-                                    .unwrap_or_else(|| "未命名.typ".into()),
-                            )),
-                    )
-                    .child(gpui::div().flex_1())
-                    .child(
-                        div()
-                            .id("btn-side")
-                            .on_mouse_down(
-                                gpui::MouseButton::Left,
-                                cx.listener(|this, _, _, cx| this.toggle_side(cx)),
-                            )
-                            .child(self.render_toolbar_button("预览换边", false, cx)),
-                    )
-                    .child(
-                        div()
-                            .id("btn-symbols")
-                            .debug_selector(|| "btn-symbols".into())
-                            .on_mouse_down(
-                                gpui::MouseButton::Left,
-                                cx.listener(|this, _, _, cx| this.toggle_symbols(cx)),
-                            )
-                            .child(self.render_toolbar_button(
-                                "符号面板",
-                                self.settings.symbols_visible,
-                                cx,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .id("btn-diag")
-                            .on_mouse_down(
-                                gpui::MouseButton::Left,
-                                cx.listener(|this, _, _, cx| this.toggle_diagnostics(cx)),
-                            )
-                            .child(self.render_toolbar_button(
-                                "诊断",
-                                self.settings.diagnostics_visible,
-                                cx,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .id("btn-pdf")
-                            .on_mouse_down(
-                                gpui::MouseButton::Left,
-                                cx.listener(|this, _, _, cx| this.handle_export_pdf(cx)),
-                            )
-                            .child(self.render_toolbar_button("导出 PDF", false, cx)),
-                    ),
+            .on_action(cx.listener(|this, _: &ZoomIn, window, cx| {
+                this.zoom_focused(Some(settings::ZOOM_STEP), window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ZoomOut, window, cx| {
+                this.zoom_focused(Some(-settings::ZOOM_STEP), window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &ZoomReset, window, cx| this.zoom_focused(None, window, cx)),
             )
+            .child(self.render_title_bar(cx))
             .child(
                 div().flex_1().min_h_0().child(
                     h_resizable("main-split")
                         .child(
                             resizable_panel()
-                                .size_range(px(280.)..px(5000.))
+                                .size_range(px(280.0)..px(5000.0))
                                 .child(left),
                         )
                         .child(
                             resizable_panel()
-                                .size_range(px(280.)..px(5000.))
+                                .size_range(px(280.0)..px(5000.0))
                                 .child(right),
                         ),
                 ),
             )
             .when(self.settings.diagnostics_visible, |this| {
-                this.child(crate::diagnostics_panel::render(self, window, cx))
+                this.child(self.render_diagnostics_panel(window, cx))
             })
             .child(self.render_status_bar(cx))
     }
+}
+
+/// Window title for a document: the file name, plus the edited mark while
+/// there are unsaved changes.
+pub fn window_title(document: String, dirty: bool) -> String {
+    if dirty {
+        format!("{document} — 已编辑")
+    } else {
+        document
+    }
+}
+
+/// Stable-in-process digest of the document text, to tell "edited back to
+/// the saved state" from "edited".
+fn digest(text: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// URI used for the active editor document.
@@ -1077,59 +1191,6 @@ fn document_root(path: Option<&Path>) -> Option<PathBuf> {
 /// Typst resource roots are always absolute.
 fn absolute_path(path: PathBuf) -> PathBuf {
     std::path::absolute(&path).unwrap_or(path)
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum ZoomTarget {
-    Editor,
-    Preview,
-}
-
-pub(crate) fn zoom_control(
-    id: &'static str,
-    label: &'static str,
-    aria_label: &'static str,
-    enabled: bool,
-    target: ZoomTarget,
-    delta: f32,
-    cx: &mut Context<WorkspaceView>,
-) -> impl IntoElement {
-    let theme = cx.theme().clone();
-    let background = theme.secondary;
-    let hover_background = theme.secondary_hover;
-    let foreground = if enabled {
-        theme.secondary_foreground
-    } else {
-        theme.muted_foreground
-    };
-
-    div()
-        .id(id)
-        .debug_selector(move || id.to_owned())
-        .role(Role::Button)
-        .aria_label(aria_label)
-        .size(px(22.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded_sm()
-        .text_size(rems(0.8))
-        .bg(background)
-        .text_color(foreground)
-        .when(enabled, |button| {
-            button
-                .cursor_pointer()
-                .hover(move |style| style.bg(hover_background))
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| match target {
-                        ZoomTarget::Editor => this.adjust_editor_zoom(delta, cx),
-                        ZoomTarget::Preview => this.adjust_preview_zoom(delta, cx),
-                    }),
-                )
-        })
-        .when(!enabled, |button| button.opacity(0.45))
-        .child(label)
 }
 
 /// Convert a tw-lsp range into an `lsp_types` range.
@@ -1179,5 +1240,54 @@ mod tests {
             resolved.file_name(),
             Some(std::ffi::OsStr::new("relative-doc.typ"))
         );
+    }
+
+    #[test]
+    fn digest_separates_edited_from_saved_text() {
+        let saved = digest("= 标题\n");
+        assert_eq!(saved, digest("= 标题\n"), "same text, same digest");
+        assert_ne!(saved, digest("= 标题"), "an edit changes the digest");
+        assert_ne!(digest("ab"), digest("ba"));
+    }
+
+    #[test]
+    fn window_title_marks_unsaved_changes() {
+        assert_eq!(window_title("main.typ".to_string(), false), "main.typ");
+        assert_eq!(
+            window_title("main.typ".to_string(), true),
+            "main.typ — 已编辑"
+        );
+    }
+
+    #[test]
+    fn cursor_label_counts_from_one() {
+        assert_eq!(cursor_label(0, 0), "行 1，列 1");
+        assert_eq!(cursor_label(11, 3), "行 12，列 4");
+        assert_eq!(
+            cursor_label(u32::MAX, u32::MAX),
+            "行 4294967295，列 4294967295"
+        );
+    }
+
+    #[test]
+    fn diagnostic_counts_split_errors_and_warnings() {
+        let mut counts = DiagnosticCounts::default();
+        for severity in [1, 1, 2, 3, 4] {
+            counts.add(severity);
+        }
+        assert_eq!(
+            counts,
+            DiagnosticCounts {
+                errors: 2,
+                warns: 1
+            }
+        );
+        assert_eq!(counts.total(), 3);
+    }
+
+    #[test]
+    fn zoom_targets_follow_focus() {
+        assert_eq!(ZoomTarget::for_focus(true), ZoomTarget::Editor);
+        assert_eq!(ZoomTarget::for_focus(false), ZoomTarget::Preview);
     }
 }

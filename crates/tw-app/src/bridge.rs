@@ -85,7 +85,19 @@ fn lsp_range(start: Utf16Pos, end: Utf16Pos) -> lsp_types::Range {
 }
 
 /// Default application data directory (macOS-first, with a Unix fallback).
+///
+/// Tests and experimental runs set `TW_APP_DATA_DIR` to redirect settings and
+/// symbol-usage storage away from the user's real directory.
 pub fn app_data_dir() -> Option<PathBuf> {
+    app_data_dir_with(std::env::var_os("TW_APP_DATA_DIR").as_deref())
+}
+
+/// [`app_data_dir`] with the override given explicitly, so the rule stays
+/// testable without touching process state.
+pub fn app_data_dir_with(override_dir: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    if let Some(dir) = override_dir {
+        return Some(PathBuf::from(dir));
+    }
     let home = std::env::var_os("HOME")?;
     let mut path = PathBuf::from(home);
     if cfg!(target_os = "macos") {
@@ -185,6 +197,18 @@ mod tests {
         let home = std::env::var("HOME").unwrap();
         assert!(dir.starts_with(home));
         assert!(dir.ends_with("typst-writer"));
+    }
+
+    #[test]
+    fn app_data_dir_with_prefers_the_override() {
+        let dir = app_data_dir_with(Some("/tmp/tw-test-data".as_ref()))
+            .expect("an override always resolves");
+        assert_eq!(dir, PathBuf::from("/tmp/tw-test-data"));
+        // No override falls through to HOME.
+        if std::env::var_os("TW_APP_DATA_DIR").is_none() {
+            let fallback = app_data_dir_with(None).expect("HOME should be set in tests");
+            assert!(fallback.ends_with("typst-writer"));
+        }
     }
 }
 

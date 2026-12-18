@@ -1,0 +1,233 @@
+//! Unified title bar: the document title on the left and the window toolbar
+//! on the right, painted into the transparent system title bar the way a
+//! native `NSToolbar` sits in a full-height content view.
+
+use std::path::Path;
+
+use gpui::{
+    Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px,
+};
+use gpui_component::badge::Badge;
+use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::tooltip::Tooltip;
+use gpui_component::{ActiveTheme, Selectable, Sizable, TitleBar, h_flex};
+
+use crate::assets::Lucide;
+use crate::controls::SMALL_TEXT;
+use crate::workspace::WorkspaceView;
+use crate::{ExportPdf, ToggleDiagnostics, TogglePreviewSide, ToggleSymbols};
+
+/// Height of the unified title bar.
+pub const TITLE_BAR_HEIGHT: f32 = 38.0;
+
+/// File name shown for a document that has never been saved.
+pub const UNTITLED_NAME: &str = "未命名.typ";
+
+impl WorkspaceView {
+    pub(crate) fn render_title_bar(&self, cx: &Context<Self>) -> TitleBar {
+        let theme = cx.theme().clone();
+        let title = document_title(self.file_path.as_deref());
+        let folder = self
+            .file_path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(abbreviate_home);
+
+        TitleBar::new()
+            .h(px(TITLE_BAR_HEIGHT))
+            .bg(theme.title_bar)
+            .border_color(theme.border)
+            .child(
+                h_flex()
+                    .debug_selector(|| "doc-title".into())
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2()
+                    .pr_2()
+                    .child(
+                        Lucide::FileText
+                            .svg()
+                            .flex_none()
+                            .size(px(14.0))
+                            .text_color(theme.muted_foreground),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(title),
+                    )
+                    .children(folder.map(|folder| {
+                        div()
+                            .min_w_0()
+                            .text_size(px(SMALL_TEXT))
+                            .text_color(theme.muted_foreground)
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(folder)
+                    }))
+                    // The unsaved-changes mark document windows carry.
+                    .when(self.dirty, |this| {
+                        this.child(
+                            div()
+                                .id("dirty-marker")
+                                .flex_none()
+                                .size(px(6.0))
+                                .rounded_full()
+                                .bg(theme.muted_foreground)
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("已编辑，尚未存储").build(window, cx)
+                                }),
+                        )
+                    }),
+            )
+            .child(self.render_toolbar(cx))
+    }
+
+    fn render_toolbar(&self, cx: &Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let preview_side = match self.settings.preview_side {
+            crate::settings::PreviewSide::Right => Lucide::PanelRightOpen,
+            crate::settings::PreviewSide::Left => Lucide::PanelLeftOpen,
+        };
+        let diagnostics = self.diagnostic_counts();
+        let badge_color = if diagnostics.errors > 0 {
+            theme.danger
+        } else {
+            theme.warning
+        };
+
+        h_flex()
+            .flex_none()
+            .items_center()
+            .gap_0p5()
+            .pr_2p5()
+            .child(
+                Self::toolbar_button(
+                    "btn-side",
+                    preview_side,
+                    "切换预览位置",
+                    &TogglePreviewSide,
+                    None,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_side(cx))),
+            )
+            .child(
+                Self::toolbar_button(
+                    "btn-symbols",
+                    Lucide::Sigma,
+                    "符号面板",
+                    &ToggleSymbols,
+                    Some(self.settings.symbols_visible),
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_symbols(window, cx))),
+            )
+            .child(
+                Badge::new()
+                    .count(diagnostics.total())
+                    .max(99)
+                    .color(badge_color)
+                    .child(
+                        Self::toolbar_button(
+                            "btn-diag",
+                            Lucide::TriangleAlert,
+                            "诊断面板",
+                            &ToggleDiagnostics,
+                            Some(self.settings.diagnostics_visible),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_diagnostics(cx))),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .mx_1()
+                    .w(px(1.0))
+                    .h(px(16.0))
+                    .bg(theme.border),
+            )
+            .child(
+                Self::toolbar_button("btn-pdf", Lucide::FileDown, "导出 PDF…", &ExportPdf, None)
+                    .on_click(cx.listener(|this, _, _, cx| this.handle_export_pdf(cx))),
+            )
+    }
+
+    /// An icon-only toolbar command. The tooltip doubles as the accessible
+    /// name and shows the command's menu shortcut. A toggle button reports
+    /// its state through `toggled`.
+    fn toolbar_button(
+        id: &'static str,
+        icon: Lucide,
+        tooltip: &'static str,
+        action: &'static dyn gpui::Action,
+        toggled: Option<bool>,
+    ) -> Button {
+        Button::new(id)
+            .ghost()
+            .small()
+            .debug_selector(move || id.to_string())
+            .icon(icon)
+            .selected(toggled == Some(true))
+            .tooltip_with_action(tooltip, action, None)
+            .when_some(toggled, |button, toggled| button.toggled(toggled))
+    }
+}
+
+/// Title of the document window: the file name, or [`UNTITLED_NAME`].
+pub fn document_title(path: Option<&Path>) -> String {
+    path.and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or(UNTITLED_NAME)
+        .to_string()
+}
+
+/// Show a directory the way the title bar of a document window does, with
+/// the home folder collapsed to `~`.
+pub fn abbreviate_home(dir: &Path) -> String {
+    let text = dir.display().to_string();
+    let abbreviated = std::env::var_os("HOME").and_then(|home| {
+        let home = home.to_string_lossy().to_string();
+        // Only a path boundary counts: `/Users/me` abbreviates, the sibling
+        // directory `/Users/me-backup` stays absolute.
+        let rest = text.strip_prefix(&home)?;
+        (rest.is_empty() || rest.starts_with('/')).then(|| format!("~{rest}"))
+    });
+    abbreviated.unwrap_or(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn document_title_falls_back_to_untitled() {
+        assert_eq!(document_title(None), UNTITLED_NAME);
+        assert_eq!(document_title(Some(Path::new(""))), UNTITLED_NAME);
+        assert_eq!(
+            document_title(Some(Path::new("/tmp/paper/main.typ"))),
+            "main.typ"
+        );
+        assert_eq!(document_title(Some(Path::new("论文.typ"))), "论文.typ");
+    }
+
+    #[test]
+    fn home_directory_is_abbreviated() {
+        let home = std::env::var_os("HOME").expect("HOME is set in tests");
+        let home = Path::new(&home);
+        assert_eq!(abbreviate_home(&home.join("Documents")), "~/Documents");
+        assert_eq!(abbreviate_home(home), "~");
+        // A sibling that merely starts with the home path stays absolute.
+        let lookalike = format!("{}-backup", home.display());
+        let lookalike = Path::new(&lookalike);
+        assert_eq!(abbreviate_home(lookalike), lookalike.display().to_string());
+        assert_eq!(abbreviate_home(Path::new("/usr/bin")), "/usr/bin");
+    }
+}

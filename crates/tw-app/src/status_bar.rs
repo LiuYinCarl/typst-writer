@@ -1,0 +1,131 @@
+//! Window status bar: compile state, language server state and document
+//! statistics along the bottom edge, each introduced by a state dot.
+
+use gpui::{
+    Context, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    Styled as _, div, prelude::FluentBuilder as _, px,
+};
+use gpui_component::spinner::Spinner;
+use gpui_component::{ActiveTheme, Sizable, Theme, h_flex};
+
+use crate::controls::{SMALL_TEXT, STATUS_BAR_HEIGHT, status_dot};
+use crate::workspace::{CompileStatus, WorkspaceView};
+
+impl WorkspaceView {
+    pub(crate) fn render_status_bar(&self, cx: &Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let (compile_text, compile_detail) = status_text(&self.compile_status);
+        let compile_color = status_color(&self.compile_status, &theme);
+        let compile_failed = matches!(self.compile_status, CompileStatus::Failed(_));
+        let (lsp_color, lsp_text) = if self.lsp_bridge_ready {
+            (theme.success, "tinymist 已连接")
+        } else {
+            (theme.muted_foreground, "tinymist 未连接，仅本地检查")
+        };
+
+        h_flex()
+            .flex_none()
+            .items_center()
+            .h(px(STATUS_BAR_HEIGHT))
+            .px_3()
+            .gap_4()
+            .bg(theme.status_bar)
+            .border_t_1()
+            .border_color(theme.border)
+            .text_size(px(SMALL_TEXT))
+            .text_color(theme.muted_foreground)
+            .child(
+                h_flex()
+                    .id("compile-status")
+                    .debug_selector(|| "compile-status".into())
+                    .items_center()
+                    .gap_1p5()
+                    .child(match &self.compile_status {
+                        CompileStatus::Compiling => Spinner::new()
+                            .xsmall()
+                            .color(compile_color)
+                            .into_any_element(),
+                        _ => status_dot(compile_color, 7.0),
+                    })
+                    .child(
+                        div()
+                            .text_color(theme.foreground)
+                            .when(compile_failed, |this| this.text_color(theme.danger))
+                            .child(compile_text),
+                    )
+                    .when_some(compile_detail, |this, detail| {
+                        this.child(div().max_w(px(420.)).truncate().child(detail))
+                    }),
+            )
+            .child(
+                h_flex()
+                    .id("lsp-status")
+                    .debug_selector(|| "lsp-status".into())
+                    .items_center()
+                    .gap_1p5()
+                    .child(status_dot(lsp_color, 7.0))
+                    .child(lsp_text),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id("doc-stats")
+                    .debug_selector(|| "doc-stats".into())
+                    .child(SharedString::from(format!(
+                        "{} 字 · {} 词 · {} 行",
+                        self.stats.chars, self.stats.words, self.stats.lines
+                    ))),
+            )
+    }
+}
+
+/// Compile status as the status bar reports it: a short state label and an
+/// optional detail (the elapsed time, or what went wrong).
+pub fn status_text(status: &CompileStatus) -> (&'static str, Option<String>) {
+    match status {
+        CompileStatus::Compiling => ("正在编译", None),
+        CompileStatus::Ok(ms) => ("已编译", Some(format!("{ms} ms"))),
+        CompileStatus::Failed(error) => ("编译失败", Some(error.clone())),
+    }
+}
+
+/// Color of the state dot that goes with `status`.
+pub fn status_color(status: &CompileStatus, theme: &Theme) -> Hsla {
+    match status {
+        CompileStatus::Compiling => theme.muted_foreground,
+        CompileStatus::Ok(_) => theme.success,
+        CompileStatus::Failed(_) => theme.danger,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_text_pairs_a_label_with_its_detail() {
+        assert_eq!(status_text(&CompileStatus::Compiling), ("正在编译", None));
+        assert_eq!(
+            status_text(&CompileStatus::Ok(98)),
+            ("已编译", Some("98 ms".to_string()))
+        );
+        assert_eq!(
+            status_text(&CompileStatus::Failed("2 个错误".to_string())),
+            ("编译失败", Some("2 个错误".to_string()))
+        );
+    }
+
+    #[test]
+    fn status_color_separates_the_three_states() {
+        let theme = Theme::default();
+        let colors = [
+            status_color(&CompileStatus::Compiling, &theme),
+            status_color(&CompileStatus::Ok(1), &theme),
+            status_color(&CompileStatus::Failed(String::new()), &theme),
+        ];
+        assert_eq!(
+            colors,
+            [theme.muted_foreground, theme.success, theme.danger]
+        );
+    }
+}

@@ -1,16 +1,22 @@
-//! Preview pane, symbol drawer, and click-to-source jump.
+//! Preview pane: the rendered pages on a neutral backdrop, a footer with the
+//! page count and zoom, and click-to-source jump.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use gpui::{
-    Bounds, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels, Role,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, canvas, div,
-    prelude::FluentBuilder as _, px, rems,
+    Bounds, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, canvas, div, hsla, px,
 };
-use gpui_component::{ActiveTheme, input::Input};
-use tw_symbols::Category;
+use gpui_component::{ActiveTheme, v_flex};
 
-use crate::workspace::{PANE_HEADER_HEIGHT, WorkspaceView, ZoomTarget, zoom_control};
+use crate::controls::{SMALL_TEXT, pane_footer, with_zoom_gestures, zoom_stepper};
+use crate::workspace::{CompileStatus, WorkspaceView, ZoomTarget};
+
+/// Space around and between pages, in logical pixels.
+const PAGE_PADDING: f32 = 24.0;
+const PAGE_GAP: f32 = 20.0;
+/// Width assumed before the pane has been measured.
+const FALLBACK_PANE_WIDTH: f32 = 560.0;
 
 impl WorkspaceView {
     pub(crate) fn render_preview_pane(
@@ -18,129 +24,91 @@ impl WorkspaceView {
         _window: &mut Window,
         cx: &mut gpui::Context<Self>,
     ) -> gpui::Div {
-        let page_count = self.pages.len();
-        let status = match &self.compile_status {
-            crate::workspace::CompileStatus::Compiling => "编译中…".to_string(),
-            crate::workspace::CompileStatus::Ok(ms) => format!("{} 页 · {}ms", page_count, ms),
-            crate::workspace::CompileStatus::Failed(e) => format!("编译错误：{e}"),
-        };
         let theme = cx.theme().clone();
-
+        let footer_text = preview_footer_text(&self.compile_status, self.pages.len());
+        let failed = matches!(self.compile_status, CompileStatus::Failed(_));
         let pages = self.pages.clone();
         let bounds_store = Arc::clone(&self.page_bounds);
 
-        div()
+        v_flex()
             .size_full()
             .debug_selector(|| "preview-pane".into())
-            .flex()
-            .flex_col()
             .bg(theme.muted)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_3()
-                    .h(px(PANE_HEADER_HEIGHT))
-                    .bg(theme.background)
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .text_size(rems(0.75))
-                    .text_color(theme.muted_foreground)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .child(gpui::SharedString::from(status)),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child("缩放")
-                            .child(zoom_control(
-                                "preview-zoom-out",
-                                "-",
-                                "缩小渲染区",
-                                self.settings.zoom > crate::settings::MIN_ZOOM,
-                                ZoomTarget::Preview,
-                                -crate::settings::ZOOM_STEP,
-                                cx,
-                            ))
-                            .child(
-                                div()
-                                    .id("preview-zoom-label")
-                                    .role(Role::Label)
-                                    .aria_label(gpui::SharedString::from(format!(
-                                        "渲染区缩放 {:.0}%",
-                                        self.settings.zoom * 100.0
-                                    )))
-                                    .child(gpui::SharedString::from(format!(
-                                        "{:.0}%",
-                                        self.settings.zoom * 100.0
-                                    ))),
-                            )
-                            .child(zoom_control(
-                                "preview-zoom-in",
-                                "+",
-                                "放大渲染区",
-                                self.settings.zoom < crate::settings::MAX_ZOOM,
-                                ZoomTarget::Preview,
-                                crate::settings::ZOOM_STEP,
-                                cx,
-                            )),
-                    ),
-            )
             .child(
                 // Plain scrollable list. Page display sizes are computed
                 // explicitly from the measured pane width; do not rely on
-                // the img element's auto-height behaviour.
-                div()
-                    .id("preview-scroll")
-                    .relative()
-                    .flex_1()
-                    // Zoomed pages can exceed the pane width; both axes must
-                    // remain reachable instead of clipping the right side.
-                    .overflow_scroll()
-                    .child(
-                        canvas(
-                            {
-                                let width_store = Arc::clone(&self.preview_width);
-                                move |bounds, _, _| {
-                                    let mut slot = width_store.lock().unwrap();
-                                    let changed =
-                                        slot.filter(|w| *w == bounds.size.width).is_none();
-                                    *slot = Some(bounds.size.width);
-                                    changed
+                // the img element's auto-height behaviour. The zoom gestures
+                // (Command-scroll, pinch) scale the pages in place.
+                with_zoom_gestures(
+                    div()
+                        .id("preview-scroll")
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        // Zoomed pages can exceed the pane width; both axes must
+                        // remain reachable instead of clipping the right side.
+                        .overflow_scroll(),
+                    ZoomTarget::Preview,
+                    cx,
+                )
+                .child(
+                    canvas(
+                        {
+                            let width_store = Arc::clone(&self.preview_width);
+                            move |bounds, _, _| {
+                                let mut slot = width_store.lock().unwrap();
+                                let changed = slot.filter(|w| *w == bounds.size.width).is_none();
+                                *slot = Some(bounds.size.width);
+                                changed
+                            }
+                        },
+                        {
+                            let view = cx.entity().downgrade();
+                            move |_, changed, _, cx| {
+                                if changed {
+                                    view.update(cx, |_, cx| cx.notify()).ok();
                                 }
-                            },
-                            {
-                                let view = cx.entity().downgrade();
-                                move |_, changed, _, cx| {
-                                    if changed {
-                                        view.update(cx, |_, cx| cx.notify()).ok();
-                                    }
-                                }
-                            },
-                        )
-                        .absolute()
-                        .inset_0(),
+                            }
+                        },
                     )
-                    .p_4()
-                    .gap_4()
-                    .flex()
-                    .flex_col()
-                    .children(self.render_pages(&pages, &bounds_store, cx)),
+                    .absolute()
+                    .inset_0(),
+                )
+                .child(
+                    v_flex()
+                        .p(px(PAGE_PADDING))
+                        .gap(px(PAGE_GAP))
+                        .children(self.render_pages(&pages, &bounds_store, cx)),
+                ),
+            )
+            .child(
+                pane_footer(cx)
+                    .debug_selector(|| "preview-footer".into())
+                    .child(
+                        div()
+                            .text_size(px(SMALL_TEXT))
+                            .text_color(if failed {
+                                theme.danger
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .child(footer_text),
+                    )
+                    .child(div().flex_1())
+                    .child(zoom_stepper(
+                        "preview",
+                        "渲染区",
+                        self.settings.zoom,
+                        ZoomTarget::Preview,
+                        cx,
+                    )),
             )
     }
 
     fn render_pages(
         &self,
         pages: &[Arc<gpui::RenderImage>],
-        bounds_store: &Arc<Mutex<Vec<Option<gpui::Bounds<Pixels>>>>>,
+        bounds_store: &Arc<std::sync::Mutex<Vec<Option<gpui::Bounds<Pixels>>>>>,
         cx: &mut gpui::Context<Self>,
     ) -> Vec<gpui::AnyElement> {
         let theme = cx.theme().clone();
@@ -151,9 +119,9 @@ impl WorkspaceView {
             .preview_width
             .lock()
             .unwrap()
-            .map(|w| w - px(32.))
+            .map(|w| w - px(2.0 * PAGE_PADDING))
             .filter(|w| w.to_f64() > 0.0)
-            .unwrap_or(px(560.));
+            .unwrap_or(px(FALLBACK_PANE_WIDTH));
         let zoom = f64::from(self.settings.zoom);
 
         let mut items = Vec::new();
@@ -167,8 +135,16 @@ impl WorkspaceView {
                 div()
                     .id(gpui::ElementId::Name(format!("page-{i}").into()))
                     .debug_selector(move || format!("page-{i}"))
+                    // Auto margins center a page narrower than the pane and
+                    // give way when it is wider, so no edge goes unreachable.
+                    .mx_auto()
+                    .flex_none()
                     .w(display_w)
                     .h(display_h)
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(theme.foreground.opacity(0.08))
+                    .shadow(page_shadow())
                     .child(
                         canvas(
                             move |bounds, _, _| {
@@ -187,8 +163,7 @@ impl WorkspaceView {
                             .w(display_w)
                             .h(display_h)
                             .object_fit(gpui::ObjectFit::Fill)
-                            .rounded_xs()
-                            .shadow_md(),
+                            .rounded(px(3.0)),
                     )
                     .on_mouse_down(MouseButton::Left, {
                         let index = i;
@@ -210,8 +185,9 @@ impl WorkspaceView {
             items.push(
                 div()
                     .w_full()
-                    .py_8()
+                    .py(px(48.0))
                     .text_center()
+                    .text_size(px(SMALL_TEXT))
                     .text_color(theme.muted_foreground)
                     .child("暂无预览内容")
                     .into_any_element(),
@@ -219,272 +195,43 @@ impl WorkspaceView {
         }
         items
     }
+}
 
-    pub(crate) fn render_symbols_drawer(
-        &mut self,
-        _window: &mut Window,
-        cx: &mut gpui::Context<Self>,
-    ) -> impl IntoElement {
-        let theme = cx.theme().clone();
-        let query = self.symbol_query.read(cx).value().trim().to_string();
-        let favorites: Vec<usize> = self
-            .usage
-            .favorites()
-            .iter()
-            .filter_map(|p| self.index_of(p))
-            .collect();
-        let recent: Vec<usize> = self
-            .usage
-            .recent(12)
-            .iter()
-            .filter_map(|p| self.index_of(p))
-            .collect();
-
-        div()
-            .id("symbols-drawer")
-            .debug_selector(|| "symbols-drawer".into())
-            .role(Role::Complementary)
-            .aria_label("符号面板")
-            .occlude()
-            .absolute()
-            .top(px(PANE_HEADER_HEIGHT))
-            .right_0()
-            .bottom_0()
-            .w_full()
-            .max_w(px(360.))
-            .flex()
-            .flex_col()
-            .bg(theme.background)
-            .border_l_1()
-            .border_color(theme.border)
-            .shadow_lg()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_3()
-                    .h(px(34.))
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .text_size(rems(0.8))
-                    .text_color(theme.foreground)
-                    .child(div().flex_1().child("符号面板"))
-                    .child(
-                        div()
-                            .id("symbols-close")
-                            .debug_selector(|| "symbols-close".into())
-                            .role(Role::Button)
-                            .aria_label("关闭符号面板")
-                            .cursor_pointer()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_sm()
-                            .text_color(theme.muted_foreground)
-                            .hover(|style| style.bg(theme.secondary_hover))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    this.set_symbols_visible(false, cx);
-                                }),
-                            )
-                            .child("关闭"),
-                    ),
-            )
-            .child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .child(Input::new(&self.symbol_query).bordered(false)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .px_3()
-                    .pb_2()
-                    .children(self.category_chips(cx)),
-            )
-            .child(
-                div()
-                    .id("sym-list")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .px_3()
-                    .children(self.symbol_grid(&query, &favorites, &recent, cx)),
-            )
+/// Caption of the preview footer.
+pub fn preview_footer_text(status: &CompileStatus, pages: usize) -> String {
+    match status {
+        CompileStatus::Compiling => "正在编译…".to_string(),
+        CompileStatus::Ok(_) if pages == 0 => "暂无预览内容".to_string(),
+        CompileStatus::Ok(_) => format!("{pages} 页"),
+        CompileStatus::Failed(_) => "编译失败".to_string(),
     }
+}
 
-    fn category_chips(&self, cx: &mut gpui::Context<Self>) -> Vec<gpui::AnyElement> {
-        let mut chips = Vec::new();
-        chips.push(self.category_chip_el(None, cx));
-        for cat in tw_symbols::SymbolCatalog::categories() {
-            chips.push(self.category_chip_el(Some(*cat), cx));
-        }
-        chips
-    }
-
-    fn category_chip_el(
-        &self,
-        cat: Option<Category>,
-        cx: &mut gpui::Context<Self>,
-    ) -> gpui::AnyElement {
-        let theme = cx.theme().clone();
-        let label = cat
-            .map(|c| c.label().to_string())
-            .unwrap_or_else(|| "全部".to_string());
-        let active = self.selected_category == cat;
-        let count = match cat {
-            None => self.catalog.len(),
-            Some(c) => self
-                .catalog
-                .groups()
-                .into_iter()
-                .find(|(g, _)| *g == c)
-                .map(|(_, n)| n)
-                .unwrap_or(0),
-        };
-        div()
-            .id(gpui::ElementId::Name(format!("cat-{:?}", cat).into()))
-            .px_2()
-            .py_1()
-            .rounded_sm()
-            .text_size(rems(0.75))
-            .cursor_pointer()
-            .when(active, |el| {
-                el.bg(theme.accent).text_color(theme.accent_foreground)
-            })
-            .when(!active, |el| {
-                el.bg(theme.secondary)
-                    .text_color(theme.secondary_foreground)
-                    .hover(|el| el.bg(theme.secondary_hover))
-            })
-            .on_mouse_down(MouseButton::Left, {
-                cx.listener(move |this, _, _, cx| {
-                    this.selected_category = cat;
-                    cx.notify();
-                })
-            })
-            .child(gpui::SharedString::from(format!("{label} {count}")))
-            .into_any_element()
-    }
-
-    fn index_of(&self, path: &str) -> Option<usize> {
-        self.catalog.entries().iter().position(|e| e.path == path)
-    }
-
-    fn symbol_grid(
-        &self,
-        query: &str,
-        favorites: &[usize],
-        recent: &[usize],
-        cx: &mut gpui::Context<Self>,
-    ) -> Vec<gpui::AnyElement> {
-        let theme = cx.theme().clone();
-        let entries: Vec<usize> = if query.is_empty() {
-            let selected = self.selected_category;
-            self.catalog
-                .entries()
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| selected.is_none() || Some(e.category) == selected)
-                .map(|(i, _)| i)
-                .collect()
-        } else {
-            self.catalog
-                .search(query, 200)
-                .iter()
-                .filter_map(|entry| self.index_of(entry.path.as_str()))
-                .collect()
-        };
-
-        let mut elements = Vec::new();
-        if !favorites.is_empty() {
-            elements.push(section_label("收藏", &theme));
-            elements.push(grid_of(self, favorites, "favorites", cx));
-        }
-        if !recent.is_empty() {
-            elements.push(section_label("最近使用", &theme));
-            elements.push(grid_of(self, recent, "recent", cx));
-        }
-        if !query.is_empty() {
-            elements.push(section_label(&format!("搜索：{query}"), &theme));
-        }
-        elements.push(grid_of(self, &entries, "entries", cx));
-        return elements;
-
-        fn grid_of(
-            this: &WorkspaceView,
-            indices: &[usize],
-            section: &str,
-            cx: &mut gpui::Context<WorkspaceView>,
-        ) -> gpui::AnyElement {
-            let theme = cx.theme().clone();
-            let mut cells = Vec::new();
-            for &i in indices {
-                let Some(entry) = this.catalog.entries().get(i) else {
-                    continue;
-                };
-                let name = entry.path.clone();
-                cells.push(
-                    div()
-                        .id(gpui::ElementId::Name(
-                            format!("sym-{section}-{name}").into(),
-                        ))
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap_0p5()
-                        .p_1()
-                        .rounded_sm()
-                        .bg(theme.secondary)
-                        .hover(|el| el.bg(theme.secondary_hover))
-                        .cursor_pointer()
-                        .on_mouse_down(MouseButton::Left, {
-                            let name = name.clone();
-                            cx.listener(move |this, _, window, cx| {
-                                if let Some(entry) = this.catalog.get(&name).cloned() {
-                                    this.insert_symbol(&entry, window, cx);
-                                }
-                            })
-                        })
-                        .child(
-                            div()
-                                .text_size(rems(1.25))
-                                .text_color(theme.foreground)
-                                .child(gpui::SharedString::from(entry.char.to_string())),
-                        )
-                        .child(
-                            div()
-                                .text_size(rems(0.6))
-                                .text_color(theme.muted_foreground)
-                                .child(gpui::SharedString::from(entry.path.clone())),
-                        ),
-                );
-            }
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_1()
-                .pb_3()
-                .children(cells)
-                .into_any_element()
-        }
-
-        fn section_label(text: &str, theme: &gpui_component::Theme) -> gpui::AnyElement {
-            div()
-                .w_full()
-                .pt_2()
-                .pb_1()
-                .text_size(rems(0.7))
-                .text_color(theme.foreground)
-                .child(gpui::SharedString::from(text.to_string()))
-                .into_any_element()
-        }
-    }
+/// A sheet of paper resting on the backdrop: a hairline and two soft layers.
+fn page_shadow() -> Vec<gpui::BoxShadow> {
+    vec![
+        gpui_component::box_shadow(
+            px(0.0),
+            px(1.0),
+            px(1.5),
+            px(0.0),
+            hsla(0.0, 0.0, 0.0, 0.10),
+        ),
+        gpui_component::box_shadow(
+            px(0.0),
+            px(6.0),
+            px(8.0),
+            px(-2.0),
+            hsla(0.0, 0.0, 0.0, 0.10),
+        ),
+        gpui_component::box_shadow(
+            px(0.0),
+            px(18.0),
+            px(22.0),
+            px(-8.0),
+            hsla(0.0, 0.0, 0.0, 0.08),
+        ),
+    ]
 }
 
 /// Map a click on a page image back to a source range and move the cursor.
@@ -518,5 +265,28 @@ fn handle_page_click(
     if let Some(range) = output.jump_from_click(page, x, y) {
         let start = range.start;
         this.jump_to_byte(start, window, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn footer_names_the_page_count_or_the_problem() {
+        assert_eq!(
+            preview_footer_text(&CompileStatus::Compiling, 3),
+            "正在编译…"
+        );
+        assert_eq!(preview_footer_text(&CompileStatus::Ok(12), 3), "3 页");
+        assert_eq!(preview_footer_text(&CompileStatus::Ok(12), 1), "1 页");
+        assert_eq!(
+            preview_footer_text(&CompileStatus::Ok(12), 0),
+            "暂无预览内容"
+        );
+        assert_eq!(
+            preview_footer_text(&CompileStatus::Failed("2 个错误".to_string()), 3),
+            "编译失败"
+        );
     }
 }

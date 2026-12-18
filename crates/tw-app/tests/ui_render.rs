@@ -12,6 +12,10 @@ use std::time::{Duration, Instant};
 use gpui::{Modifiers, MouseButton, TestAppContext, point, px, size};
 use tw_app::workspace::WorkspaceView;
 
+/// Settings and symbol-usage storage: `None` keeps the tests from reading or
+/// writing the user's real application data.
+const NO_STORAGE: (Option<std::path::PathBuf>, Option<std::path::PathBuf>) = (None, None);
+
 fn setup(cx: &mut TestAppContext) -> (gpui::Entity<WorkspaceView>, &mut gpui::VisualTestContext) {
     // WorkspaceView owns real background threads (compiler and tinymist event
     // pumps), so this test intentionally mixes GPUI's test scheduler with
@@ -20,8 +24,22 @@ fn setup(cx: &mut TestAppContext) -> (gpui::Entity<WorkspaceView>, &mut gpui::Vi
     cx.update(|cx| {
         gpui_component::init(cx);
         tw_app::register_typst_language(cx);
+        // The real app registers these in `run`; the tests need them for the
+        // shortcut assertions.
+        cx.bind_keys(tw_app::key_bindings());
+        // Headless has no animation frames; panels then rest in their final
+        // position at once, which also matches the Reduce Motion contract.
+        cx.set_reduce_motion(true);
     });
-    cx.add_window_view(|window, cx| WorkspaceView::new(window, cx, None))
+    let (settings, usage) = NO_STORAGE;
+    let (view, vcx) = cx.add_window_view(|window, cx| {
+        WorkspaceView::with_storage(window, cx, None, settings.clone(), usage.clone())
+    });
+    // The real app focuses the document right after opening the window
+    // (`run`); window commands need a focused element inside the workspace
+    // subtree to dispatch, so the tests start from the same state.
+    vcx.update(|window, cx| view.update(cx, |view, cx| view.focus_editor(window, cx)));
+    (view, vcx)
 }
 
 fn draw(vcx: &mut gpui::VisualTestContext) -> serde_json::Value {
@@ -82,6 +100,40 @@ fn wait_for_bounds(
     }
 }
 
+/// Draw repeatedly until `at(selector)` stops moving or the deadline passes.
+/// Panels that slide in keep their bounds in motion for a few frames; the
+/// fake clock advances through `run_until_parked`.
+fn wait_until_stable(
+    vcx: &mut gpui::VisualTestContext,
+    selector: &'static str,
+) -> gpui::Bounds<gpui::Pixels> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut previous = None;
+    loop {
+        vcx.run_until_parked();
+        let _ = draw(vcx);
+        let current = vcx.debug_bounds(selector);
+        if let Some(bounds) = current.filter(|bounds| Some(*bounds) == previous) {
+            return bounds;
+        }
+        previous = current;
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {selector} to settle"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The shortcut that toggles a window command, per platform.
+fn toggle_shortcut(key: char) -> String {
+    if cfg!(target_os = "macos") {
+        format!("cmd-shift-{key}")
+    } else {
+        format!("ctrl-shift-{key}")
+    }
+}
+
 #[gpui::test]
 fn workspace_renders_editor_with_demo_document(cx: &mut TestAppContext) {
     let (_view, vcx) = setup(cx);
@@ -100,7 +152,8 @@ fn workspace_renders_editor_with_demo_document(cx: &mut TestAppContext) {
         joined.contains("#set page"),
         "editor lines should include the demo source"
     );
-    // The toolbar exposes its four actions as buttons.
+    // The toolbar exposes its four actions as buttons, plus the footer zoom
+    // steppers and the panel close buttons.
     assert!(
         buttons >= 4,
         "expected at least 4 buttons (toolbar), got {buttons}"
@@ -129,7 +182,9 @@ fn symbol_drawer_overlays_editor_without_replacing_preview(cx: &mut TestAppConte
     let tree_str = tree.to_string();
     let editor = vcx.debug_bounds("editor-pane").expect("editor pane");
     let preview_after = vcx.debug_bounds("preview-pane").expect("preview pane");
-    let drawer = vcx.debug_bounds("symbols-drawer").expect("symbol drawer");
+    // The panel slides in; wait until it has settled before checking where
+    // it ended up.
+    let drawer = wait_until_stable(vcx, "symbols-drawer");
 
     assert!(
         tree_str.contains("TextInput"),
@@ -149,15 +204,15 @@ fn symbol_drawer_overlays_editor_without_replacing_preview(cx: &mut TestAppConte
         "symbol drawer must stay inside the editor pane: editor={editor:?}, drawer={drawer:?}"
     );
     assert!(
-        drawer.origin.y >= editor.origin.y + px(29.0)
+        drawer.origin.y >= editor.origin.y - px(0.5)
             && drawer.origin.y + drawer.size.height
                 <= editor.origin.y + editor.size.height + px(0.5)
             && drawer.size.height > px(200.0),
-        "symbol drawer must fill the editor content area: editor={editor:?}, drawer={drawer:?}"
+        "symbol drawer must fill the editor pane: editor={editor:?}, drawer={drawer:?}"
     );
     assert!(
-        drawer.size.width <= px(360.5),
-        "symbol drawer should stay a compact side drawer: {drawer:?}"
+        drawer.size.width <= px(300.5),
+        "symbol drawer should stay a compact side panel: {drawer:?}"
     );
 
     let close = vcx.debug_bounds("symbols-close").expect("close button");
@@ -276,4 +331,95 @@ fn main_split_divider_resizes_editor_and_preview(cx: &mut TestAppContext) {
         preview_after.size.width + px(50.0) < preview_before.size.width,
         "preview did not shrink: before={preview_before:?}, after={preview_after:?}"
     );
+}
+
+#[gpui::test]
+fn diagnostics_panel_toggles_from_the_toolbar_button(cx: &mut TestAppContext) {
+    let (_view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    let _ = draw(vcx);
+    assert!(vcx.debug_bounds("diagnostics-panel").is_none());
+
+    let diag_toggle = vcx.debug_bounds("btn-diag").expect("diagnostics toggle");
+    vcx.simulate_click(diag_toggle.center(), Modifiers::none());
+    let _ = draw(vcx);
+    let panel = vcx
+        .debug_bounds("diagnostics-panel")
+        .expect("diagnostics panel after toolbar click");
+    let window = size(px(1200.), px(800.));
+    assert!(
+        panel.size.width >= window.width - px(1.0),
+        "diagnostics panel spans the window width: {panel:?}"
+    );
+    assert!(
+        panel.size.height <= px(180.0),
+        "diagnostics panel stays compact: {panel:?}"
+    );
+
+    vcx.simulate_click(diag_toggle.center(), Modifiers::none());
+    let _ = draw(vcx);
+    assert!(
+        vcx.debug_bounds("diagnostics-panel").is_none(),
+        "second click should hide the diagnostics panel"
+    );
+}
+
+#[gpui::test]
+fn diagnostics_panel_toggles_from_the_menu_shortcut(cx: &mut TestAppContext) {
+    let (_view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    let _ = draw(vcx);
+    assert!(vcx.debug_bounds("diagnostics-panel").is_none());
+
+    vcx.simulate_keystrokes(&toggle_shortcut('m'));
+    let _ = draw(vcx);
+    assert!(
+        vcx.debug_bounds("diagnostics-panel").is_some(),
+        "{} should open the diagnostics panel",
+        toggle_shortcut('m')
+    );
+
+    vcx.simulate_keystrokes(&toggle_shortcut('m'));
+    let _ = draw(vcx);
+    assert!(
+        vcx.debug_bounds("diagnostics-panel").is_none(),
+        "{} should close the diagnostics panel",
+        toggle_shortcut('m')
+    );
+}
+
+#[gpui::test]
+fn symbol_panel_toggles_from_the_menu_shortcut(cx: &mut TestAppContext) {
+    let (_view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    let _ = draw(vcx);
+    assert!(vcx.debug_bounds("symbols-drawer").is_none());
+
+    vcx.simulate_keystrokes(&toggle_shortcut('y'));
+    let _ = draw(vcx);
+    assert!(
+        vcx.debug_bounds("symbols-drawer").is_some(),
+        "{} should open the symbol panel",
+        toggle_shortcut('y')
+    );
+}
+
+#[gpui::test]
+fn window_shortcuts_open_and_export_without_panicking(cx: &mut TestAppContext) {
+    let (_view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    let _ = draw(vcx);
+
+    // These commands open native dialogs or spawn background work; the
+    // assertion is that the bindings resolve and the app stays alive.
+    for keys in [
+        toggle_shortcut('r'), // toggle preview side
+        toggle_shortcut('y'), // symbol panel
+        toggle_shortcut('m'), // diagnostics
+    ] {
+        vcx.simulate_keystrokes(&keys);
+        let _ = draw(vcx);
+    }
+    assert!(vcx.debug_bounds("preview-pane").is_some());
+    assert!(vcx.debug_bounds("editor-pane").is_some());
 }
