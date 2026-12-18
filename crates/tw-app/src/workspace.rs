@@ -31,9 +31,10 @@ use crate::{
     Heading1, Heading2, Heading3, HeadingDemote, HeadingPromote, InlineMath, InsertHorizontalRule,
     InsertImage, InsertLink, InsertOutline, InsertTable, New, NewFromTemplate, Open, OpenRecent,
     OpenTypstDocs, OrderedList, RefreshPreview, Replace, RevealInFinder, Save, SaveAs,
-    SetThemeDark, SetThemeLight, SetThemeSystem, TextColor, ToggleBold, ToggleDiagnostics,
-    ToggleHighlight, ToggleItalic, ToggleLineNumbers, ToggleLivePreview, TogglePreviewSide,
-    ToggleStrike, ToggleSymbols, ToggleUnderline, ZoomIn, ZoomOut, ZoomReset,
+    SetThemeDark, SetThemeLight, SetThemeSystem, TextColor, ToggleAutoSave, ToggleBold,
+    ToggleDiagnostics, ToggleHighlight, ToggleItalic, ToggleLineNumbers, ToggleLivePreview,
+    TogglePreviewSide, ToggleSoftWrap, ToggleStrike, ToggleSymbols, ToggleUnderline, ZoomIn,
+    ZoomOut, ZoomReset,
 };
 
 /// Document shown for a new/empty workspace.
@@ -72,6 +73,13 @@ fn main() {
 
 /// How long typing waits before triggering a compile / LSP sync.
 const COMPILE_DEBOUNCE: Duration = Duration::from_millis(150);
+
+/// How long the document must stay idle after an edit before auto-save
+/// writes it back. Every keystroke restarts the wait.
+const AUTO_SAVE_IDLE: Duration = Duration::from_secs(3);
+
+/// How long the「已自动保存」note stays up in the status bar.
+const AUTO_SAVE_NOTE: Duration = Duration::from_millis(1500);
 
 /// Compile status shown in the status bar and the preview footer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -195,6 +203,9 @@ pub struct WorkspaceView {
     pub(crate) usage_path: Option<PathBuf>,
     pub(crate) selected_category: Option<tw_symbols::Category>,
     pub(crate) inserted_symbol: Option<InsertedSymbol>,
+    /// Until-instant while the「已自动保存」note is showing in the status
+    /// bar, cleared by its own timer.
+    pub(crate) auto_saved_note_until: Option<Instant>,
     /// Mounted「新建自模板」picker, `None` while closed.
     pub(crate) template_picker: Option<Entity<crate::template_dialog::TemplatePicker>>,
     /// Mounted「文字颜色」palette, `None` while closed.
@@ -249,6 +260,11 @@ impl WorkspaceView {
         let editor = cx.new(|cx| {
             EditorState::new(window, cx)
                 .language("typst")
+                // The persisted view switches apply from the first frame;
+                // toggling later goes through `set_line_number` /
+                // `set_soft_wrap` on the live state.
+                .line_number(app_settings.line_numbers)
+                .soft_wrap(app_settings.soft_wrap)
                 .default_value(DEFAULT_DOC)
         });
         let symbol_query = cx.new(|cx| InputState::new(window, cx).placeholder("搜索符号"));
@@ -295,6 +311,7 @@ impl WorkspaceView {
             usage_path,
             selected_category: None,
             inserted_symbol: None,
+            auto_saved_note_until: None,
             template_picker: None,
             color_palette: None,
             pending_thumbnails: None,
@@ -311,12 +328,12 @@ impl WorkspaceView {
         // Prune stale recent entries once at startup. The disk is only
         // touched when the loaded list was non-empty and pruning actually
         // removed something, so a clean start never writes.
-        if !this.settings.recent_files.is_empty() {
-            if this.settings.prune_recent_files() {
-                this.save_settings();
-            }
-            this.refresh_recent_menus(cx);
+        if !this.settings.recent_files.is_empty() && this.settings.prune_recent_files() {
+            this.save_settings();
         }
+        // Rebuild the menus from the loaded settings so the「打开最近」
+        // submenu and the switch checkmarks match what was persisted.
+        this.refresh_app_menus(cx);
 
         // Open the document passed on the command line, if any. Note
         // `set_value` suppresses change events, so the engine, stats and
@@ -615,7 +632,11 @@ impl WorkspaceView {
         self.changed_version += 1;
         let version = self.changed_version;
 
-        self.engine.submit(text.clone());
+        // Live preview off pauses the compile pipeline; the language server
+        // still receives every change, so diagnostics keep flowing.
+        if self.settings.live_preview {
+            self.engine.submit(text.clone());
+        }
         if let Some(lsp) = self.lsp.as_ref() {
             lsp.client.did_change(&lsp.uri, version as i32, &text);
         }
@@ -634,7 +655,57 @@ impl WorkspaceView {
             .ok();
         })
         .detach();
+
+        // Auto-save debounce: every edit schedules one write three seconds
+        // out; the timer only acts if no newer edit superseded it.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(AUTO_SAVE_IDLE).await;
+            this.update(cx, |this, cx| this.auto_save_if_due(version, cx))
+                .ok();
+        })
+        .detach();
         cx.notify();
+    }
+
+    /// Auto-save timer fired: write the document back to its file when it
+    /// still carries unsaved changes and auto-save is enabled. Untitled
+    /// documents have no destination and are never written. The write is
+    /// deliberately silent: the input path already keeps the engine and the
+    /// language server current, so no document reset or recompile follows.
+    fn auto_save_if_due(&mut self, version: u64, cx: &mut Context<Self>) {
+        if self.changed_version != version || !self.dirty || !self.settings.auto_save {
+            return;
+        }
+        let Some(path) = self.file_path.clone() else {
+            return;
+        };
+        let text = self.editor_text(cx);
+        match std::fs::write(&path, &text) {
+            Ok(()) => {
+                self.saved_digest = Some(digest(&text));
+                self.dirty = false;
+                self.flash_auto_saved(cx);
+            }
+            Err(error) => {
+                self.compile_status = CompileStatus::Failed(format!("自动保存失败：{error}"));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Show the「已自动保存」note in the status bar, then clear it once it
+    /// has been on screen long enough to read.
+    fn flash_auto_saved(&mut self, cx: &mut Context<Self>) {
+        self.auto_saved_note_until = Some(cx.background_executor().now() + AUTO_SAVE_NOTE);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(AUTO_SAVE_NOTE).await;
+            this.update(cx, |this, cx| {
+                this.auto_saved_note_until = None;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn apply_editor_diagnostics(&mut self, text: &str, cx: &mut Context<Self>) {
@@ -696,13 +767,14 @@ impl WorkspaceView {
     fn record_recent_file(&mut self, path: &Path, cx: &mut Context<Self>) {
         self.settings.push_recent_file(path);
         self.save_settings();
-        self.refresh_recent_menus(cx);
+        self.refresh_app_menus(cx);
     }
 
-    /// Rebuild the app menus from the current recent list. `Context` derefs
-    /// to `App`, which owns the platform menu bar.
-    fn refresh_recent_menus(&mut self, cx: &mut Context<Self>) {
-        cx.set_menus(crate::app_menus(&self.settings.recent_files));
+    /// Rebuild the app menus from the current settings: the「打开最近」
+    /// submenu and the checkmark states of the view / auto-save switches.
+    /// `Context` derefs to `App`, which owns the platform menu bar.
+    fn refresh_app_menus(&mut self, cx: &mut Context<Self>) {
+        cx.set_menus(crate::app_menus(&self.settings));
     }
 
     /// Recent document list, exposed for UI verification.
@@ -1214,6 +1286,88 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// Whether every edit recompiles the preview, exposed for UI verification.
+    pub fn live_preview_enabled(&self) -> bool {
+        self.settings.live_preview
+    }
+
+    /// Toggle live preview and persist the choice. Re-enabling submits the
+    /// current text once so the preview catches up instead of waiting for
+    /// the next keystroke;「重新编译」keeps working either way.
+    pub(crate) fn toggle_live_preview(&mut self, cx: &mut Context<Self>) {
+        self.settings.live_preview = !self.settings.live_preview;
+        if self.settings.live_preview {
+            self.engine.submit(self.editor_text(cx));
+        }
+        self.save_settings();
+        self.refresh_app_menus(cx);
+        cx.notify();
+    }
+
+    /// Whether the line-number gutter shows, exposed for UI verification.
+    pub fn line_numbers_enabled(&self) -> bool {
+        self.settings.line_numbers
+    }
+
+    /// Toggle the line-number gutter on the live editor and persist it.
+    pub(crate) fn toggle_line_numbers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.line_numbers = !self.settings.line_numbers;
+        let shown = self.settings.line_numbers;
+        self.editor.update(cx, |editor, cx| {
+            editor.set_line_number(shown, window, cx);
+        });
+        self.save_settings();
+        self.refresh_app_menus(cx);
+        cx.notify();
+    }
+
+    /// Whether long lines wrap at the pane width, exposed for UI verification.
+    pub fn soft_wrap_enabled(&self) -> bool {
+        self.settings.soft_wrap
+    }
+
+    /// Toggle soft wrap on the live editor and persist it. The state setter
+    /// re-lays the text out and keeps the viewport sane across the change.
+    pub(crate) fn toggle_soft_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.soft_wrap = !self.settings.soft_wrap;
+        let wrap = self.settings.soft_wrap;
+        self.editor.update(cx, |editor, cx| {
+            editor.set_soft_wrap(wrap, window, cx);
+        });
+        self.save_settings();
+        self.refresh_app_menus(cx);
+        cx.notify();
+    }
+
+    /// Whether auto-save is enabled, exposed for UI verification.
+    pub fn auto_save_enabled(&self) -> bool {
+        self.settings.auto_save
+    }
+
+    /// Toggle auto-save and persist the choice. Takes effect on the next
+    /// edit's debounce; already-scheduled timers re-check the setting when
+    /// they fire.
+    pub(crate) fn toggle_auto_save(&mut self, cx: &mut Context<Self>) {
+        self.settings.auto_save = !self.settings.auto_save;
+        self.save_settings();
+        self.refresh_app_menus(cx);
+        cx.notify();
+    }
+
+    /// Whether the text differs from the last load or save, exposed for UI
+    /// verification.
+    pub fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// Version of the newest compile output the engine delivered, exposed
+    /// for UI verification of the live-preview pause (edits made while the
+    /// preview is paused never advance it).
+    #[doc(hidden)]
+    pub fn compiled_version(&self) -> u64 {
+        self.compiled_version
+    }
+
     /// Appearance preference shown in the view menu, exposed for UI
     /// verification.
     pub fn theme_mode(&self) -> settings::ThemeModeSetting {
@@ -1476,7 +1630,7 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|this, _: &ClearRecentFiles, _, cx| {
                 this.settings.recent_files.clear();
                 this.save_settings();
-                this.refresh_recent_menus(cx);
+                this.refresh_app_menus(cx);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &RevealInFinder, _, _| this.reveal_current_document()))
@@ -1526,6 +1680,21 @@ impl Render for WorkspaceView {
             }))
             // Placeholder actions: menu skeleton and shortcuts ship first,
             // the features land in later issues (see the roadmap issue).
+            // Real: view switches and auto-save, backed by settings.
+            .on_action(
+                cx.listener(|this, _: &ToggleLivePreview, _, cx| this.toggle_live_preview(cx)),
+            )
+            .on_action(cx.listener(|this, _: &ToggleLineNumbers, window, cx| {
+                this.toggle_line_numbers(window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &ToggleSoftWrap, window, cx| {
+                    this.toggle_soft_wrap(window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &ToggleAutoSave, _, cx| this.toggle_auto_save(cx)))
+            // Placeholder actions: menu skeleton and shortcuts ship first,
+            // the features land in later issues (see the roadmap issue).
             .on_action(cx.listener(|_, _: &ExportPng, _, _| {}))
             .on_action(cx.listener(|_, _: &ExportHtml, _, _| {}))
             .on_action(cx.listener(|_, _: &Find, _, _| {}))
@@ -1537,8 +1706,6 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|_, _: &InsertLink, _, _| {}))
             .on_action(cx.listener(|_, _: &InsertOutline, _, _| {}))
             .on_action(cx.listener(|_, _: &InsertHorizontalRule, _, _| {}))
-            .on_action(cx.listener(|_, _: &ToggleLivePreview, _, _| {}))
-            .on_action(cx.listener(|_, _: &ToggleLineNumbers, _, _| {}))
             .on_action(cx.listener(|_, _: &GotoLine, _, _| {}))
             .on_action(cx.listener(|_, _: &GotoOutline, _, _| {}))
             // Wired to the format primitives module and overlay pickers.

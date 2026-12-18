@@ -22,6 +22,12 @@ impl WorkspaceView {
         } else {
             (theme.muted_foreground, "tinymist 未连接，仅本地检查")
         };
+        // A paused preview keeps the last rendered pages on screen; the note
+        // tells the two states apart at a glance.
+        let preview_paused = !self.settings.live_preview;
+        let auto_saved_note = self
+            .auto_saved_note_until
+            .is_some_and(|until| cx.background_executor().now() < until);
 
         h_flex()
             .flex_none()
@@ -66,6 +72,28 @@ impl WorkspaceView {
                     .child(status_dot(lsp_color, 7.0))
                     .child(lsp_text),
             )
+            .when(preview_paused, |bar| {
+                bar.child(
+                    h_flex()
+                        .id("preview-paused")
+                        .debug_selector(|| "preview-paused".into())
+                        .items_center()
+                        .gap_1p5()
+                        .child(status_dot(theme.warning, 7.0))
+                        .child("预览已暂停"),
+                )
+            })
+            .when(auto_saved_note, |bar| {
+                bar.child(
+                    h_flex()
+                        .id("auto-saved-note")
+                        .debug_selector(|| "auto-saved-note".into())
+                        .items_center()
+                        .gap_1p5()
+                        .child(status_dot(theme.success, 7.0))
+                        .child("已自动保存"),
+                )
+            })
             .child(div().flex_1())
             .child(
                 div()

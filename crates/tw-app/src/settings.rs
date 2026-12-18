@@ -50,6 +50,17 @@ pub struct Settings {
     pub symbols_visible: bool,
     /// Appearance selected in the view menu.
     pub theme_mode: ThemeModeSetting,
+    /// Whether every edit recompiles the preview. Off shows a paused note in
+    /// the status bar until「重新编译」or the toggle turns it back on.
+    pub live_preview: bool,
+    /// Whether the source editor shows the line-number gutter.
+    pub line_numbers: bool,
+    /// Whether long source lines wrap at the pane width.
+    pub soft_wrap: bool,
+    /// Whether the document is written back to its file automatically after
+    /// a short idle following each edit. Untitled documents are never
+    /// auto-saved.
+    pub auto_save: bool,
     /// Recently used text colors, newest first. Each entry is a lowercase
     /// `#rrggbb` hex string produced by [`crate::color_palette::normalize_hex`].
     pub recent_colors: Vec<String>,
@@ -66,6 +77,10 @@ impl Default for Settings {
             editor_zoom: 1.0,
             symbols_visible: false,
             theme_mode: ThemeModeSetting::System,
+            live_preview: true,
+            line_numbers: true,
+            soft_wrap: true,
+            auto_save: true,
             recent_colors: Vec::new(),
             recent_files: Vec::new(),
         }
@@ -183,6 +198,10 @@ mod tests {
         assert_eq!(s.editor_zoom, 1.0);
         assert!(!s.symbols_visible);
         assert_eq!(s.theme_mode, ThemeModeSetting::System);
+        assert!(s.live_preview);
+        assert!(s.line_numbers);
+        assert!(s.soft_wrap);
+        assert!(s.auto_save);
         assert!(s.recent_files.is_empty());
     }
 
@@ -197,6 +216,10 @@ mod tests {
             editor_zoom: 1.2,
             symbols_visible: true,
             theme_mode: ThemeModeSetting::Dark,
+            live_preview: false,
+            line_numbers: false,
+            soft_wrap: false,
+            auto_save: false,
             recent_colors: vec!["#ff5500".to_string(), "#aabbcc".to_string()],
             recent_files: vec![
                 PathBuf::from("/tmp/paper/main.typ"),
@@ -274,6 +297,12 @@ mod tests {
         assert!(!loaded.symbols_visible);
         // Files written before the field existed follow the system.
         assert_eq!(loaded.theme_mode, ThemeModeSetting::System);
+        // View and auto-save switches written before they existed come back
+        // at their defaults.
+        assert!(loaded.live_preview);
+        assert!(loaded.line_numbers);
+        assert!(loaded.soft_wrap);
+        assert!(loaded.auto_save);
         // Settings written before the recent list existed load empty.
         assert!(loaded.recent_files.is_empty());
     }
