@@ -42,8 +42,8 @@ use crate::{
     NewFromTemplate, Open, OpenRecent, OpenTypstDocs, OrderedList, RefreshPreview, Replace,
     RevealInFinder, Save, SaveAs, SetThemeDark, SetThemeLight, SetThemeSystem, TextColor,
     ToggleAutoSave, ToggleBold, ToggleDiagnostics, ToggleHighlight, ToggleItalic,
-    ToggleLineNumbers, ToggleLivePreview, TogglePreviewSide, ToggleSoftWrap, ToggleStrike,
-    ToggleSymbols, ToggleUnderline, ZoomIn, ZoomOut, ZoomReset,
+    ToggleLineNumbers, ToggleLivePreview, TogglePreviewSide, ToggleScrollSync, ToggleSoftWrap,
+    ToggleStrike, ToggleSymbols, ToggleUnderline, ZoomIn, ZoomOut, ZoomReset,
 };
 
 /// Document shown for a new/empty workspace.
@@ -251,6 +251,16 @@ pub struct WorkspaceView {
     pub(crate) page_sizes: Vec<(f64, f64)>,
     pub(crate) preview_width: Arc<Mutex<Option<gpui::Pixels>>>,
     pub(crate) page_bounds: Arc<Mutex<Vec<Option<gpui::Bounds<Pixels>>>>>,
+    /// Scroll state of the preview viewport; the cursor follow drives it
+    /// programmatically while wheel and gesture scrolling keep working
+    /// through the same offset.
+    pub(crate) preview_scroll: gpui::ScrollHandle,
+    /// Cursor byte the last preview follow attempted, so an unchanged caret
+    /// never re-triggers the scroll.
+    pub(crate) synced_cursor_byte: Option<usize>,
+    /// Bumped on every observed caret move; the debounce timer only acts
+    /// when its captured version is still the newest one.
+    pub(crate) scroll_sync_version: u64,
     pub(crate) engine_diagnostics: Vec<tw_typst_engine::Diagnostic>,
     pub(crate) lsp_diagnostics: Vec<DiagEntry>,
     pub(crate) last_output: Option<Arc<tw_typst_engine::CompileOutput>>,
@@ -354,6 +364,12 @@ impl WorkspaceView {
         })
         .detach();
 
+        // Caret moves surface as editor notifications (there is no dedicated
+        // selection event), the same signal the status bar's cursor label
+        // observes. They drive the preview scroll follow.
+        cx.observe(&editor, |this, _, cx| this.schedule_cursor_sync(cx))
+            .detach();
+
         cx.subscribe(&symbol_query, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
@@ -371,6 +387,9 @@ impl WorkspaceView {
             file_path: None,
             pages: Vec::new(),
             page_bounds: Arc::new(Mutex::new(Vec::new())),
+            preview_scroll: gpui::ScrollHandle::new(),
+            synced_cursor_byte: None,
+            scroll_sync_version: 0,
             page_sizes: Vec::new(),
             preview_width: Arc::new(Mutex::new(None)),
             engine_diagnostics: Vec::new(),
@@ -1277,6 +1296,11 @@ impl WorkspaceView {
         self.pages.clear();
         self.page_sizes.clear();
         self.page_bounds.lock().unwrap().clear();
+        // The follow state belongs to the old document; the viewport returns
+        // to the top and the next caret move re-establishes the follow.
+        self.preview_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
+        self.synced_cursor_byte = None;
         self.compile_status = CompileStatus::Compiling;
         self.engine.set_root_dir(root_dir);
         self.engine.submit(text.clone());
@@ -1770,6 +1794,43 @@ impl WorkspaceView {
         self.settings.live_preview = !self.settings.live_preview;
         if self.settings.live_preview {
             self.engine.submit(self.editor_text(cx));
+        }
+        self.save_settings();
+        self.refresh_app_menus(cx);
+        cx.notify();
+    }
+
+    /// Whether the preview follows the cursor, exposed for UI verification.
+    pub fn scroll_sync_enabled(&self) -> bool {
+        self.settings.scroll_sync
+    }
+
+    /// Vertical scroll offset of the preview viewport (negative when
+    /// scrolled down), exposed for UI verification of the cursor follow.
+    #[doc(hidden)]
+    pub fn preview_scroll_y(&self) -> f32 {
+        f32::from(self.preview_scroll.offset().y)
+    }
+
+    /// Cursor-follow internals for UI verification: the last attempted
+    /// cursor byte, the viewport's scroll range and the viewport height.
+    #[doc(hidden)]
+    pub fn preview_follow_debug(&self) -> (Option<usize>, f32, f32) {
+        (
+            self.synced_cursor_byte,
+            f32::from(self.preview_scroll.max_offset().y),
+            f32::from(self.preview_scroll.bounds().size.height),
+        )
+    }
+
+    /// Toggle preview-follows-cursor and persist the choice. Re-enabling
+    /// follows the caret once right away, so the preview catches up instead
+    /// of waiting for the next cursor move.
+    pub(crate) fn toggle_scroll_sync(&mut self, cx: &mut Context<Self>) {
+        self.settings.scroll_sync = !self.settings.scroll_sync;
+        if self.settings.scroll_sync {
+            self.synced_cursor_byte = None;
+            self.sync_preview_to_cursor(cx);
         }
         self.save_settings();
         self.refresh_app_menus(cx);
@@ -2337,6 +2398,7 @@ impl Render for WorkspaceView {
             .on_action(
                 cx.listener(|this, _: &ToggleLivePreview, _, cx| this.toggle_live_preview(cx)),
             )
+            .on_action(cx.listener(|this, _: &ToggleScrollSync, _, cx| this.toggle_scroll_sync(cx)))
             .on_action(cx.listener(|this, _: &ToggleLineNumbers, window, cx| {
                 this.toggle_line_numbers(window, cx)
             }))

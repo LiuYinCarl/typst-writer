@@ -53,6 +53,10 @@ pub struct Settings {
     /// Whether every edit recompiles the preview. Off shows a paused note in
     /// the status bar until「重新编译」or the toggle turns it back on.
     pub live_preview: bool,
+    /// Whether the preview scrolls to keep the page holding the cursor in
+    /// view. The linkage only reads the newest compile output; it never
+    /// triggers a recompile.
+    pub scroll_sync: bool,
     /// Whether the source editor shows the line-number gutter.
     pub line_numbers: bool,
     /// Whether long source lines wrap at the pane width.
@@ -78,6 +82,7 @@ impl Default for Settings {
             symbols_visible: false,
             theme_mode: ThemeModeSetting::System,
             live_preview: true,
+            scroll_sync: true,
             line_numbers: true,
             soft_wrap: true,
             auto_save: true,
@@ -199,6 +204,7 @@ mod tests {
         assert!(!s.symbols_visible);
         assert_eq!(s.theme_mode, ThemeModeSetting::System);
         assert!(s.live_preview);
+        assert!(s.scroll_sync);
         assert!(s.line_numbers);
         assert!(s.soft_wrap);
         assert!(s.auto_save);
@@ -217,6 +223,7 @@ mod tests {
             symbols_visible: true,
             theme_mode: ThemeModeSetting::Dark,
             live_preview: false,
+            scroll_sync: false,
             line_numbers: false,
             soft_wrap: false,
             auto_save: false,
@@ -300,6 +307,7 @@ mod tests {
         // View and auto-save switches written before they existed come back
         // at their defaults.
         assert!(loaded.live_preview);
+        assert!(loaded.scroll_sync);
         assert!(loaded.line_numbers);
         assert!(loaded.soft_wrap);
         assert!(loaded.auto_save);
