@@ -66,6 +66,8 @@ actions!(
         ZoomReset,
         // View toggles backed by settings (see workspace.rs).
         ToggleLivePreview,
+        // Real: preview follows the cursor across pages (see workspace.rs).
+        ToggleScrollSync,
         ToggleLineNumbers,
         ToggleSoftWrap,
         // Appearance (real: see `apply_theme_preference`).
@@ -397,6 +399,7 @@ pub fn app_menus(settings: &Settings) -> Vec<Menu> {
                 }),
                 MenuItem::separator(),
                 MenuItem::action("实时预览", ToggleLivePreview).checked(settings.live_preview),
+                MenuItem::action("滚动联动", ToggleScrollSync).checked(settings.scroll_sync),
                 MenuItem::action("行号", ToggleLineNumbers).checked(settings.line_numbers),
                 MenuItem::action("软换行", ToggleSoftWrap).checked(settings.soft_wrap),
                 MenuItem::separator(),
@@ -724,6 +727,7 @@ mod tests {
             "浅色",
             "深色",
             "实时预览",
+            "滚动联动",
             "行号",
             "软换行",
             "放大",
@@ -758,6 +762,7 @@ mod tests {
         };
         assert!(item_checked(&menus, "文件", "自动保存"));
         assert!(item_checked(&menus, "视图", "实时预览"));
+        assert!(item_checked(&menus, "视图", "滚动联动"));
         assert!(item_checked(&menus, "视图", "行号"));
         assert!(item_checked(&menus, "视图", "软换行"));
 
@@ -765,11 +770,13 @@ mod tests {
         let settings = Settings {
             auto_save: false,
             live_preview: false,
+            scroll_sync: false,
             ..Settings::default()
         };
         let menus = app_menus(&settings);
         assert!(!item_checked(&menus, "文件", "自动保存"));
         assert!(!item_checked(&menus, "视图", "实时预览"));
+        assert!(!item_checked(&menus, "视图", "滚动联动"));
         assert!(item_checked(&menus, "视图", "行号"));
     }
 
