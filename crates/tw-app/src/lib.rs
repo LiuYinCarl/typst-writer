@@ -5,6 +5,7 @@ pub mod assets;
 pub mod bridge;
 pub mod controls;
 pub mod diagnostics_panel;
+pub mod format;
 pub mod preview;
 pub mod providers;
 pub mod settings;

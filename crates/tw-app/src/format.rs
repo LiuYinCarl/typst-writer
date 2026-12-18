@@ -1,0 +1,1254 @@
+//! Typst formatting primitives as pure text transforms.
+//!
+//! Every function takes the buffer text plus a byte range and returns the
+//! replacement text together with the byte range the editor should select
+//! afterwards. Nothing here touches GPUI or the rope, so the whole module is
+//! unit-testable and can be wired into menus and key bindings later.
+//!
+//! Shared conventions:
+//!
+//! - A range is valid when `start <= end <= text.len()` and both ends sit on
+//!   char boundaries. Invalid ranges return the input unchanged instead of
+//!   panicking, so callers can forward raw editor state unfiltered.
+//! - Wrapping returns the range of the wrapped inner text. Selecting that
+//!   range again and re-applying the same style unwraps instead of nesting,
+//!   which is what makes the operations behave as toggles.
+//! - Toggle detection is lexical and adjacency based. [`CharStyle::Bold`] and
+//!   [`CharStyle::Italic`] unwrap only when their delimiter sits immediately
+//!   before and after the selection; call styles unwrap only when their
+//!   opener (`#underline[`, optionally also the parenthesized `#underline(`)
+//!   ends right at the selection and the matching closer starts right after
+//!   it.
+//! - Detection is best-effort: `*` and `_` also occur as ordinary characters,
+//!   so heuristic bounds (line-local delimiter search, marker balance) keep
+//!   the common cases predictable without fully parsing Typst markup.
+
+use std::ops::Range;
+
+/// Styles that can be wrapped around a selection.
+///
+/// [`CharStyle::Bold`] and [`CharStyle::Italic`] use Typst delimiter markup
+/// (`*text*`, `_text_`); every other variant is a function-call wrap
+/// (`#underline[text]`, `#quote[text]`, `#align(center)[text]`). Quote and
+/// alignment are folded into this enum on purpose: they are content wraps
+/// exactly like underline, so one entry point keeps the future menu wiring
+/// uniform.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CharStyle {
+    Bold,
+    Italic,
+    Underline,
+    Strike,
+    Highlight,
+    Quote,
+    AlignLeft,
+    AlignCenter,
+    AlignRight,
+}
+
+/// Line-level transforms applied to every line covered by the selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineOp {
+    /// Set a heading of the given level, or cancel it on lines that already
+    /// carry exactly that level. Valid levels are 1..=6; other values leave
+    /// the text unchanged.
+    Heading(usize),
+    /// Deepen headings by `shift` levels for positive values and flatten them
+    /// for negative ones, clamped to 1..=6. Zero is a no-op. Plain and list
+    /// lines only gain a heading from positive shifts, and a negative shift
+    /// never removes a heading entirely (use [`LineOp::Heading`] to cancel).
+    HeadingShift(i32),
+    /// Toggle a `- ` marker at the start of each covered line.
+    BulletList,
+    /// Toggle a `+ ` marker at the start of each covered line.
+    OrderedList,
+}
+
+/// Fill color for a `#text(fill: ...) [...]` wrap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorValue<'a> {
+    /// A named Typst color such as `red`, inserted verbatim.
+    Named(&'static str),
+    /// A hex color such as `#ff5500` or `ff5500`, normalized to
+    /// `rgb("#ff5500")` (the given casing is preserved).
+    Hex(&'a str),
+}
+
+/// Wrap the selection in the given style, or unwrap it when the selection is
+/// already wrapped in that same style.
+///
+/// The returned range points at the inner text, so re-applying the same style
+/// to it toggles the wrap off. An empty selection inserts an empty wrap
+/// (`**`, `#underline[]`, ...) and the range stays inside it. Wrapping with a
+/// different style nests (`*_text_*`); see the module docs for the exact
+/// toggle-detection rules.
+///
+/// # Panics
+///
+/// Never: an invalid `range` returns the input unchanged.
+pub fn wrap_selection(text: &str, range: Range<usize>, style: CharStyle) -> (String, Range<usize>) {
+    if !is_valid_range(text, range.clone()) {
+        return (text.to_string(), range);
+    }
+    match delimiter_of(style) {
+        Some(delim) => toggle_delimited(text, range, delim),
+        None => toggle_called(text, range, call_wrap_pairs(style)),
+    }
+}
+
+/// Remove the wrap nearest to the selection, one layer per call.
+///
+/// Candidates are every [`CharStyle`] wrap enclosing the selection:
+/// delimiter styles are searched on the lines the selection touches (a bare
+/// `*` or `_` in prose is too ambiguous to look further), while call styles
+/// are searched across the whole buffer because their openers are
+/// distinctive. Among the enclosing candidates the one with the smallest
+/// span - the layer closest to the selection - is removed, so for nested
+/// styles such as `*_text_*` the inner layer goes first. The returned range
+/// covers the fully unwrapped content.
+///
+/// Color wraps are deliberately out of scope; use [`unwrap_color`].
+///
+/// # Panics
+///
+/// Never: an invalid `range` returns the input unchanged.
+pub fn clear_formatting(text: &str, range: Range<usize>) -> (String, Range<usize>) {
+    if !is_valid_range(text, range.clone()) {
+        return (text.to_string(), range);
+    }
+    let mut best: Option<EnclosingWrap> = None;
+    for &delim in b"*_" {
+        consider(&mut best, delimited_candidate(text, range.clone(), delim));
+    }
+    for style in [
+        CharStyle::Underline,
+        CharStyle::Strike,
+        CharStyle::Highlight,
+        CharStyle::Quote,
+        CharStyle::AlignLeft,
+        CharStyle::AlignCenter,
+        CharStyle::AlignRight,
+    ] {
+        consider(
+            &mut best,
+            called_candidate(text, range.clone(), call_wrap_pairs(style)),
+        );
+    }
+    let Some(found) = best else {
+        return (text.to_string(), range);
+    };
+    let mut out = String::with_capacity(text.len() - found.span_len());
+    out.push_str(&text[..found.span_start]);
+    out.push_str(&text[found.span_start + found.opener_len..found.span_end - 1]);
+    out.push_str(&text[found.span_end..]);
+    (
+        out,
+        found.span_start..(found.span_end - 1 - found.opener_len),
+    )
+}
+
+/// Apply a line-level transform to every line covered by the selection.
+///
+/// A line is covered when it contains the selection start, or contains the
+/// last selected character (`range.end - 1`); an empty selection covers the
+/// line holding the cursor. The transform applies to whole lines regardless
+/// of how little of them is selected, and the returned range spans the full
+/// set of transformed lines in the new text.
+///
+/// Each transform recognizes the leading markers of all three line kinds
+/// (heading, bullet, ordered) at column 0 and replaces them, so toggling a
+/// bullet on `= title` converts it to `- title` rather than stacking markers.
+///
+/// # Panics
+///
+/// Never: an invalid `range` returns the input unchanged.
+pub fn transform_lines(text: &str, range: Range<usize>, op: LineOp) -> (String, Range<usize>) {
+    if !is_valid_range(text, range.clone()) {
+        return (text.to_string(), range);
+    }
+    let spans = line_spans(text);
+    let first = line_index(&spans, range.start);
+    let last_byte = if range.end > range.start {
+        range.end - 1
+    } else {
+        range.start
+    };
+    let last = line_index(&spans, last_byte);
+
+    let mut out = String::with_capacity(text.len() + 8);
+    out.push_str(&text[..spans[first].0]);
+    for (i, &(start, end)) in spans[first..=last].iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(&apply_line_op(&text[start..end], op));
+    }
+    let covered_end = out.len();
+    out.push_str(&text[spans[last].1..]);
+    (out, spans[first].0..covered_end)
+}
+
+/// Wrap the selection in a `#text(fill: ...) [...]` color wrap.
+///
+/// Unlike [`wrap_selection`] this always wraps; toggling a color off is done
+/// explicitly with [`unwrap_color`]. An empty selection inserts an empty wrap
+/// and the range stays inside it. Invalid color strings are inserted as
+/// given (garbage in, garbage out); only the leading `#` of hex values is
+/// normalized.
+///
+/// # Panics
+///
+/// Never: an invalid `range` returns the input unchanged.
+pub fn wrap_color(
+    text: &str,
+    range: Range<usize>,
+    color: ColorValue<'_>,
+) -> (String, Range<usize>) {
+    if !is_valid_range(text, range.clone()) {
+        return (text.to_string(), range);
+    }
+    let fill = match color {
+        ColorValue::Named(name) => name.to_string(),
+        ColorValue::Hex(hex) => {
+            let trimmed = hex.trim();
+            let digits = trimmed.strip_prefix('#').unwrap_or(trimmed);
+            format!("rgb(\"#{digits}\")")
+        }
+    };
+    let opener = format!("#text(fill: {fill})[");
+    let mut out = String::with_capacity(text.len() + opener.len() + 1);
+    out.push_str(&text[..range.start]);
+    out.push_str(&opener);
+    out.push_str(&text[range.start..range.end]);
+    out.push(']');
+    out.push_str(&text[range.end..]);
+    let inner_start = range.start + opener.len();
+    (out, inner_start..(range.end + opener.len()))
+}
+
+/// Remove a `#text(fill: ...) [...]` wrap from around the selection.
+///
+/// The wrap is removed only when the opener sits immediately before the
+/// selection, consists of the `#text` call with `fill` as its only argument,
+/// and the closing `]` sits immediately after the selection. Wraps carrying
+/// extra arguments (`#text(fill: red, size: 12pt)[...]`) or other parameters
+/// are left untouched.
+///
+/// # Panics
+///
+/// Never: an invalid `range` returns the input unchanged.
+pub fn unwrap_color(text: &str, range: Range<usize>) -> (String, Range<usize>) {
+    if !is_valid_range(text, range.clone()) {
+        return (text.to_string(), range);
+    }
+    let Some(opener_start) = match_text_fill_opener(text, range.start) else {
+        return (text.to_string(), range);
+    };
+    if text.as_bytes().get(range.end) != Some(&b']') {
+        return (text.to_string(), range);
+    }
+    let opener_len = range.start - opener_start;
+    let mut out = String::with_capacity(text.len() - opener_len - 1);
+    out.push_str(&text[..opener_start]);
+    out.push_str(&text[range.start..range.end]);
+    out.push_str(&text[range.end + 1..]);
+    (out, opener_start..(range.end - opener_len))
+}
+
+/// Byte delimiter behind a markup style (`*` for bold, `_` for italic).
+fn delimiter_of(style: CharStyle) -> Option<u8> {
+    match style {
+        CharStyle::Bold => Some(b'*'),
+        CharStyle::Italic => Some(b'_'),
+        _ => None,
+    }
+}
+
+/// (opener, closer) pairs accepted for a call-style wrap. The first pair is
+/// the canonical form this module generates; a second pair, when present, is
+/// the parenthesized call form (`#underline(...)`) that is also recognized
+/// when unwrapping. Alignment styles have no parenthesized form because their
+/// call carries an alignment argument before the content.
+fn call_wrap_pairs(style: CharStyle) -> &'static [(&'static str, &'static str)] {
+    match style {
+        CharStyle::Underline => &[("#underline[", "]"), ("#underline(", ")")],
+        CharStyle::Strike => &[("#strike[", "]"), ("#strike(", ")")],
+        CharStyle::Highlight => &[("#highlight[", "]"), ("#highlight(", ")")],
+        CharStyle::Quote => &[("#quote[", "]")],
+        CharStyle::AlignLeft => &[("#align(left)[", "]")],
+        CharStyle::AlignCenter => &[("#align(center)[", "]")],
+        CharStyle::AlignRight => &[("#align(right)[", "]")],
+        CharStyle::Bold | CharStyle::Italic => &[],
+    }
+}
+
+/// Shared range validation: bounded and on char boundaries.
+fn is_valid_range(text: &str, range: Range<usize>) -> bool {
+    range.start <= range.end
+        && range.end <= text.len()
+        && text.is_char_boundary(range.start)
+        && text.is_char_boundary(range.end)
+}
+
+/// Toggle a single-character delimiter wrap (`*...*` / `_..._`).
+fn toggle_delimited(text: &str, range: Range<usize>, delim: u8) -> (String, Range<usize>) {
+    let bytes = text.as_bytes();
+    let (start, end) = (range.start, range.end);
+    // Unwrap when the delimiter sits immediately before and after the
+    // selection, including the empty `**` wrap around a bare cursor.
+    if start > 0 && end < bytes.len() && bytes[start - 1] == delim && bytes[end] == delim {
+        let mut out = String::with_capacity(text.len() - 2);
+        out.push_str(&text[..start - 1]);
+        out.push_str(&text[start..end]);
+        out.push_str(&text[end + 1..]);
+        return (out, (start - 1)..(end - 1));
+    }
+    let marker = char::from(delim);
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push_str(&text[..start]);
+    out.push(marker);
+    out.push_str(&text[start..end]);
+    out.push(marker);
+    out.push_str(&text[end..]);
+    (out, (start + 1)..(end + 1))
+}
+
+/// Toggle a function-call wrap (`#underline[...]` and friends).
+fn toggle_called(
+    text: &str,
+    range: Range<usize>,
+    pairs: &[(&'static str, &'static str)],
+) -> (String, Range<usize>) {
+    let (start, end) = (range.start, range.end);
+    // Unwrap when a recognized opener ends right at the selection and its
+    // closer starts right after it, including the empty `#x[]` wrap.
+    for &(opener, closer) in pairs {
+        let olen = opener.len();
+        if start >= olen
+            && text.is_char_boundary(start - olen)
+            && &text[start - olen..start] == opener
+            && text[end..].starts_with(closer)
+        {
+            let mut out = String::with_capacity(text.len() - olen - closer.len());
+            out.push_str(&text[..start - olen]);
+            out.push_str(&text[start..end]);
+            out.push_str(&text[end + closer.len()..]);
+            return (out, (start - olen)..(end - olen));
+        }
+    }
+    let Some(&(opener, closer)) = pairs.first() else {
+        return (text.to_string(), range);
+    };
+    let mut out = String::with_capacity(text.len() + opener.len() + closer.len());
+    out.push_str(&text[..start]);
+    out.push_str(opener);
+    out.push_str(&text[start..end]);
+    out.push_str(closer);
+    out.push_str(&text[end..]);
+    (out, (start + opener.len())..(end + opener.len()))
+}
+
+/// An enclosing wrap found by [`clear_formatting`], as the span it occupies
+/// (opener start through closer end) plus the opener length needed to strip
+/// it.
+struct EnclosingWrap {
+    span_start: usize,
+    span_end: usize,
+    opener_len: usize,
+}
+
+impl EnclosingWrap {
+    fn span_len(&self) -> usize {
+        self.span_end - self.span_start
+    }
+}
+
+fn consider(best: &mut Option<EnclosingWrap>, candidate: Option<EnclosingWrap>) {
+    let Some(candidate) = candidate else {
+        return;
+    };
+    let closer = match best {
+        Some(current) => candidate.span_len() < current.span_len(),
+        None => true,
+    };
+    if closer {
+        *best = Some(candidate);
+    }
+}
+
+/// Nearest enclosing delimiter wrap for one delimiter byte, or `None`.
+fn delimited_candidate(text: &str, range: Range<usize>, delim: u8) -> Option<EnclosingWrap> {
+    let bytes = text.as_bytes();
+    let (start, end) = (range.start, range.end);
+    // Delimiters are ambiguous in ordinary prose, so both ends of the pair
+    // must sit on the lines the selection touches.
+    let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = text[end..].find('\n').map_or(text.len(), |i| end + i);
+    for p in (line_start..start).rev() {
+        if bytes[p] != delim {
+            continue;
+        }
+        // The nearer opener wins, so the first closer found at or after the
+        // selection end completes the pair; without any closer there is no
+        // candidate for this delimiter at all.
+        let q = (end..line_end).find(|&q| bytes[q] == delim)?;
+        // Balance guard: an odd marker count inside the span means the pair
+        // does not actually enclose the selection; try an earlier opener.
+        let markers = bytes[p..=q].iter().filter(|&&b| b == delim).count();
+        if markers % 2 == 0 {
+            return Some(EnclosingWrap {
+                span_start: p,
+                span_end: q + 1,
+                opener_len: 1,
+            });
+        }
+    }
+    None
+}
+
+/// Nearest enclosing call wrap for one style, or `None`.
+fn called_candidate(
+    text: &str,
+    range: Range<usize>,
+    pairs: &[(&'static str, &'static str)],
+) -> Option<EnclosingWrap> {
+    let (start, end) = (range.start, range.end);
+    let mut best: Option<EnclosingWrap> = None;
+    for &(opener, closer) in pairs {
+        // Occurrences of the opener, nearest first. The first one whose
+        // balanced closer reaches past the selection is the nearest enclosing
+        // wrap for this pair; earlier openers nest outside it and have larger
+        // spans, so the search can stop there.
+        let mut search_end = start;
+        while let Some(p) = text[..search_end].rfind(opener) {
+            if let Some(c) = match_call_closer(text, p + opener.len(), closer)
+                && c >= end
+            {
+                let candidate = EnclosingWrap {
+                    span_start: p,
+                    span_end: c + 1,
+                    opener_len: opener.len(),
+                };
+                let closer = match &best {
+                    Some(current) => candidate.span_len() < current.span_len(),
+                    None => true,
+                };
+                if closer {
+                    best = Some(candidate);
+                }
+                break;
+            }
+            search_end = p;
+        }
+    }
+    best
+}
+
+/// Find the closer balancing an opener that ends at `from`.
+///
+/// Bracket closers count nested brackets and paren closers count nested
+/// parens. Quoted strings inside parenthesized calls are not tracked, which
+/// is acceptable for the short snippets this module produces.
+fn match_call_closer(text: &str, from: usize, closer: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let open = *closer.as_bytes().first()?;
+    let gate = if open == b']' { b'[' } else { b'(' };
+    let mut depth = 1u32;
+    for (i, &b) in bytes[from..].iter().enumerate() {
+        if b == gate {
+            depth += 1;
+        } else if b == open {
+            depth -= 1;
+            if depth == 0 {
+                return Some(from + i);
+            }
+        }
+    }
+    None
+}
+
+/// Line spans as (start, content end) pairs; the content end excludes the
+/// terminating newline, so every byte of `text` belongs to exactly one span.
+fn line_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut start = 0;
+    for (i, b) in text.bytes().enumerate() {
+        if b == b'\n' {
+            spans.push((start, i));
+            start = i + 1;
+        }
+    }
+    spans.push((start, text.len()));
+    spans
+}
+
+/// Index of the line containing `byte`.
+fn line_index(spans: &[(usize, usize)], byte: usize) -> usize {
+    spans.partition_point(|&(start, _)| start <= byte) - 1
+}
+
+/// Leading line marker recognized at column 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LineMarker {
+    /// `=`, `==`, ... followed by a space, or bare at the end of the line.
+    Heading { level: usize, space: bool },
+    /// `- ` or a bare `-` at the end of the line.
+    Bullet,
+    /// `+ ` or a bare `+` at the end of the line.
+    Ordered,
+}
+
+/// Split `line` into its recognized leading marker and the remainder.
+///
+/// `-5` and `=x` are not markers (Typst requires whitespace or the end of the
+/// line after them); `--` is not a bullet either.
+fn split_line_marker(line: &str) -> (Option<LineMarker>, &str) {
+    let bytes = line.as_bytes();
+    let level = bytes.iter().take_while(|&&b| b == b'=').count();
+    if level > 0 {
+        if bytes.len() == level {
+            return (
+                Some(LineMarker::Heading {
+                    level,
+                    space: false,
+                }),
+                &line[level..],
+            );
+        }
+        if bytes[level] == b' ' {
+            return (
+                Some(LineMarker::Heading { level, space: true }),
+                &line[level + 1..],
+            );
+        }
+    }
+    if bytes.first() == Some(&b'-') {
+        if bytes.len() == 1 {
+            return (Some(LineMarker::Bullet), &line[1..]);
+        }
+        if bytes[1] == b' ' {
+            return (Some(LineMarker::Bullet), &line[2..]);
+        }
+    }
+    if bytes.first() == Some(&b'+') {
+        if bytes.len() == 1 {
+            return (Some(LineMarker::Ordered), &line[1..]);
+        }
+        if bytes[1] == b' ' {
+            return (Some(LineMarker::Ordered), &line[2..]);
+        }
+    }
+    (None, line)
+}
+
+/// Apply one line transform to a single line's content.
+fn apply_line_op(line: &str, op: LineOp) -> String {
+    let (marker, rest) = split_line_marker(line);
+    match op {
+        LineOp::Heading(level) => {
+            if !(1..=6).contains(&level) {
+                return line.to_string();
+            }
+            match marker {
+                Some(LineMarker::Heading { level: current, .. }) if current == level => {
+                    rest.to_string()
+                }
+                _ => format!("{} {}", "=".repeat(level), rest),
+            }
+        }
+        LineOp::HeadingShift(shift) => {
+            let current = match marker {
+                Some(LineMarker::Heading { level, .. }) => level,
+                _ => 0,
+            };
+            if shift == 0 || (current == 0 && shift <= 0) {
+                return line.to_string();
+            }
+            let new_level = (current as i32 + shift).clamp(1, 6) as usize;
+            if matches!(marker, Some(LineMarker::Heading { level, .. }) if level == new_level) {
+                return line.to_string();
+            }
+            // A bare marker (`==` at the end of the line) stays bare.
+            let bare = matches!(marker, Some(LineMarker::Heading { space: false, .. }));
+            let prefix = if bare {
+                "=".repeat(new_level)
+            } else {
+                format!("{} ", "=".repeat(new_level))
+            };
+            format!("{prefix}{rest}")
+        }
+        LineOp::BulletList => match marker {
+            Some(LineMarker::Bullet) => rest.to_string(),
+            _ => format!("- {rest}"),
+        },
+        LineOp::OrderedList => match marker {
+            Some(LineMarker::Ordered) => rest.to_string(),
+            _ => format!("+ {rest}"),
+        },
+    }
+}
+
+/// Recognize a `#text(fill: value)[` opener ending exactly at `start`, with
+/// `fill` as the only argument, and return the offset of its leading `#`.
+fn match_text_fill_opener(text: &str, start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    if start < 2 || bytes[start - 1] != b'[' || bytes[start - 2] != b')' {
+        return None;
+    }
+    // Walk back to the parenthesis matching the one before the bracket,
+    // skipping nested parens and double-quoted strings.
+    let mut depth = 0u32;
+    let mut open = None;
+    let mut in_string = false;
+    let mut i = start - 2;
+    loop {
+        let b = bytes[i];
+        if in_string {
+            if b == b'"' {
+                in_string = false;
+            }
+        } else {
+            match b {
+                b'"' => in_string = true,
+                b')' => depth += 1,
+                b'(' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        open = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if i == 0 {
+            break;
+        }
+        i -= 1;
+    }
+    let open = open?;
+    if open < 5 || !text.is_char_boundary(open - 5) || &text[open - 5..open] != "#text" {
+        return None;
+    }
+    // The argument list must be exactly `fill: value`: the key before the
+    // first colon is `fill`, the value is non-empty, and no top-level comma
+    // introduces a second argument.
+    let args = &text[open + 1..start - 2];
+    let colon = args.find(':')?;
+    if args[..colon].trim() != "fill" {
+        return None;
+    }
+    if args[colon + 1..].trim().is_empty() {
+        return None;
+    }
+    let mut nested = 0i32;
+    for b in args.bytes() {
+        match b {
+            b'(' => nested += 1,
+            b')' => nested -= 1,
+            b',' if nested == 0 => return None,
+            _ => {}
+        }
+    }
+    Some(open - 5)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ------------------------------------------------------------------
+    // wrap_selection: delimiter styles
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn bold_wraps_selection_and_returns_inner_range() {
+        assert_eq!(
+            wrap_selection("hello world", 0..5, CharStyle::Bold),
+            ("*hello* world".to_string(), 1..6)
+        );
+    }
+
+    #[test]
+    fn bold_toggle_roundtrip() {
+        let (text, range) = wrap_selection("hello", 0..5, CharStyle::Bold);
+        assert_eq!((text.as_str(), range.clone()), ("*hello*", 1..6));
+        assert_eq!(
+            wrap_selection(&text, range, CharStyle::Bold),
+            ("hello".to_string(), 0..5)
+        );
+    }
+
+    #[test]
+    fn bold_wraps_cjk_on_char_boundaries() {
+        // 0..3 covers exactly 你 (one full CJK char, three bytes).
+        assert_eq!(
+            wrap_selection("你好世界", 0..3, CharStyle::Bold),
+            ("*你*好世界".to_string(), 1..4)
+        );
+        let (text, range) = wrap_selection("*你*好世界", 1..4, CharStyle::Bold);
+        assert_eq!((text.as_str(), range), ("你好世界", 0..3));
+    }
+
+    #[test]
+    fn bold_empty_selection_inserts_empty_wrap() {
+        assert_eq!(
+            wrap_selection("ab", 1..1, CharStyle::Bold),
+            ("a**b".to_string(), 2..2)
+        );
+    }
+
+    #[test]
+    fn bold_empty_wrap_around_cursor_unwraps() {
+        assert_eq!(
+            wrap_selection("a**b", 2..2, CharStyle::Bold),
+            ("ab".to_string(), 1..1)
+        );
+    }
+
+    #[test]
+    fn bold_works_at_text_end_and_full_range() {
+        assert_eq!(
+            wrap_selection("abc", 3..3, CharStyle::Bold),
+            ("abc**".to_string(), 4..4)
+        );
+        assert_eq!(
+            wrap_selection("abc", 0..3, CharStyle::Bold),
+            ("*abc*".to_string(), 1..4)
+        );
+    }
+
+    #[test]
+    fn italic_toggles_and_does_not_touch_bold_delimiters() {
+        let (text, range) = wrap_selection("hi", 0..2, CharStyle::Italic);
+        assert_eq!((text.as_str(), range.clone()), ("_hi_", 1..3));
+        assert_eq!(
+            wrap_selection(&text, range, CharStyle::Italic),
+            ("hi".to_string(), 0..2)
+        );
+        // Bold text stays bold; italic nests inside it.
+        assert_eq!(
+            wrap_selection("*hi*", 1..3, CharStyle::Italic),
+            ("*_hi_*".to_string(), 2..4)
+        );
+        // Italic selection inside bold markers nests the other way round.
+        assert_eq!(
+            wrap_selection("_hi_", 1..3, CharStyle::Bold),
+            ("_*hi*_".to_string(), 2..4)
+        );
+    }
+
+    /// A deliberately reversed range, used to exercise the invalid-input
+    /// policy without tripping the reversed-range-literal lint.
+    fn reversed(start: usize, end: usize) -> Range<usize> {
+        start..end
+    }
+
+    #[test]
+    fn wrap_invalid_ranges_return_input_unchanged() {
+        for range in [reversed(2, 1), 0..4] {
+            assert_eq!(
+                wrap_selection("abc", range.clone(), CharStyle::Bold),
+                ("abc".to_string(), range.clone())
+            );
+        }
+        // Byte 1 sits inside 你, so the range is not char-aligned.
+        assert_eq!(
+            wrap_selection("你好", 1..3, CharStyle::Bold),
+            ("你好".to_string(), 1..3)
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // wrap_selection: call styles
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn underline_wraps_unwraps_and_handles_empty_selection() {
+        let (text, range) = wrap_selection("x", 0..1, CharStyle::Underline);
+        assert_eq!((text.as_str(), range.clone()), ("#underline[x]", 11..12));
+        assert_eq!(
+            wrap_selection(&text, range, CharStyle::Underline),
+            ("x".to_string(), 0..1)
+        );
+        assert_eq!(
+            wrap_selection("a", 1..1, CharStyle::Underline),
+            ("a#underline[]".to_string(), 12..12)
+        );
+        // The empty call wrap around a cursor toggles off too.
+        assert_eq!(
+            wrap_selection("a#underline[]b", 12..12, CharStyle::Underline),
+            ("ab".to_string(), 1..1)
+        );
+    }
+
+    #[test]
+    fn underline_also_unwraps_parenthesized_call_form() {
+        assert_eq!(
+            wrap_selection("#underline(x)", 11..12, CharStyle::Underline),
+            ("x".to_string(), 0..1)
+        );
+    }
+
+    #[test]
+    fn strike_and_highlight_toggle_roundtrip() {
+        let (text, range) = wrap_selection("ok", 0..2, CharStyle::Strike);
+        assert_eq!((text.as_str(), range.clone()), ("#strike[ok]", 8..10));
+        assert_eq!(
+            wrap_selection(&text, range, CharStyle::Strike),
+            ("ok".to_string(), 0..2)
+        );
+        let (text, range) = wrap_selection("ok", 0..2, CharStyle::Highlight);
+        assert_eq!((text.as_str(), range.clone()), ("#highlight[ok]", 11..13));
+        assert_eq!(
+            wrap_selection(&text, range, CharStyle::Highlight),
+            ("ok".to_string(), 0..2)
+        );
+    }
+
+    #[test]
+    fn quote_and_alignment_wrap_as_content_calls() {
+        assert_eq!(
+            wrap_selection("引用", 0..6, CharStyle::Quote),
+            ("#quote[引用]".to_string(), 7..13)
+        );
+        assert_eq!(
+            wrap_selection("#quote[引用]", 7..13, CharStyle::Quote),
+            ("引用".to_string(), 0..6)
+        );
+        assert_eq!(
+            wrap_selection("x", 0..1, CharStyle::AlignCenter),
+            ("#align(center)[x]".to_string(), 15..16)
+        );
+        assert_eq!(
+            wrap_selection("x", 0..1, CharStyle::AlignLeft),
+            ("#align(left)[x]".to_string(), 13..14)
+        );
+        assert_eq!(
+            wrap_selection("x", 0..1, CharStyle::AlignRight),
+            ("#align(right)[x]".to_string(), 14..15)
+        );
+    }
+
+    #[test]
+    fn call_styles_nest_inside_each_other() {
+        let (text, _) = wrap_selection("x", 0..1, CharStyle::Underline);
+        assert_eq!(
+            wrap_selection(&text, 11..12, CharStyle::Strike),
+            ("#underline[#strike[x]]".to_string(), 19..20)
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // clear_formatting
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn clear_removes_delimiter_around_exact_selection() {
+        assert_eq!(
+            clear_formatting("*hi* there", 1..3),
+            ("hi there".to_string(), 0..2)
+        );
+    }
+
+    #[test]
+    fn clear_removes_delimiter_around_subrange() {
+        // The selection sits inside the wrap; the returned range covers the
+        // whole unwrapped content.
+        assert_eq!(
+            clear_formatting("*hello world*", 8..11),
+            ("hello world".to_string(), 0..11)
+        );
+    }
+
+    #[test]
+    fn clear_strips_nested_layers_one_per_call() {
+        let (text, range) = clear_formatting("*_深_*", 2..5);
+        assert_eq!((text.as_str(), range.clone()), ("*深*", 1..4));
+        assert_eq!(clear_formatting(&text, range), ("深".to_string(), 0..3));
+    }
+
+    #[test]
+    fn clear_removes_call_wrap_around_subrange() {
+        assert_eq!(
+            clear_formatting("#underline[你好世界]", 11..14),
+            ("你好世界".to_string(), 0..12)
+        );
+    }
+
+    #[test]
+    fn clear_matches_brackets_across_nesting() {
+        // The first `]` inside the content is not the wrap closer.
+        assert_eq!(
+            clear_formatting("#underline[a [b] c]", 17..18),
+            ("a [b] c".to_string(), 0..7)
+        );
+    }
+
+    #[test]
+    fn clear_removes_nearest_layer_only() {
+        // Both a call wrap and a bold wrap enclose `a`; bold is nearer.
+        assert_eq!(
+            clear_formatting("#underline[*a*]", 12..13),
+            ("#underline[a]".to_string(), 11..12)
+        );
+    }
+
+    #[test]
+    fn clear_picks_the_smallest_span_among_styles() {
+        // Selection covers `b` only; the bold wrap around `b` is nearer than
+        // the italic wrap around `a b`.
+        assert_eq!(
+            clear_formatting("_a *b* c_", 4..5),
+            ("_a b c_".to_string(), 3..4)
+        );
+    }
+
+    #[test]
+    fn clear_handles_multiline_selection_between_line_boundaries() {
+        assert_eq!(clear_formatting("*a\nb*", 1..4), ("a\nb".to_string(), 0..3));
+    }
+
+    #[test]
+    fn clear_does_not_pair_delimiters_across_lines() {
+        // `x*\ny` has no closing delimiter on the first line.
+        assert_eq!(clear_formatting("x*\ny", 1..2), ("x*\ny".to_string(), 1..2));
+    }
+
+    #[test]
+    fn clear_without_any_wrap_returns_input() {
+        assert_eq!(
+            clear_formatting("plain text", 0..5),
+            ("plain text".to_string(), 0..5)
+        );
+        // A marker before the selection with no closer after it is not a wrap.
+        assert_eq!(
+            clear_formatting("a *b* c", 6..7),
+            ("a *b* c".to_string(), 6..7)
+        );
+    }
+
+    #[test]
+    fn clear_ignores_color_wraps() {
+        assert_eq!(
+            clear_formatting("#text(fill: red)[x]", 17..18),
+            ("#text(fill: red)[x]".to_string(), 17..18)
+        );
+    }
+
+    #[test]
+    fn clear_unwraps_parenthesized_call_form() {
+        assert_eq!(
+            clear_formatting("#underline(你好)", 11..17),
+            ("你好".to_string(), 0..6)
+        );
+    }
+
+    #[test]
+    fn clear_invalid_range_returns_input() {
+        assert_eq!(
+            clear_formatting("abc", reversed(2, 1)),
+            ("abc".to_string(), reversed(2, 1))
+        );
+        assert_eq!(clear_formatting("abc", 0..4), ("abc".to_string(), 0..4));
+        assert_eq!(clear_formatting("你好", 1..3), ("你好".to_string(), 1..3));
+    }
+
+    // ------------------------------------------------------------------
+    // transform_lines
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn heading_sets_and_cancels_level_one() {
+        let (text, range) = transform_lines("标题", 0..6, LineOp::Heading(1));
+        assert_eq!((text.as_str(), range.clone()), ("= 标题", 0..8));
+        assert_eq!(
+            transform_lines(&text, range, LineOp::Heading(1)),
+            ("标题".to_string(), 0..6)
+        );
+    }
+
+    #[test]
+    fn heading_replaces_a_different_level() {
+        assert_eq!(
+            transform_lines("== 旧标题", 0..12, LineOp::Heading(1)),
+            ("= 旧标题".to_string(), 0..11)
+        );
+        assert_eq!(
+            transform_lines("text", 0..4, LineOp::Heading(3)),
+            ("=== text".to_string(), 0..8)
+        );
+    }
+
+    #[test]
+    fn heading_covers_whole_lines_from_partial_selection() {
+        assert_eq!(
+            transform_lines("one\ntwo", 1..2, LineOp::Heading(2)),
+            ("== one\ntwo".to_string(), 0..6)
+        );
+    }
+
+    #[test]
+    fn heading_out_of_range_levels_are_noop() {
+        assert_eq!(
+            transform_lines("x", 0..1, LineOp::Heading(0)),
+            ("x".to_string(), 0..1)
+        );
+        assert_eq!(
+            transform_lines("x", 0..1, LineOp::Heading(7)),
+            ("x".to_string(), 0..1)
+        );
+    }
+
+    #[test]
+    fn heading_shift_deepens_and_clamps_at_six() {
+        assert_eq!(
+            transform_lines("===== x", 0..7, LineOp::HeadingShift(2)),
+            ("====== x".to_string(), 0..8)
+        );
+        assert_eq!(
+            transform_lines("====== x", 0..8, LineOp::HeadingShift(1)),
+            ("====== x".to_string(), 0..8)
+        );
+    }
+
+    #[test]
+    fn heading_shift_flattens_and_clamps_at_one() {
+        assert_eq!(
+            transform_lines("===== x", 0..7, LineOp::HeadingShift(-1)),
+            ("==== x".to_string(), 0..6)
+        );
+        assert_eq!(
+            transform_lines("====== x", 0..8, LineOp::HeadingShift(-9)),
+            ("= x".to_string(), 0..3)
+        );
+        // Level one stays level one; a heading is never removed by shifting.
+        assert_eq!(
+            transform_lines("= x", 0..3, LineOp::HeadingShift(-1)),
+            ("= x".to_string(), 0..3)
+        );
+    }
+
+    #[test]
+    fn heading_shift_on_plain_lines_needs_a_positive_shift() {
+        assert_eq!(
+            transform_lines("text", 0..4, LineOp::HeadingShift(1)),
+            ("= text".to_string(), 0..6)
+        );
+        assert_eq!(
+            transform_lines("text", 0..4, LineOp::HeadingShift(3)),
+            ("=== text".to_string(), 0..8)
+        );
+        assert_eq!(
+            transform_lines("text", 0..4, LineOp::HeadingShift(-2)),
+            ("text".to_string(), 0..4)
+        );
+        assert_eq!(
+            transform_lines("text", 0..4, LineOp::HeadingShift(0)),
+            ("text".to_string(), 0..4)
+        );
+    }
+
+    #[test]
+    fn heading_shift_converts_list_markers() {
+        assert_eq!(
+            transform_lines("- item", 0..6, LineOp::HeadingShift(1)),
+            ("= item".to_string(), 0..6)
+        );
+        assert_eq!(
+            transform_lines("+ item", 0..6, LineOp::HeadingShift(2)),
+            ("== item".to_string(), 0..7)
+        );
+    }
+
+    #[test]
+    fn heading_shift_preserves_bare_markers() {
+        assert_eq!(
+            transform_lines("==", 0..2, LineOp::HeadingShift(1)),
+            ("===".to_string(), 0..3)
+        );
+        assert_eq!(
+            transform_lines("=", 0..1, LineOp::HeadingShift(-1)),
+            ("=".to_string(), 0..1)
+        );
+    }
+
+    #[test]
+    fn bullet_toggles_and_converts_other_markers() {
+        assert_eq!(
+            transform_lines("x", 0..1, LineOp::BulletList),
+            ("- x".to_string(), 0..3)
+        );
+        assert_eq!(
+            transform_lines("- x", 0..3, LineOp::BulletList),
+            ("x".to_string(), 0..1)
+        );
+        assert_eq!(
+            transform_lines("+ x", 0..3, LineOp::BulletList),
+            ("- x".to_string(), 0..3)
+        );
+        assert_eq!(
+            transform_lines("= 标题", 0..8, LineOp::BulletList),
+            ("- 标题".to_string(), 0..8)
+        );
+    }
+
+    #[test]
+    fn ordered_list_toggles_and_converts_other_markers() {
+        assert_eq!(
+            transform_lines("x", 0..1, LineOp::OrderedList),
+            ("+ x".to_string(), 0..3)
+        );
+        assert_eq!(
+            transform_lines("+ x", 0..3, LineOp::OrderedList),
+            ("x".to_string(), 0..1)
+        );
+        assert_eq!(
+            transform_lines("- x", 0..3, LineOp::OrderedList),
+            ("+ x".to_string(), 0..3)
+        );
+    }
+
+    #[test]
+    fn transform_applies_to_every_covered_line_including_empty_ones() {
+        assert_eq!(
+            transform_lines("a\nb\nc", 0..3, LineOp::BulletList),
+            ("- a\n- b\nc".to_string(), 0..7)
+        );
+        assert_eq!(
+            transform_lines("a\n\nb", 0..4, LineOp::BulletList),
+            ("- a\n- \n- b".to_string(), 0..10)
+        );
+        // Empty buffer: the single empty line is still covered.
+        assert_eq!(
+            transform_lines("", 0..0, LineOp::BulletList),
+            ("- ".to_string(), 0..2)
+        );
+    }
+
+    #[test]
+    fn transform_cjk_lines_and_boundaries() {
+        assert_eq!(
+            transform_lines("你好\n世界", 3..10, LineOp::Heading(1)),
+            ("= 你好\n= 世界".to_string(), 0..17)
+        );
+    }
+
+    #[test]
+    fn transform_selection_ending_at_newline_excludes_next_line() {
+        assert_eq!(
+            transform_lines("a\nb", 0..2, LineOp::Heading(1)),
+            ("= a\nb".to_string(), 0..3)
+        );
+    }
+
+    #[test]
+    fn transform_recognizes_bare_markers() {
+        assert_eq!(
+            transform_lines("==", 0..2, LineOp::Heading(2)),
+            ("".to_string(), 0..0)
+        );
+        assert_eq!(
+            transform_lines("-", 0..1, LineOp::BulletList),
+            ("".to_string(), 0..0)
+        );
+        // `-x` is not a list marker in Typst, so the line is plain text.
+        assert_eq!(
+            transform_lines("-x", 0..2, LineOp::BulletList),
+            ("- -x".to_string(), 0..4)
+        );
+    }
+
+    #[test]
+    fn transform_invalid_range_returns_input() {
+        assert_eq!(
+            transform_lines("abc", reversed(2, 1), LineOp::BulletList),
+            ("abc".to_string(), reversed(2, 1))
+        );
+        assert_eq!(
+            transform_lines("你好", 1..3, LineOp::Heading(1)),
+            ("你好".to_string(), 1..3)
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // wrap_color / unwrap_color
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn color_named_wrap_returns_inner_range() {
+        assert_eq!(
+            wrap_color("x", 0..1, ColorValue::Named("red")),
+            ("#text(fill: red)[x]".to_string(), 17..18)
+        );
+    }
+
+    #[test]
+    fn color_hex_normalizes_the_leading_hash() {
+        assert_eq!(
+            wrap_color("x", 0..1, ColorValue::Hex("FF5500")),
+            ("#text(fill: rgb(\"#FF5500\"))[x]".to_string(), 28..29)
+        );
+        assert_eq!(
+            wrap_color("x", 0..1, ColorValue::Hex("#ff5500")),
+            ("#text(fill: rgb(\"#ff5500\"))[x]".to_string(), 28..29)
+        );
+    }
+
+    #[test]
+    fn color_empty_selection_inserts_empty_wrap() {
+        assert_eq!(
+            wrap_color("ab", 1..1, ColorValue::Named("blue")),
+            ("a#text(fill: blue)[]b".to_string(), 19..19)
+        );
+        // Wrapping at the very end of the buffer works as well.
+        assert_eq!(
+            wrap_color("x", 1..1, ColorValue::Named("red")),
+            ("x#text(fill: red)[]".to_string(), 18..18)
+        );
+    }
+
+    #[test]
+    fn color_wrap_and_unwrap_roundtrip_with_cjk() {
+        let (text, range) = wrap_color("重点内容", 0..12, ColorValue::Named("red"));
+        assert_eq!(
+            (text.as_str(), range.clone()),
+            ("#text(fill: red)[重点内容]", 17..29)
+        );
+        assert_eq!(unwrap_color(&text, range), ("重点内容".to_string(), 0..12));
+    }
+
+    #[test]
+    fn unwrap_color_handles_hex_with_nested_rgb_call() {
+        let text = "#text(fill: rgb(\"#ff5500\"))[高亮]";
+        assert_eq!(unwrap_color(text, 28..34), ("高亮".to_string(), 0..6));
+    }
+
+    #[test]
+    fn unwrap_color_rejects_extra_or_other_arguments() {
+        let extra = "#text(fill: red, size: 12pt)[x]";
+        assert_eq!(unwrap_color(extra, 29..30), (extra.to_string(), 29..30));
+        let other = "#text(size: 12pt)[x]";
+        assert_eq!(unwrap_color(other, 18..19), (other.to_string(), 18..19));
+    }
+
+    #[test]
+    fn unwrap_color_without_a_matching_wrap_returns_input() {
+        assert_eq!(unwrap_color("plain", 0..5), ("plain".to_string(), 0..5));
+        // Space between the call and the bracket breaks strict adjacency.
+        assert_eq!(
+            unwrap_color("#text(fill: red) [x]", 18..19),
+            ("#text(fill: red) [x]".to_string(), 18..19)
+        );
+    }
+
+    #[test]
+    fn unwrap_color_invalid_range_returns_input() {
+        assert_eq!(
+            unwrap_color("abc", reversed(2, 1)),
+            ("abc".to_string(), reversed(2, 1))
+        );
+        assert_eq!(unwrap_color("abc", 0..4), ("abc".to_string(), 0..4));
+        assert_eq!(unwrap_color("你好", 1..3), ("你好".to_string(), 1..3));
+    }
+}
