@@ -6,6 +6,7 @@ pub mod bridge;
 pub mod color_palette;
 pub mod controls;
 pub mod diagnostics_panel;
+pub mod export;
 pub mod format;
 pub mod goto_dialog;
 pub mod outline;
