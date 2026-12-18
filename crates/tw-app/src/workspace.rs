@@ -197,6 +197,8 @@ pub struct WorkspaceView {
     pub(crate) inserted_symbol: Option<InsertedSymbol>,
     /// Mounted「新建自模板」picker, `None` while closed.
     pub(crate) template_picker: Option<Entity<crate::template_dialog::TemplatePicker>>,
+    /// Mounted「文字颜色」palette, `None` while closed.
+    pub(crate) color_palette: Option<Entity<crate::color_palette::ColorPaletteOverlay>>,
     /// Thumbnails rendered off-thread, applied to the picker on the next
     /// frame (window access is not available from the background task).
     pending_thumbnails: Option<HashMap<&'static str, Arc<gpui::RenderImage>>>,
@@ -294,6 +296,7 @@ impl WorkspaceView {
             selected_category: None,
             inserted_symbol: None,
             template_picker: None,
+            color_palette: None,
             pending_thumbnails: None,
             dirty: false,
             saved_digest: Some(digest(DEFAULT_DOC)),
@@ -344,6 +347,12 @@ impl WorkspaceView {
     #[doc(hidden)]
     pub fn close_template_picker_for_testing(&mut self) {
         self.template_picker = None;
+    }
+
+    /// Test hook: close the color palette without driving its UI.
+    #[doc(hidden)]
+    pub fn close_color_palette_for_testing(&mut self) {
+        self.color_palette = None;
     }
 
     pub fn focus_editor(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -955,6 +964,24 @@ impl WorkspaceView {
         .detach();
     }
 
+    /// Open the「文字颜色」palette over the workspace. Unlike the template
+    /// picker there is no background phase: the palette is built and focused
+    /// synchronously, seeded with the recently used colors from settings.
+    fn open_color_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let workspace = cx.entity().downgrade();
+        let recent = self.settings.recent_colors.clone();
+        self.color_palette = Some(build_color_palette(workspace, recent, window, cx));
+        let handle = self
+            .color_palette
+            .as_ref()
+            .expect("palette just mounted")
+            .read(cx)
+            .focus_handle(cx)
+            .clone();
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
     fn drain_pending_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(path) = self.pending_open.take() {
             self.open_path(path, window, cx);
@@ -1244,6 +1271,106 @@ fn build_template_picker(
     })
 }
 
+/// Build the「文字颜色」palette wired back into the workspace: applying a
+/// choice wraps or unwraps the selection through the format primitives,
+/// records the color as recently used, closes the palette and reports the
+/// change; cancelling just closes.
+fn build_color_palette(
+    workspace: gpui::WeakEntity<WorkspaceView>,
+    recent: Vec<String>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<crate::color_palette::ColorPaletteOverlay> {
+    let ws_apply = workspace.clone();
+    let ws_cancel = workspace;
+    cx.new(|palette_cx| {
+        crate::color_palette::ColorPaletteOverlay::new(
+            palette_cx,
+            recent,
+            window,
+            move |choice, window, cx| {
+                if let Some(workspace) = ws_apply.upgrade() {
+                    workspace.update(cx, |this, cx| {
+                        let recent_hex: Option<String> = match &choice {
+                            crate::color_palette::ColorChoice::Named(name) => {
+                                crate::color_palette::named_hex(name).map(str::to_string)
+                            }
+                            crate::color_palette::ColorChoice::Hex(hex) => {
+                                crate::color_palette::normalize_hex(hex)
+                            }
+                            crate::color_palette::ColorChoice::Clear => None,
+                        };
+                        let label = match &choice {
+                            crate::color_palette::ColorChoice::Named(name) => {
+                                format!("文字颜色：{name}")
+                            }
+                            crate::color_palette::ColorChoice::Hex(hex) => {
+                                let normalized = crate::color_palette::normalize_hex(hex)
+                                    .unwrap_or_else(|| hex.clone());
+                                format!("文字颜色：{normalized}")
+                            }
+                            crate::color_palette::ColorChoice::Clear => {
+                                "已清除文字颜色".to_string()
+                            }
+                        };
+                        match choice {
+                            crate::color_palette::ColorChoice::Named(name) => {
+                                this.apply_format(
+                                    |t, r| {
+                                        crate::format::wrap_color_plan(
+                                            t,
+                                            r,
+                                            crate::format::ColorValue::Named(name),
+                                        )
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            }
+                            crate::color_palette::ColorChoice::Hex(hex) => {
+                                let normalized =
+                                    crate::color_palette::normalize_hex(&hex).unwrap_or(hex);
+                                this.apply_format(
+                                    move |t, r| {
+                                        crate::format::wrap_color_plan(
+                                            t,
+                                            r,
+                                            crate::format::ColorValue::Hex(&normalized),
+                                        )
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            }
+                            crate::color_palette::ColorChoice::Clear => {
+                                this.apply_format(crate::format::unwrap_color_plan, window, cx);
+                            }
+                        }
+                        if let Some(hex) = recent_hex {
+                            this.settings.push_recent_color(&hex);
+                            this.save_settings();
+                        }
+                        this.color_palette = None;
+                        window.push_notification(
+                            gpui_component::notification::Notification::info(label),
+                            cx,
+                        );
+                        this.focus_editor(window, cx);
+                    });
+                }
+            },
+        )
+        .with_on_cancel(move |_, cx| {
+            if let Some(workspace) = ws_cancel.upgrade() {
+                workspace.update(cx, |this, cx| {
+                    this.color_palette = None;
+                    cx.notify();
+                });
+            }
+        })
+    })
+}
+
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.drain_pending_open(window, cx);
@@ -1318,7 +1445,6 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|_, _: &ExportHtml, _, _| {}))
             .on_action(cx.listener(|_, _: &Find, _, _| {}))
             .on_action(cx.listener(|_, _: &Replace, _, _| {}))
-            .on_action(cx.listener(|_, _: &TextColor, _, _| {}))
             .on_action(cx.listener(|_, _: &InlineMath, _, _| {}))
             .on_action(cx.listener(|_, _: &BlockMath, _, _| {}))
             .on_action(cx.listener(|_, _: &InsertTable, _, _| {}))
@@ -1330,10 +1456,13 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|_, _: &ToggleLineNumbers, _, _| {}))
             .on_action(cx.listener(|_, _: &GotoLine, _, _| {}))
             .on_action(cx.listener(|_, _: &GotoOutline, _, _| {}))
-            // Wired to the format primitives module.
+            // Wired to the format primitives module and overlay pickers.
             .on_action(cx.listener(|this, _: &NewFromTemplate, window, cx| {
                 this.open_template_picker(window, cx)
             }))
+            .on_action(
+                cx.listener(|this, _: &TextColor, window, cx| this.open_color_palette(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &ToggleBold, window, cx| {
                 this.apply_format(
                     |t, r| crate::format::wrap_selection_plan(t, r, crate::format::CharStyle::Bold),
@@ -1554,6 +1683,20 @@ impl Render for WorkspaceView {
                         .justify_center()
                         .debug_selector(|| "template-picker-overlay".into())
                         .child(picker),
+                )
+            })
+            .when_some(self.color_palette.clone(), |this, palette| {
+                this.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(gpui::black().opacity(0.35))
+                        .occlude()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .debug_selector(|| "color-palette-overlay".into())
+                        .child(palette),
                 )
             })
             .child(self.render_status_bar(cx))

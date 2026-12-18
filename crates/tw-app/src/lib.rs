@@ -3,6 +3,7 @@
 
 pub mod assets;
 pub mod bridge;
+pub mod color_palette;
 pub mod controls;
 pub mod diagnostics_panel;
 pub mod format;

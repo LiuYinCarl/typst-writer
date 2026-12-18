@@ -10,6 +10,8 @@ pub const MIN_ZOOM: f32 = 0.25;
 pub const MAX_ZOOM: f32 = 4.0;
 /// Increment applied by the pane zoom controls.
 pub const ZOOM_STEP: f32 = 0.1;
+/// How many recently used text colors the settings keep.
+pub const RECENT_COLORS_LIMIT: usize = 8;
 
 /// Which side the preview pane occupies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,6 +48,9 @@ pub struct Settings {
     pub symbols_visible: bool,
     /// Appearance selected in the view menu.
     pub theme_mode: ThemeModeSetting,
+    /// Recently used text colors, newest first. Each entry is a lowercase
+    /// `#rrggbb` hex string produced by [`crate::color_palette::normalize_hex`].
+    pub recent_colors: Vec<String>,
 }
 
 impl Default for Settings {
@@ -57,6 +62,7 @@ impl Default for Settings {
             editor_zoom: 1.0,
             symbols_visible: false,
             theme_mode: ThemeModeSetting::System,
+            recent_colors: Vec::new(),
         }
     }
 }
@@ -66,7 +72,35 @@ impl Settings {
     pub fn sanitized(mut self) -> Self {
         self.zoom = clamped_zoom(self.zoom);
         self.editor_zoom = clamped_zoom(self.editor_zoom);
+        // Recent colors written by the app are already canonical and newest
+        // first; a hand-edited file may hold anything, so re-normalize while
+        // keeping the stored order, dropping duplicates (first occurrence
+        // wins) and invalid entries, then re-cap.
+        let stored = std::mem::take(&mut self.recent_colors);
+        self.recent_colors.clear();
+        for color in stored {
+            let Some(color) = crate::color_palette::normalize_hex(&color) else {
+                continue;
+            };
+            if self.recent_colors.contains(&color) {
+                continue;
+            }
+            self.recent_colors.push(color);
+        }
+        self.recent_colors.truncate(RECENT_COLORS_LIMIT);
         self
+    }
+
+    /// Record a recently used text color: normalize to lowercase `#rrggbb`,
+    /// move an existing equal entry to the front, and cap the list length at
+    /// [`RECENT_COLORS_LIMIT`]. Invalid input is ignored.
+    pub fn push_recent_color(&mut self, hex: &str) {
+        let Some(color) = crate::color_palette::normalize_hex(hex) else {
+            return;
+        };
+        self.recent_colors.retain(|existing| *existing != color);
+        self.recent_colors.insert(0, color);
+        self.recent_colors.truncate(RECENT_COLORS_LIMIT);
     }
 }
 
@@ -139,6 +173,7 @@ mod tests {
             editor_zoom: 1.2,
             symbols_visible: true,
             theme_mode: ThemeModeSetting::Dark,
+            recent_colors: vec!["#ff5500".to_string(), "#aabbcc".to_string()],
         };
         save(&path, &s).unwrap();
         let loaded = load(&path);
@@ -219,5 +254,92 @@ mod tests {
         let path = dir.path().join("a/b/settings.json");
         save(&path, &Settings::default()).unwrap();
         assert!(path.exists());
+    }
+
+    #[test]
+    fn push_recent_color_normalizes_and_moves_to_front() {
+        let mut s = Settings::default();
+        s.push_recent_color("FF5500");
+        assert_eq!(s.recent_colors, vec!["#ff5500".to_string()]);
+        s.push_recent_color("#AABBCC");
+        assert_eq!(
+            s.recent_colors,
+            vec!["#aabbcc".to_string(), "#ff5500".to_string()]
+        );
+        // Re-applying an existing color promotes it instead of duplicating.
+        s.push_recent_color("ff5500");
+        assert_eq!(
+            s.recent_colors,
+            vec!["#ff5500".to_string(), "#aabbcc".to_string()]
+        );
+        // Three-digit form expands.
+        s.push_recent_color("f0e");
+        assert_eq!(s.recent_colors[0], "#ff00ee".to_string());
+    }
+
+    #[test]
+    fn push_recent_color_ignores_invalid_input() {
+        let mut s = Settings::default();
+        s.push_recent_color("ff5500");
+        for invalid in ["", "ff55", "ff550000", "zzzzzz", "你好"] {
+            s.push_recent_color(invalid);
+        }
+        assert_eq!(s.recent_colors, vec!["#ff5500".to_string()]);
+    }
+
+    #[test]
+    fn recent_colors_cap_at_the_limit() {
+        let mut s = Settings::default();
+        // Push more than the limit; the oldest entries fall off the tail.
+        for hex in [
+            "010203", "040506", "070809", "0a0b0c", "0d0e0f", "101112", "131415", "161718",
+            "191a1b", "1c1d1e",
+        ] {
+            s.push_recent_color(hex);
+        }
+        assert_eq!(s.recent_colors.len(), RECENT_COLORS_LIMIT);
+        assert_eq!(s.recent_colors[0], "#1c1d1e".to_string());
+        assert_eq!(
+            s.recent_colors[RECENT_COLORS_LIMIT - 1],
+            "#070809".to_string()
+        );
+        assert!(!s.recent_colors.contains(&"#010203".to_string()));
+        assert!(!s.recent_colors.contains(&"#040506".to_string()));
+    }
+
+    #[test]
+    fn sanitize_repairs_hand_edited_recent_colors() {
+        let s = Settings {
+            recent_colors: vec![
+                "FF5500".to_string(),
+                "not-a-color".to_string(),
+                "#FF5500".to_string(),
+                "f0e".to_string(),
+            ],
+            ..Settings::default()
+        };
+        let sanitized = s.sanitized();
+        // Duplicates collapse onto the canonical lowercase form.
+        assert_eq!(
+            sanitized.recent_colors,
+            vec!["#ff5500".to_string(), "#ff00ee".to_string()]
+        );
+    }
+
+    #[test]
+    fn legacy_settings_load_without_recent_colors() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "preview_side": "Right",
+                "diagnostics_visible": false,
+                "zoom": 1.0
+            }"#,
+        )
+        .unwrap();
+        let loaded = load(&path);
+        assert!(loaded.recent_colors.is_empty());
     }
 }

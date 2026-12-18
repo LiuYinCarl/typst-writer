@@ -559,6 +559,35 @@ fn template_picker_opens_from_the_menu_action_and_picks(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+fn text_color_opens_the_palette_overlay_and_closes(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    let _ = draw(vcx);
+    assert!(vcx.debug_bounds("color-palette-overlay").is_none());
+
+    // The 文字颜色 command mounts the palette overlay over the workspace.
+    vcx.dispatch_action(tw_app::TextColor);
+    let _ = draw(vcx);
+    let overlay = vcx
+        .debug_bounds("color-palette-overlay")
+        .expect("color palette overlay after TextColor");
+    assert!(
+        overlay.size.width > px(0.0) && overlay.size.height > px(0.0),
+        "overlay must be laid out: {overlay:?}"
+    );
+
+    // The test hook closes it without driving the palette UI.
+    vcx.update(|_window, cx| {
+        view.update(cx, |view, _| view.close_color_palette_for_testing());
+    });
+    let _ = draw(vcx);
+    assert!(
+        vcx.debug_bounds("color-palette-overlay").is_none(),
+        "palette should close via the test hook"
+    );
+}
+
+#[gpui::test]
 fn toggle_bold_wraps_the_selection(cx: &mut TestAppContext) {
     let (view, vcx) = setup(cx);
     vcx.simulate_resize(size(px(1200.), px(800.)));
