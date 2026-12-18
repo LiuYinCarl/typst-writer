@@ -1235,3 +1235,189 @@ fn png_export_writes_valid_files() {
         std::fs::write(out, bytes).unwrap();
     }
 }
+
+// ---------------------------------------------------------------------------
+// Insert menu (issue #7)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn link_snippet_and_table_skeleton_shape_their_output() {
+    // The link call embeds the URL in a string literal and the display
+    // text in a content block.
+    assert_eq!(
+        tw_app::link_dialog::link_snippet("https://typst.app", "官网"),
+        "#link(\"https://typst.app\")[官网]"
+    );
+    // An empty display text falls back to the URL, so the link renders
+    // something visible; quotes in the URL must not terminate the literal.
+    assert_eq!(
+        tw_app::link_dialog::link_snippet("https://typst.app", "  "),
+        "#link(\"https://typst.app\")[https://typst.app]"
+    );
+    assert_eq!(
+        tw_app::link_dialog::link_snippet("a\"b", "t"),
+        "#link(\"a\\\"b\")[t]"
+    );
+    assert_eq!(tw_app::link_dialog::parse_link_request("   ", "x"), None);
+
+    // The table skeleton carries the requested shape and a header row.
+    let skeleton = tw_app::insert::table_skeleton(3, 2);
+    assert_eq!(
+        skeleton,
+        "#table(\n  columns: 2,\n  rows: 3,\n  [表头 1], [表头 2],\n  [ ], [ ],\n  [ ], [ ],\n)"
+    );
+    let big = tw_app::insert::table_skeleton(4, 5);
+    assert_eq!(
+        big.matches("[表头").count(),
+        5,
+        "one header cell per column"
+    );
+    assert_eq!(
+        big.matches("[ ]").count(),
+        15,
+        "three data rows times five columns"
+    );
+}
+
+#[gpui::test]
+fn inline_math_inserts_snippet_and_parks_the_cursor_inside(cx: &mut TestAppContext) {
+    use tw_app::InlineMath;
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.editor_entity().update(cx, |editor, cx| {
+                editor.set_value("正文".to_string(), window, cx);
+                editor.set_selections(vec![(0..0, false)], cx);
+            });
+        });
+    });
+
+    vcx.dispatch_action(InlineMath);
+    vcx.run_until_parked();
+    let (text, selection) = vcx.update(|_, cx| {
+        view.read_with(cx, |view, cx| {
+            let text = view.editor_text(cx);
+            let selection = view
+                .editor_entity()
+                .read(cx)
+                .selections()
+                .first()
+                .map(|(range, _)| range.clone())
+                .expect("a selection");
+            (text, selection)
+        })
+    });
+    assert!(
+        text.starts_with("$$正文"),
+        "行内公式 should insert the snippet at the caret: {text}"
+    );
+    assert_eq!(
+        selection,
+        1..1,
+        "the cursor must sit between the dollars, not after the snippet"
+    );
+}
+
+#[gpui::test]
+fn insert_menu_snippet_actions_edit_the_document(cx: &mut TestAppContext) {
+    use tw_app::{BlockMath, InsertHorizontalRule, InsertOutline};
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.editor_entity().update(cx, |editor, cx| {
+                editor.set_value("A".to_string(), window, cx);
+                editor.set_selections(vec![(1..1, false)], cx);
+            });
+        });
+    });
+
+    // Each snippet lands at the caret. Block math parks the caret inside
+    // the block, so the other two snippets go to the end of the document
+    // first, the way a user would place it.
+    vcx.dispatch_action(InsertOutline);
+    vcx.run_until_parked();
+    vcx.dispatch_action(InsertHorizontalRule);
+    vcx.run_until_parked();
+    let length = vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx).len()));
+    vcx.update(|_window, cx| {
+        view.update(cx, |view, cx| {
+            view.editor_entity().update(cx, |editor, cx| {
+                editor.set_selections(vec![(length..length, false)], cx);
+            });
+        });
+    });
+    vcx.dispatch_action(BlockMath);
+    vcx.run_until_parked();
+
+    let text = vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)));
+    assert_eq!(
+        text, "A#outline(depth: 3)#line(length: 100%)$ \n \n$",
+        "outline, horizontal rule and block math insert at the caret: {text}"
+    );
+    assert!(
+        !text.contains('|'),
+        "no cursor marker may leak into the document: {text}"
+    );
+}
+
+#[gpui::test]
+fn insert_link_opens_the_dialog_overlay_and_closes(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    let _ = draw(vcx);
+    assert!(vcx.debug_bounds("link-dialog-overlay").is_none());
+
+    // The 链接… command mounts the link dialog over the workspace.
+    vcx.dispatch_action(tw_app::InsertLink);
+    let _ = draw(vcx);
+    let overlay = vcx
+        .debug_bounds("link-dialog-overlay")
+        .expect("link dialog overlay after InsertLink");
+    assert!(
+        overlay.size.width > px(0.0) && overlay.size.height > px(0.0),
+        "dialog must be laid out: {overlay:?}"
+    );
+
+    // The test hook closes it without driving the dialog UI.
+    vcx.update(|_window, cx| {
+        view.update(cx, |view, _| view.close_link_dialog_for_testing());
+    });
+    let _ = draw(vcx);
+    assert!(
+        vcx.debug_bounds("link-dialog-overlay").is_none(),
+        "dialog should close via the test hook"
+    );
+}
+
+#[gpui::test]
+fn insert_table_opens_the_dialog_overlay_and_closes(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    let _ = draw(vcx);
+    assert!(vcx.debug_bounds("table-dialog-overlay").is_none());
+
+    // The 表格… command mounts the table dialog over the workspace.
+    vcx.dispatch_action(tw_app::InsertTable);
+    let _ = draw(vcx);
+    let overlay = vcx
+        .debug_bounds("table-dialog-overlay")
+        .expect("table dialog overlay after InsertTable");
+    assert!(
+        overlay.size.width > px(0.0) && overlay.size.height > px(0.0),
+        "dialog must be laid out: {overlay:?}"
+    );
+
+    // The test hook closes it without driving the dialog UI.
+    vcx.update(|_window, cx| {
+        view.update(cx, |view, _| view.close_table_dialog_for_testing());
+    });
+    let _ = draw(vcx);
+    assert!(
+        vcx.debug_bounds("table-dialog-overlay").is_none(),
+        "dialog should close via the test hook"
+    );
+}
