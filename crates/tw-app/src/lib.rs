@@ -74,6 +74,9 @@ actions!(
         Heading1,
         Heading2,
         Heading3,
+        // Real: shift heading levels (see workspace.rs).
+        HeadingPromote,
+        HeadingDemote,
         BulletList,
         OrderedList,
         Blockquote,
@@ -301,6 +304,10 @@ pub fn app_menus() -> Vec<Menu> {
                         MenuItem::action("标题 1", Heading1),
                         MenuItem::action("标题 2", Heading2),
                         MenuItem::action("标题 3", Heading3),
+                        // No default shortcuts: alt-shift arrow chords carry
+                        // system-wide semantics on macOS.
+                        MenuItem::action("提升标题", HeadingPromote),
+                        MenuItem::action("降级标题", HeadingDemote),
                         MenuItem::separator(),
                         MenuItem::action("无序列表", BulletList),
                         MenuItem::action("有序列表", OrderedList),
@@ -590,6 +597,8 @@ mod tests {
             "标题 1",
             "标题 2",
             "标题 3",
+            "提升标题",
+            "降级标题",
             "无序列表",
             "有序列表",
             "引用块",

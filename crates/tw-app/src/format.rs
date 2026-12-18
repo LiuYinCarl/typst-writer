@@ -62,6 +62,12 @@ pub enum LineOp {
     BulletList,
     /// Toggle a `+ ` marker at the start of each covered line.
     OrderedList,
+    /// Wrap the whole covered line group between a pair of fence lines of
+    /// three backticks each, leaving the covered lines verbatim. When any
+    /// covered line already starts with a fence marker the op is a no-op:
+    /// fences do not nest, so applying the op twice never corrupts an
+    /// existing code block.
+    CodeFence,
 }
 
 /// Fill color for a `#text(fill: ...) [...]` wrap.
@@ -159,6 +165,11 @@ pub fn clear_formatting(text: &str, range: Range<usize>) -> (String, Range<usize
 /// (heading, bullet, ordered) at column 0 and replaces them, so toggling a
 /// bullet on `= title` converts it to `- title` rather than stacking markers.
 ///
+/// [`LineOp::CodeFence`] is the one group-level exception: instead of
+/// rewriting each covered line it inserts a fence line before and after the
+/// whole group, and it leaves the text unchanged when any covered line
+/// already starts with a fence marker.
+///
 /// # Panics
 ///
 /// Never: an invalid `range` returns the input unchanged.
@@ -174,6 +185,10 @@ pub fn transform_lines(text: &str, range: Range<usize>, op: LineOp) -> (String, 
         range.start
     };
     let last = line_index(&spans, last_byte);
+
+    if op == LineOp::CodeFence {
+        return apply_code_fence(text, &spans[first..=last], range);
+    }
 
     let mut out = String::with_capacity(text.len() + 8);
     out.push_str(&text[..spans[first].0]);
@@ -542,6 +557,10 @@ fn split_line_marker(line: &str) -> (Option<LineMarker>, &str) {
 }
 
 /// Apply one line transform to a single line's content.
+///
+/// [`LineOp::CodeFence`] does not belong here: fences wrap the covered group
+/// as a whole, so [`transform_lines`], the only caller, handles that op
+/// before any per-line rewriting happens.
 fn apply_line_op(line: &str, op: LineOp) -> String {
     let (marker, rest) = split_line_marker(line);
     match op {
@@ -585,7 +604,42 @@ fn apply_line_op(line: &str, op: LineOp) -> String {
             Some(LineMarker::Ordered) => rest.to_string(),
             _ => format!("+ {rest}"),
         },
+        LineOp::CodeFence => line.to_string(),
     }
+}
+
+/// Wrap the covered line group between a pair of fence lines.
+///
+/// `covered` holds the spans of the lines `transform_lines` selected. The
+/// returned range points at the original lines inside the fences, so callers
+/// keep the wrapped content selected. A group that already contains a fence
+/// line (one starting with the three-backtick marker) is returned unchanged:
+/// nesting fenced blocks is not a supported toggle, and the guard keeps
+/// repeated invocations from wrapping an existing code block again.
+fn apply_code_fence(
+    text: &str,
+    covered: &[(usize, usize)],
+    range: Range<usize>,
+) -> (String, Range<usize>) {
+    let fence = "```";
+    let group_start = covered.first().map_or(0, |&(start, _)| start);
+    let group_end = covered.last().map_or(0, |&(_, end)| end);
+    if covered
+        .iter()
+        .any(|&(start, end)| text[start..end].starts_with(fence))
+    {
+        return (text.to_string(), range);
+    }
+    let mut out = String::with_capacity(text.len() + 2 * fence.len() + 2);
+    out.push_str(&text[..group_start]);
+    out.push_str(fence);
+    out.push('\n');
+    out.push_str(&text[group_start..group_end]);
+    out.push('\n');
+    out.push_str(fence);
+    out.push_str(&text[group_end..]);
+    let inner_start = group_start + fence.len() + 1;
+    (out, inner_start..(inner_start + group_end - group_start))
 }
 
 /// Recognize a `#text(fill: value)[` opener ending exactly at `start`, with
@@ -1249,6 +1303,56 @@ mod tests {
             transform_lines("你好", 1..3, LineOp::Heading(1)),
             ("你好".to_string(), 1..3)
         );
+    }
+
+    // ------------------------------------------------------------------
+    // transform_lines: CodeFence
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn code_fence_wraps_the_covered_lines_including_cjk() {
+        // The selection only touches the first line, so only it is fenced.
+        assert_eq!(
+            transform_lines("你好\nworld", 0..3, LineOp::CodeFence),
+            ("```\n你好\n```\nworld".to_string(), 4..10)
+        );
+        // A selection touching two lines wraps both, whatever its width.
+        assert_eq!(
+            transform_lines("a\n代码\nb", 1..9, LineOp::CodeFence),
+            ("```\na\n代码\n```\nb".to_string(), 4..12)
+        );
+    }
+
+    #[test]
+    fn code_fence_is_a_noop_when_a_covered_line_starts_a_fence() {
+        let fenced = "```rust\nfn main() {}\n```";
+        assert_eq!(
+            transform_lines(fenced, 0..fenced.len(), LineOp::CodeFence),
+            (fenced.to_string(), 0..fenced.len())
+        );
+        // Only covered lines count: a fence elsewhere does not block.
+        assert_eq!(
+            transform_lines("text\n```", 0..4, LineOp::CodeFence),
+            ("```\ntext\n```\n```".to_string(), 4..8)
+        );
+    }
+
+    #[test]
+    fn code_fence_with_an_empty_selection_wraps_the_cursor_line() {
+        assert_eq!(
+            transform_lines("a\nb", 2..2, LineOp::CodeFence),
+            ("a\n```\nb\n```".to_string(), 6..7)
+        );
+    }
+
+    #[test]
+    fn code_fence_plan_inserts_just_the_two_fence_lines() {
+        let text = "intro\n代码\n";
+        // 代码 spans bytes 6..12; the plan wraps exactly that line.
+        let plan = transform_lines_plan(text, 6..12, LineOp::CodeFence);
+        assert_eq!(plan.replaced, 6..12);
+        assert_eq!(plan.replacement, "```\n代码\n```");
+        assert_eq!(plan.selection, 10..16);
     }
 
     // ------------------------------------------------------------------
