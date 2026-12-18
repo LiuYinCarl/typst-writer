@@ -653,6 +653,86 @@ fn match_text_fill_opener(text: &str, start: usize) -> Option<usize> {
     Some(open - 5)
 }
 
+// ── Edit plans: the minimal span a transform replaces ───────────────────────
+
+/// The minimal edit a format operation performs on the source text: replace
+/// `replaced` with `replacement`, then select `selection` (offsets in the
+/// NEW text). Editors use this to keep the swap localized to the markers
+/// instead of rewriting the whole document, so undo stays one step and the
+/// viewport does not jump.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditPlan {
+    /// Span of the ORIGINAL text to replace.
+    pub replaced: std::ops::Range<usize>,
+    /// Text put in place of `replaced`.
+    pub replacement: String,
+    /// Selection restored afterwards, in the new text.
+    pub selection: std::ops::Range<usize>,
+}
+
+/// Derive the [`EditPlan`] of a transform from its whole-document result by
+/// trimming the common prefix and suffix. Every transform in this module
+/// edits one localized region, so the trimmed middle is exactly the span
+/// that changed.
+fn plan_from_result(text: &str, new_text: &str, new_selection: std::ops::Range<usize>) -> EditPlan {
+    let old = text.as_bytes();
+    let new = new_text.as_bytes();
+    let max = old.len().min(new.len());
+    let mut start = 0;
+    while start < max && old[start] == new[start] {
+        start += 1;
+    }
+    while start > 0 && !text.is_char_boundary(start) {
+        start -= 1;
+    }
+    let (mut old_end, mut new_end) = (old.len(), new.len());
+    while old_end > start && new_end > start && old[old_end - 1] == new[new_end - 1] {
+        old_end -= 1;
+        new_end -= 1;
+    }
+    while old_end < old.len() && !text.is_char_boundary(old_end) {
+        old_end += 1;
+    }
+    while new_end < new.len() && !new_text.is_char_boundary(new_end) {
+        new_end += 1;
+    }
+    EditPlan {
+        replaced: start..old_end,
+        replacement: new_text[start..new_end].to_string(),
+        selection: new_selection,
+    }
+}
+
+/// [`wrap_selection`] as an [`EditPlan`].
+pub fn wrap_selection_plan(text: &str, range: Range<usize>, style: CharStyle) -> EditPlan {
+    let (new_text, new_selection) = wrap_selection(text, range, style);
+    plan_from_result(text, &new_text, new_selection)
+}
+
+/// [`clear_formatting`] as an [`EditPlan`].
+pub fn clear_formatting_plan(text: &str, range: Range<usize>) -> EditPlan {
+    let (new_text, new_selection) = clear_formatting(text, range);
+    plan_from_result(text, &new_text, new_selection)
+}
+
+/// [`transform_lines`] as an [`EditPlan`].
+pub fn transform_lines_plan(text: &str, range: Range<usize>, op: LineOp) -> EditPlan {
+    let (new_text, new_selection) = transform_lines(text, range, op);
+    plan_from_result(text, &new_text, new_selection)
+}
+
+/// [`wrap_color`] as an [`EditPlan`].
+pub fn wrap_color_plan(text: &str, range: Range<usize>, color: ColorValue<'_>) -> EditPlan {
+    let (new_text, new_selection) = wrap_color(text, range, color);
+    plan_from_result(text, &new_text, new_selection)
+}
+
+/// [`unwrap_color`] as an [`EditPlan`].
+pub fn unwrap_color_plan(text: &str, range: Range<usize>) -> EditPlan {
+    let (new_text, new_selection) = unwrap_color(text, range);
+    plan_from_result(text, &new_text, new_selection)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1250,5 +1330,42 @@ mod tests {
         );
         assert_eq!(unwrap_color("abc", 0..4), ("abc".to_string(), 0..4));
         assert_eq!(unwrap_color("你好", 1..3), ("你好".to_string(), 1..3));
+    }
+
+    #[test]
+    fn wrap_selection_plan_targets_only_the_markers() {
+        let text = "const a = 1;";
+        // Select the trailing digit `1` (byte 10..11).
+        let plan = wrap_selection_plan(text, 10..11, CharStyle::Bold);
+        assert_eq!(plan.replaced, 10..11);
+        // The plan replaces the original span with the wrapped form.
+        assert_eq!(plan.replacement, "*1*");
+        // Applying the plan reproduces the whole-document result.
+        let mut applied = String::new();
+        applied.push_str(&text[..plan.replaced.start]);
+        applied.push_str(&plan.replacement);
+        applied.push_str(&text[plan.replaced.end..]);
+        let (new_text, selection) = wrap_selection(text, 10..11, CharStyle::Bold);
+        assert_eq!(applied, new_text);
+        assert_eq!(plan.selection, selection);
+    }
+
+    #[test]
+    fn unwrap_plan_targets_both_markers() {
+        let text = "*你好* world";
+        // Inner 你好: bytes 1..7.
+        let plan = wrap_selection_plan(text, 1..7, CharStyle::Bold);
+        assert_eq!(plan.replaced, 0..8);
+        assert_eq!(plan.replacement, "你好");
+        assert_eq!(plan.selection, 0..6);
+    }
+
+    #[test]
+    fn heading_plan_replaces_only_the_changed_line_prefix() {
+        let text = "intro\n标题\n";
+        // 标题 spans bytes 6..12; the range covers that line.
+        let plan = transform_lines_plan(text, 6..12, LineOp::Heading(1));
+        assert_eq!(plan.replaced, 6..6);
+        assert_eq!(plan.replacement, "= ");
     }
 }

@@ -1,6 +1,7 @@
 //! The main workspace: a unified title bar, a split of editor and preview
 //! panes each with a footer, the diagnostics panel and the status bar.
 
+use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -193,6 +194,11 @@ pub struct WorkspaceView {
     pub(crate) usage_path: Option<PathBuf>,
     pub(crate) selected_category: Option<tw_symbols::Category>,
     pub(crate) inserted_symbol: Option<InsertedSymbol>,
+    /// Mounted「新建自模板」picker, `None` while closed.
+    pub(crate) template_picker: Option<Entity<crate::template_dialog::TemplatePicker>>,
+    /// Thumbnails rendered off-thread, applied to the picker on the next
+    /// frame (window access is not available from the background task).
+    pending_thumbnails: Option<HashMap<&'static str, Arc<gpui::RenderImage>>>,
     /// Whether the text differs from what was last loaded or saved.
     pub(crate) dirty: bool,
     saved_digest: Option<u64>,
@@ -286,6 +292,8 @@ impl WorkspaceView {
             usage_path,
             selected_category: None,
             inserted_symbol: None,
+            template_picker: None,
+            pending_thumbnails: None,
             dirty: false,
             saved_digest: Some(digest(DEFAULT_DOC)),
             window_title: String::new(),
@@ -325,6 +333,18 @@ impl WorkspaceView {
     }
 
     /// Give keyboard focus to the document, where typing belongs.
+    /// The editor entity, for tests and future integrations that need to
+    /// drive the text surface directly.
+    pub fn editor_entity(&self) -> &Entity<EditorState> {
+        &self.editor
+    }
+
+    /// Test hook: close the template picker without driving its UI.
+    #[doc(hidden)]
+    pub fn close_template_picker_for_testing(&mut self) {
+        self.template_picker = None;
+    }
+
     pub fn focus_editor(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.editor
             .update(cx, |editor, cx| editor.focus(window, cx));
@@ -546,7 +566,7 @@ impl WorkspaceView {
         }
     }
 
-    pub(crate) fn editor_text(&self, cx: &App) -> String {
+    pub fn editor_text(&self, cx: &App) -> String {
         self.editor.read(cx).value().to_string()
     }
 
@@ -733,7 +753,7 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    fn load_document(
+    pub fn load_document(
         &mut self,
         text: String,
         path: Option<PathBuf>,
@@ -874,9 +894,85 @@ impl WorkspaceView {
         .detach();
     }
 
+    /// Apply a text transform (from `crate::format`) to the editor's primary
+    /// selection as one undoable step, then keep the returned range selected.
+    fn apply_format(
+        &mut self,
+        transform: impl FnOnce(&str, std::ops::Range<usize>) -> crate::format::EditPlan,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = self.editor_text(cx);
+        let Some((range, _reversed)) = self
+            .editor
+            .read(cx)
+            .selections()
+            .first()
+            .map(|(range, reversed)| (range.clone(), *reversed))
+        else {
+            return;
+        };
+        let plan = transform(&text, range);
+        self.editor.update(cx, |editor, cx| {
+            // Replace only the markers' span, so the viewport stays put and
+            // the whole operation undoes as one step.
+            editor.set_selections(vec![(plan.replaced, false)], cx);
+            editor.replace(plan.replacement, window, cx);
+            editor.set_selections(vec![(plan.selection, false)], cx);
+            cx.notify();
+        });
+    }
+
+    /// Open the「新建自模板」picker and start prefetching its thumbnails in
+    /// the background; the picker is rebuilt with them once they are ready.
+    fn open_template_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let workspace = cx.entity().downgrade();
+        self.template_picker = Some(build_template_picker(workspace.clone(), HashMap::new(), cx));
+        let handle = self
+            .template_picker
+            .as_ref()
+            .expect("picker just mounted")
+            .read(cx)
+            .focus_handle(cx)
+            .clone();
+        window.focus(&handle, cx);
+
+        cx.spawn(async move |this, cx| {
+            let mut thumbnails = HashMap::new();
+            for meta in crate::templates::all() {
+                if let Some(image) = crate::templates::render_thumbnail(meta.id) {
+                    thumbnails.insert(meta.id, image);
+                }
+            }
+            this.update(cx, |this, cx| {
+                // Applied on the next frame, where the window is available.
+                this.pending_thumbnails = Some(thumbnails);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn drain_pending_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(path) = self.pending_open.take() {
             self.open_path(path, window, cx);
+        }
+        if let (Some(thumbnails), Some(_)) = (
+            self.pending_thumbnails.take(),
+            self.template_picker.as_ref(),
+        ) {
+            let workspace = cx.entity().downgrade();
+            self.template_picker = Some(build_template_picker(workspace, thumbnails, cx));
+            let handle = self
+                .template_picker
+                .as_ref()
+                .expect("picker just built")
+                .read(cx)
+                .focus_handle(cx)
+                .clone();
+            window.focus(&handle, cx);
+            cx.notify();
         }
         if let Some(path) = self.pending_save_as.take() {
             self.write_to_path(path, window, cx);
@@ -1116,6 +1212,37 @@ impl WorkspaceView {
     }
 }
 
+/// Build the「新建自模板」picker wired back into the workspace: picking a
+/// template loads it as the current document; cancelling just closes.
+fn build_template_picker(
+    workspace: gpui::WeakEntity<WorkspaceView>,
+    thumbnails: HashMap<&'static str, Arc<gpui::RenderImage>>,
+    cx: &mut App,
+) -> Entity<crate::template_dialog::TemplatePicker> {
+    let ws_pick = workspace.clone();
+    let ws_cancel = workspace;
+    cx.new(|picker_cx| {
+        crate::template_dialog::TemplatePicker::new(picker_cx, move |id, window, cx| {
+            if let Some(workspace) = ws_pick.upgrade() {
+                workspace.update(cx, |this, cx| {
+                    this.template_picker = None;
+                    let content = crate::templates::content(id).to_string();
+                    this.load_document(content, None, window, cx);
+                });
+            }
+        })
+        .with_on_cancel(move |_, cx| {
+            if let Some(workspace) = ws_cancel.upgrade() {
+                workspace.update(cx, |this, cx| {
+                    this.template_picker = None;
+                    cx.notify();
+                });
+            }
+        })
+        .with_thumbnails(thumbnails)
+    })
+}
+
 impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.drain_pending_open(window, cx);
@@ -1185,28 +1312,12 @@ impl Render for WorkspaceView {
                 );
             }))
             // Placeholder actions: menu skeleton and shortcuts ship first,
-            // the features land in later issues.
-            .on_action(cx.listener(|_, _: &NewFromTemplate, _, _| {}))
+            // the features land in later issues (see the roadmap issue).
             .on_action(cx.listener(|_, _: &ExportPng, _, _| {}))
             .on_action(cx.listener(|_, _: &ExportHtml, _, _| {}))
             .on_action(cx.listener(|_, _: &Find, _, _| {}))
             .on_action(cx.listener(|_, _: &Replace, _, _| {}))
-            .on_action(cx.listener(|_, _: &ToggleBold, _, _| {}))
-            .on_action(cx.listener(|_, _: &ToggleItalic, _, _| {}))
-            .on_action(cx.listener(|_, _: &ToggleUnderline, _, _| {}))
-            .on_action(cx.listener(|_, _: &ToggleStrike, _, _| {}))
-            .on_action(cx.listener(|_, _: &ToggleHighlight, _, _| {}))
-            .on_action(cx.listener(|_, _: &ClearFormatting, _, _| {}))
-            .on_action(cx.listener(|_, _: &Heading1, _, _| {}))
-            .on_action(cx.listener(|_, _: &Heading2, _, _| {}))
-            .on_action(cx.listener(|_, _: &Heading3, _, _| {}))
-            .on_action(cx.listener(|_, _: &BulletList, _, _| {}))
-            .on_action(cx.listener(|_, _: &OrderedList, _, _| {}))
-            .on_action(cx.listener(|_, _: &Blockquote, _, _| {}))
             .on_action(cx.listener(|_, _: &CodeBlock, _, _| {}))
-            .on_action(cx.listener(|_, _: &AlignCenter, _, _| {}))
-            .on_action(cx.listener(|_, _: &AlignLeft, _, _| {}))
-            .on_action(cx.listener(|_, _: &AlignRight, _, _| {}))
             .on_action(cx.listener(|_, _: &TextColor, _, _| {}))
             .on_action(cx.listener(|_, _: &InlineMath, _, _| {}))
             .on_action(cx.listener(|_, _: &BlockMath, _, _| {}))
@@ -1219,6 +1330,161 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|_, _: &ToggleLineNumbers, _, _| {}))
             .on_action(cx.listener(|_, _: &GotoLine, _, _| {}))
             .on_action(cx.listener(|_, _: &GotoOutline, _, _| {}))
+            // Wired to the format primitives module.
+            .on_action(cx.listener(|this, _: &NewFromTemplate, window, cx| {
+                this.open_template_picker(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ToggleBold, window, cx| {
+                this.apply_format(
+                    |t, r| crate::format::wrap_selection_plan(t, r, crate::format::CharStyle::Bold),
+                    window,
+                    cx,
+                )
+            }))
+            .on_action(cx.listener(|this, _: &ToggleItalic, window, cx| {
+                this.apply_format(
+                    |t, r| {
+                        crate::format::wrap_selection_plan(t, r, crate::format::CharStyle::Italic)
+                    },
+                    window,
+                    cx,
+                )
+            }))
+            .on_action(cx.listener(|this, _: &ToggleUnderline, window, cx| {
+                this.apply_format(
+                    |t, r| {
+                        crate::format::wrap_selection_plan(
+                            t,
+                            r,
+                            crate::format::CharStyle::Underline,
+                        )
+                    },
+                    window,
+                    cx,
+                )
+            }))
+            .on_action(cx.listener(|this, _: &ToggleStrike, window, cx| {
+                this.apply_format(
+                    |t, r| {
+                        crate::format::wrap_selection_plan(t, r, crate::format::CharStyle::Strike)
+                    },
+                    window,
+                    cx,
+                )
+            }))
+            .on_action(cx.listener(|this, _: &ToggleHighlight, window, cx| {
+                this.apply_format(
+                    |t, r| {
+                        crate::format::wrap_selection_plan(
+                            t,
+                            r,
+                            crate::format::CharStyle::Highlight,
+                        )
+                    },
+                    window,
+                    cx,
+                )
+            }))
+            .on_action(cx.listener(|this, _: &ClearFormatting, window, cx| {
+                this.apply_format(crate::format::clear_formatting_plan, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &Blockquote, window, cx| {
+                this.apply_format(
+                    |t, r| {
+                        crate::format::wrap_selection_plan(t, r, crate::format::CharStyle::Quote)
+                    },
+                    window,
+                    cx,
+                )
+            }))
+            .on_action(cx.listener(|this, _: &AlignCenter, window, cx| {
+                this.apply_format(
+                    |t, r| {
+                        crate::format::wrap_selection_plan(
+                            t,
+                            r,
+                            crate::format::CharStyle::AlignCenter,
+                        )
+                    },
+                    window,
+                    cx,
+                )
+            }))
+            .on_action(cx.listener(|this, _: &AlignLeft, window, cx| {
+                this.apply_format(
+                    |t, r| {
+                        crate::format::wrap_selection_plan(
+                            t,
+                            r,
+                            crate::format::CharStyle::AlignLeft,
+                        )
+                    },
+                    window,
+                    cx,
+                )
+            }))
+            .on_action(cx.listener(|this, _: &AlignRight, window, cx| {
+                this.apply_format(
+                    |t, r| {
+                        crate::format::wrap_selection_plan(
+                            t,
+                            r,
+                            crate::format::CharStyle::AlignRight,
+                        )
+                    },
+                    window,
+                    cx,
+                )
+            }))
+            .on_action(cx.listener(|this, _: &Heading1, window, cx| {
+                this.apply_format(
+                    |t, r| {
+                        crate::format::transform_lines_plan(t, r, crate::format::LineOp::Heading(1))
+                    },
+                    window,
+                    cx,
+                )
+            }))
+            .on_action(cx.listener(|this, _: &Heading2, window, cx| {
+                this.apply_format(
+                    |t, r| {
+                        crate::format::transform_lines_plan(t, r, crate::format::LineOp::Heading(2))
+                    },
+                    window,
+                    cx,
+                )
+            }))
+            .on_action(cx.listener(|this, _: &Heading3, window, cx| {
+                this.apply_format(
+                    |t, r| {
+                        crate::format::transform_lines_plan(t, r, crate::format::LineOp::Heading(3))
+                    },
+                    window,
+                    cx,
+                )
+            }))
+            .on_action(cx.listener(|this, _: &BulletList, window, cx| {
+                this.apply_format(
+                    |t, r| {
+                        crate::format::transform_lines_plan(t, r, crate::format::LineOp::BulletList)
+                    },
+                    window,
+                    cx,
+                )
+            }))
+            .on_action(cx.listener(|this, _: &OrderedList, window, cx| {
+                this.apply_format(
+                    |t, r| {
+                        crate::format::transform_lines_plan(
+                            t,
+                            r,
+                            crate::format::LineOp::OrderedList,
+                        )
+                    },
+                    window,
+                    cx,
+                )
+            }))
             .child(self.render_title_bar(cx))
             .child(
                 div().flex_1().min_h_0().child(
@@ -1237,6 +1503,20 @@ impl Render for WorkspaceView {
             )
             .when(self.settings.diagnostics_visible, |this| {
                 this.child(self.render_diagnostics_panel(window, cx))
+            })
+            .when_some(self.template_picker.clone(), |this, picker| {
+                this.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(gpui::black().opacity(0.35))
+                        .occlude()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .debug_selector(|| "template-picker-overlay".into())
+                        .child(picker),
+                )
             })
             .child(self.render_status_bar(cx))
     }

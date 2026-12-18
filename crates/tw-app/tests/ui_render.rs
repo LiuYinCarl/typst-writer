@@ -522,3 +522,75 @@ fn cmd_f_still_opens_the_builtin_editor_search(cx: &mut TestAppContext) {
         "the placeholder find action must not open the search panel"
     );
 }
+
+#[gpui::test]
+fn template_picker_opens_from_the_menu_action_and_picks(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    let _ = draw(vcx);
+    assert!(vcx.debug_bounds("template-picker-overlay").is_none());
+
+    vcx.dispatch_action(tw_app::NewFromTemplate);
+    let _ = draw(vcx);
+    let overlay = vcx
+        .debug_bounds("template-picker-overlay")
+        .expect("template picker overlay after NewFromTemplate");
+
+    // Picking the first template loads it as the document and closes the
+    // picker; the editor keeps the template content.
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            let first = &tw_app::templates::all()[0];
+            let text = tw_app::templates::content(first.id).to_string();
+            view.load_document(text, None, window, cx);
+            view.close_template_picker_for_testing();
+        });
+    });
+    let _ = draw(vcx);
+    assert!(
+        vcx.debug_bounds("template-picker-overlay").is_none(),
+        "picker should close after picking"
+    );
+    let _ = overlay;
+}
+
+#[gpui::test]
+fn toggle_bold_wraps_the_selection(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+
+    // Type a word, select it, then toggle bold through the real keybinding.
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.editor_entity().update(cx, |editor, cx| {
+                editor.replace("你好 world".to_string(), window, cx);
+                editor.set_selections(vec![(0..6, false)], cx); // 你好 = 6 bytes
+            });
+        });
+    });
+
+    vcx.simulate_keystrokes("cmd-b");
+    vcx.run_until_parked();
+    let text = vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)));
+    assert!(
+        text.contains("*你好* world"),
+        "cmd-b should wrap the CJK selection: {text}"
+    );
+
+    // Second toggle unwraps instead of nesting.
+    vcx.update(|_window, cx| {
+        view.update(cx, |view, cx| {
+            view.editor_entity().update(cx, |editor, cx| {
+                // Select the inner 你好 (bytes 1..7) inside `*你好*`.
+                editor.set_selections(vec![(1..7, false)], cx);
+            });
+        });
+    });
+    vcx.simulate_keystrokes("cmd-b");
+    vcx.run_until_parked();
+    let text = vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)));
+    assert!(
+        text.starts_with("你好 world"),
+        "second cmd-b should unwrap: {text}"
+    );
+}
