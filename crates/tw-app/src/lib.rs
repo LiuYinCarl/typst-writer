@@ -29,12 +29,19 @@ const MIN_WINDOW_SIZE: gpui::Size<Pixels> = size::<Pixels>(px(760.0), px(520.0))
 actions!(
     typst_writer,
     [
+        // App and file menu.
         Quit,
         New,
         Open,
         Save,
         SaveAs,
         ExportPdf,
+        // Placeholder: template gallery (later issue).
+        NewFromTemplate,
+        // Placeholder: alternate export formats (later issue).
+        ExportPng,
+        ExportHtml,
+        // View and preview commands.
         TogglePreviewSide,
         ToggleSymbols,
         ToggleDiagnostics,
@@ -42,8 +49,64 @@ actions!(
         ZoomIn,
         ZoomOut,
         ZoomReset,
+        // Placeholder: live preview and line-number toggles (later issue).
+        ToggleLivePreview,
+        ToggleLineNumbers,
+        // Appearance (real: see `apply_theme_preference`).
+        SetThemeSystem,
+        SetThemeLight,
+        SetThemeDark,
+        // Placeholder: editor find/replace UI (later issue). While the
+        // editor has focus its built-in search keeps owning cmd-f.
+        Find,
+        Replace,
+        // Placeholder: character formatting (later issue).
+        ToggleBold,
+        ToggleItalic,
+        ToggleUnderline,
+        ToggleStrike,
+        ToggleHighlight,
+        ClearFormatting,
+        // Placeholder: paragraph structure (later issue).
+        Heading1,
+        Heading2,
+        Heading3,
+        BulletList,
+        OrderedList,
+        Blockquote,
+        CodeBlock,
+        AlignCenter,
+        AlignLeft,
+        AlignRight,
+        // Placeholder: text color (later issue).
+        TextColor,
+        // Placeholder: insert commands (later issue).
+        InlineMath,
+        BlockMath,
+        InsertTable,
+        InsertImage,
+        InsertLink,
+        InsertOutline,
+        InsertHorizontalRule,
+        // Placeholder: navigation (later issue).
+        GotoLine,
+        GotoOutline,
+        // Help menu.
+        OpenTypstDocs,
+        About,
     ]
 );
+
+/// Apply an appearance preference to the global theme. Every window,
+/// including ones opened afterwards, picks up the change.
+pub fn apply_theme_preference(preference: settings::ThemeModeSetting, cx: &mut App) {
+    use gpui_component::theme::{Theme, ThemeMode};
+    match preference {
+        settings::ThemeModeSetting::System => Theme::sync_system_appearance(None, cx),
+        settings::ThemeModeSetting::Light => Theme::change(ThemeMode::Light, None, cx),
+        settings::ThemeModeSetting::Dark => Theme::change(ThemeMode::Dark, None, cx),
+    }
+}
 
 /// Register the Typst tree-sitter grammar and its queries so the editor
 /// highlights `.typ` sources.
@@ -72,9 +135,17 @@ macro_rules! bindings {
 /// workspace because they are window commands: each one must work whether
 /// the editor, a toolbar control or nothing at all has focus.
 pub fn key_bindings() -> Vec<KeyBinding> {
+    // Note on precedence: in the gpui keymap an unscoped binding outranks
+    // every context-scoped one, so global entries here shadow editor-only
+    // keys. The editing commands below reuse the very action types the
+    // editor binds (gpui-base input), so shadowing them changes nothing;
+    // keys the editor binds to other actions (cmd-f search, ctrl-k
+    // kill-to-line-end) are scoped to the workspace instead -- see the
+    // scoped entries at the end.
     #[cfg(target_os = "macos")]
-    let keys = bindings!(
+    let mut keys = bindings!(
         "cmd-n" => New,
+        "cmd-shift-n" => NewFromTemplate,
         "cmd-o" => Open,
         "cmd-s" => Save,
         "cmd-shift-s" => SaveAs,
@@ -88,10 +159,24 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         "cmd-shift-=" => ZoomIn,
         "cmd--" => ZoomOut,
         "cmd-0" => ZoomReset,
+        "alt-cmd-f" => Replace,
+        "cmd-b" => ToggleBold,
+        "cmd-i" => ToggleItalic,
+        "cmd-u" => ToggleUnderline,
+        "cmd-alt-1" => Heading1,
+        "cmd-alt-2" => Heading2,
+        "cmd-alt-3" => Heading3,
+        "cmd-z" => gpui_base::input::Undo,
+        "cmd-shift-z" => gpui_base::input::Redo,
+        "cmd-x" => gpui_base::input::Cut,
+        "cmd-c" => gpui_base::input::Copy,
+        "cmd-v" => gpui_base::input::Paste,
+        "cmd-a" => gpui_base::input::SelectAll,
     );
     #[cfg(not(target_os = "macos"))]
-    let keys = bindings!(
+    let mut keys = bindings!(
         "ctrl-n" => New,
+        "ctrl-shift-n" => NewFromTemplate,
         "ctrl-o" => Open,
         "ctrl-s" => Save,
         "ctrl-shift-s" => SaveAs,
@@ -104,42 +189,187 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         "ctrl-shift-=" => ZoomIn,
         "ctrl--" => ZoomOut,
         "ctrl-0" => ZoomReset,
+        "ctrl-alt-f" => Replace,
+        "ctrl-b" => ToggleBold,
+        "ctrl-i" => ToggleItalic,
+        "ctrl-u" => ToggleUnderline,
+        "ctrl-alt-1" => Heading1,
+        "ctrl-alt-2" => Heading2,
+        "ctrl-alt-3" => Heading3,
+        "ctrl-z" => gpui_base::input::Undo,
+        "ctrl-shift-z" => gpui_base::input::Redo,
+        "ctrl-x" => gpui_base::input::Cut,
+        "ctrl-c" => gpui_base::input::Copy,
+        "ctrl-v" => gpui_base::input::Paste,
+        "ctrl-a" => gpui_base::input::SelectAll,
     );
+    // Scoped to the workspace so the editor's own context bindings keep
+    // winning while an input has focus; the workspace context sits on the
+    // workspace root element.
+    let find_keystroke = if cfg!(target_os = "macos") {
+        "cmd-f"
+    } else {
+        "ctrl-f"
+    };
+    let link_keystroke = if cfg!(target_os = "macos") {
+        "cmd-k"
+    } else {
+        "ctrl-k"
+    };
+    keys.push(KeyBinding::new(find_keystroke, Find, Some("Workspace")));
+    keys.push(KeyBinding::new(
+        link_keystroke,
+        InsertLink,
+        Some("Workspace"),
+    ));
     keys
 }
 
+/// The complete top-level menu bar. Items whose features are not implemented
+/// yet are bound to placeholder actions so the skeleton and shortcuts are
+/// stable while later issues fill them in.
 pub fn app_menus() -> Vec<Menu> {
     vec![
         Menu {
             name: "typst-writer".into(),
             disabled: false,
             items: vec![
+                // The standard English title lets the system localize it.
+                MenuItem::action("Quit", Quit),
+            ],
+        },
+        Menu {
+            name: "文件".into(),
+            disabled: false,
+            items: vec![
                 MenuItem::action("新建", New),
+                MenuItem::action("新建自模板…", NewFromTemplate),
                 MenuItem::action("打开…", Open),
                 MenuItem::separator(),
                 MenuItem::action("存储", Save),
                 MenuItem::action("存储为…", SaveAs),
                 MenuItem::separator(),
                 MenuItem::action("导出 PDF…", ExportPdf),
-                MenuItem::separator(),
-                // The standard English title lets the system localize it.
-                MenuItem::action("Quit", Quit),
+                MenuItem::action("导出 PNG…", ExportPng),
+                MenuItem::action("导出 HTML…", ExportHtml),
             ],
         },
         Menu {
-            name: "显示".into(),
+            name: "编辑".into(),
+            disabled: false,
+            // Undo/redo/clipboard/select reuse the editor's own action
+            // types, so menu and keystrokes stay on one channel. They
+            // require the editor to hold focus; otherwise they are no-ops.
+            items: vec![
+                MenuItem::action("撤销", gpui_base::input::Undo),
+                MenuItem::action("重做", gpui_base::input::Redo),
+                MenuItem::separator(),
+                MenuItem::action("剪切", gpui_base::input::Cut),
+                MenuItem::action("拷贝", gpui_base::input::Copy),
+                MenuItem::action("粘贴", gpui_base::input::Paste),
+                MenuItem::separator(),
+                MenuItem::action("全选", gpui_base::input::SelectAll),
+                MenuItem::separator(),
+                MenuItem::action("查找…", Find),
+                MenuItem::action("替换…", Replace),
+            ],
+        },
+        Menu {
+            name: "格式".into(),
+            disabled: false,
+            items: vec![
+                MenuItem::submenu(Menu {
+                    name: "字符样式".into(),
+                    disabled: false,
+                    items: vec![
+                        MenuItem::action("粗体", ToggleBold),
+                        MenuItem::action("斜体", ToggleItalic),
+                        MenuItem::action("下划线", ToggleUnderline),
+                        MenuItem::action("删除线", ToggleStrike),
+                        MenuItem::action("高亮", ToggleHighlight),
+                        MenuItem::separator(),
+                        MenuItem::action("清除格式", ClearFormatting),
+                    ],
+                }),
+                MenuItem::submenu(Menu {
+                    name: "段落结构".into(),
+                    disabled: false,
+                    items: vec![
+                        MenuItem::action("标题 1", Heading1),
+                        MenuItem::action("标题 2", Heading2),
+                        MenuItem::action("标题 3", Heading3),
+                        MenuItem::separator(),
+                        MenuItem::action("无序列表", BulletList),
+                        MenuItem::action("有序列表", OrderedList),
+                        MenuItem::action("引用块", Blockquote),
+                        MenuItem::action("代码块", CodeBlock),
+                        MenuItem::separator(),
+                        MenuItem::action("居中", AlignCenter),
+                        MenuItem::action("左对齐", AlignLeft),
+                        MenuItem::action("右对齐", AlignRight),
+                    ],
+                }),
+                MenuItem::action("文字颜色…", TextColor),
+            ],
+        },
+        Menu {
+            name: "插入".into(),
+            disabled: false,
+            items: vec![
+                MenuItem::action("行内公式", InlineMath),
+                MenuItem::action("独立公式", BlockMath),
+                MenuItem::separator(),
+                MenuItem::action("表格…", InsertTable),
+                MenuItem::action("图片…", InsertImage),
+                MenuItem::action("链接…", InsertLink),
+                MenuItem::separator(),
+                MenuItem::action("大纲", InsertOutline),
+                MenuItem::action("分隔线", InsertHorizontalRule),
+            ],
+        },
+        Menu {
+            name: "视图".into(),
             disabled: false,
             items: vec![
                 MenuItem::action("切换预览位置", TogglePreviewSide),
                 MenuItem::separator(),
                 MenuItem::action("符号面板", ToggleSymbols),
                 MenuItem::action("诊断面板", ToggleDiagnostics),
-                MenuItem::separator(),
                 MenuItem::action("重新编译", RefreshPreview),
+                MenuItem::separator(),
+                MenuItem::submenu(Menu {
+                    name: "外观".into(),
+                    disabled: false,
+                    items: vec![
+                        MenuItem::action("跟随系统", SetThemeSystem),
+                        MenuItem::action("浅色", SetThemeLight),
+                        MenuItem::action("深色", SetThemeDark),
+                    ],
+                }),
+                MenuItem::separator(),
+                MenuItem::action("实时预览", ToggleLivePreview),
+                MenuItem::action("行号", ToggleLineNumbers),
                 MenuItem::separator(),
                 MenuItem::action("放大", ZoomIn),
                 MenuItem::action("缩小", ZoomOut),
                 MenuItem::action("实际大小", ZoomReset),
+            ],
+        },
+        Menu {
+            name: "前往".into(),
+            disabled: false,
+            items: vec![
+                MenuItem::action("跳转到行…", GotoLine),
+                MenuItem::action("大纲…", GotoOutline),
+            ],
+        },
+        Menu {
+            name: "帮助".into(),
+            disabled: false,
+            items: vec![
+                MenuItem::action("Typst 文档", OpenTypstDocs),
+                MenuItem::separator(),
+                MenuItem::action("关于 typst-writer", About),
             ],
         },
     ]
@@ -175,14 +405,23 @@ pub fn run(on_started: impl FnOnce(&mut App) + 'static) {
             // Follow the system light/dark appearance; `TW_THEME=dark|light`
             // overrides it for screenshots and theme debugging.
             gpui_component::theme::Theme::sync_system_appearance(None, cx);
-            match std::env::var("TW_THEME").as_deref() {
-                Ok("dark") => {
+            let env_theme = std::env::var("TW_THEME").ok();
+            match env_theme.as_deref() {
+                Some("dark") => {
                     gpui_component::theme::Theme::change(gpui_component::ThemeMode::Dark, None, cx)
                 }
-                Ok("light") => {
+                Some("light") => {
                     gpui_component::theme::Theme::change(gpui_component::ThemeMode::Light, None, cx)
                 }
                 _ => {}
+            }
+            // Without an env override, restore the appearance the user picked
+            // in the view menu (the workspace persists it into settings).
+            if env_theme.is_none() {
+                let preference = settings::settings_path()
+                    .map(|path| settings::load(&path).theme_mode)
+                    .unwrap_or_default();
+                apply_theme_preference(preference, cx);
             }
             register_typst_language(cx);
 
@@ -227,6 +466,46 @@ mod tests {
             .collect()
     }
 
+    /// Every action exposed anywhere in the menu tree, submenus included.
+    fn menu_action_ids(menus: &[Menu]) -> std::collections::HashSet<std::any::TypeId> {
+        fn walk<'a>(
+            items: impl IntoIterator<Item = &'a MenuItem>,
+            ids: &mut std::collections::HashSet<std::any::TypeId>,
+        ) {
+            for item in items {
+                match item {
+                    MenuItem::Action { action, .. } => {
+                        ids.insert(action.type_id());
+                    }
+                    MenuItem::Submenu(menu) => walk(&menu.items, ids),
+                    _ => {}
+                }
+            }
+        }
+        let mut ids = std::collections::HashSet::new();
+        walk(menus.iter().flat_map(|menu| &menu.items), &mut ids);
+        ids
+    }
+
+    /// Every label in the menu tree, submenus included.
+    fn menu_labels(menus: &[Menu]) -> Vec<String> {
+        fn walk<'a>(items: impl IntoIterator<Item = &'a MenuItem>, labels: &mut Vec<String>) {
+            for item in items {
+                match item {
+                    MenuItem::Action { name, .. } => labels.push(name.to_string()),
+                    MenuItem::Submenu(menu) => {
+                        labels.push(menu.name.to_string());
+                        walk(&menu.items, labels);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut labels = Vec::new();
+        walk(menus.iter().flat_map(|menu| &menu.items), &mut labels);
+        labels
+    }
+
     #[test]
     fn every_action_has_a_menu_entry_and_a_shortcut() {
         let shortcuts = bindings();
@@ -237,14 +516,7 @@ mod tests {
                 acc
             });
 
-        let menu_actions = app_menus()
-            .into_iter()
-            .flat_map(|menu| menu.items)
-            .filter_map(|item| match item {
-                MenuItem::Action { action, .. } => Some(action.type_id()),
-                _ => None,
-            })
-            .collect::<std::collections::HashSet<_>>();
+        let menu_actions = menu_action_ids(&app_menus());
 
         for (id, keys) in &shortcuts {
             assert!(
@@ -270,29 +542,115 @@ mod tests {
     }
 
     #[test]
-    fn menus_are_titled_and_list_the_document_commands() {
+    fn menus_cover_the_top_level_skeleton() {
         let menus = app_menus();
-        assert_eq!(menus.len(), 2);
-        assert_eq!(menus[0].name, "typst-writer");
-        assert!(!menus[0].disabled);
-        let labels: Vec<_> = menus
-            .iter()
-            .flat_map(|menu| &menu.items)
-            .filter_map(|item| match item {
-                MenuItem::Action { name, .. } => Some(name.to_string()),
-                _ => None,
-            })
-            .collect();
+        let names: Vec<_> = menus.iter().map(|menu| menu.name.to_string()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "typst-writer",
+                "文件",
+                "编辑",
+                "格式",
+                "插入",
+                "视图",
+                "前往",
+                "帮助",
+            ]
+        );
+        let labels = menu_labels(&menus);
         for expected in [
             "新建",
+            "新建自模板…",
             "打开…",
             "存储",
+            "存储为…",
             "导出 PDF…",
+            "导出 PNG…",
+            "导出 HTML…",
+            "撤销",
+            "重做",
+            "剪切",
+            "拷贝",
+            "粘贴",
+            "全选",
+            "查找…",
+            "替换…",
+            "字符样式",
+            "粗体",
+            "斜体",
+            "下划线",
+            "删除线",
+            "高亮",
+            "清除格式",
+            "段落结构",
+            "标题 1",
+            "标题 2",
+            "标题 3",
+            "无序列表",
+            "有序列表",
+            "引用块",
+            "代码块",
+            "居中",
+            "左对齐",
+            "右对齐",
+            "文字颜色…",
+            "行内公式",
+            "独立公式",
+            "表格…",
+            "图片…",
+            "链接…",
+            "大纲",
+            "分隔线",
             "切换预览位置",
             "符号面板",
             "诊断面板",
+            "重新编译",
+            "外观",
+            "跟随系统",
+            "浅色",
+            "深色",
+            "实时预览",
+            "行号",
+            "放大",
+            "缩小",
+            "实际大小",
+            "跳转到行…",
+            "大纲…",
+            "Typst 文档",
+            "关于 typst-writer",
+            "Quit",
         ] {
             assert!(labels.iter().any(|label| label == expected), "{expected}");
+        }
+    }
+
+    #[test]
+    fn edit_menu_reuses_the_editor_action_types() {
+        // Menu and editor keystrokes must share one channel: the items bind
+        // the very types gpui-base's input registered.
+        let edit = app_menus()
+            .into_iter()
+            .find(|menu| menu.name == "编辑")
+            .expect("edit menu");
+        let mut ids = std::collections::HashSet::new();
+        for item in &edit.items {
+            if let MenuItem::Action { action, .. } = item {
+                ids.insert(action.type_id());
+            }
+        }
+        for expected in [
+            std::any::TypeId::of::<gpui_base::input::Undo>(),
+            std::any::TypeId::of::<gpui_base::input::Redo>(),
+            std::any::TypeId::of::<gpui_base::input::Cut>(),
+            std::any::TypeId::of::<gpui_base::input::Copy>(),
+            std::any::TypeId::of::<gpui_base::input::Paste>(),
+            std::any::TypeId::of::<gpui_base::input::SelectAll>(),
+        ] {
+            assert!(
+                ids.contains(&expected),
+                "missing editor action {expected:?}"
+            );
         }
     }
 
