@@ -2,11 +2,10 @@
 //! from [`crate::templates`], usable with the keyboard (up/down/enter/escape)
 //! or the mouse.
 //!
-//! Integration pending (owned by the main session, not this branch): open the
-//! picker from the "File > New from Template" menu entry with its Shift+Cmd+N
-//! shortcut, hand the picked source to `workspace.load_document`, and close on
-//! the cancel callback. The menu branch is restructuring `lib.rs`, so wiring
-//! here would collide; nothing references this view yet.
+//! The workspace mounts it through the "File > New from Template" menu entry
+//! (Shift+Cmd+N), feeds pre-rendered page thumbnails via
+//! [`TemplatePicker::with_thumbnails`], and closes it from the pick/cancel
+//! callbacks by loading the picked source into the editor.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -88,9 +87,8 @@ pub struct TemplatePicker {
     selected: usize,
     mounted: bool,
     /// Pre-rendered first-page previews keyed by template id. Rows without an
-    /// entry show a neutral placeholder box.
-    // TODO: fill this via `templates::render_thumbnail` on a background task
-    // when the menu integration lands; nothing populates it yet.
+    /// entry show a neutral placeholder box; the workspace fills this map on
+    /// a background task right after mounting the dialog.
     thumbnails: HashMap<&'static str, Arc<gpui::RenderImage>>,
     on_pick: Box<PickCallback>,
     on_cancel: Option<Box<CancelCallback>>,

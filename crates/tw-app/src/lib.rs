@@ -484,8 +484,6 @@ pub fn run(on_started: impl FnOnce(&mut App) + 'static) {
         .with_assets(assets::Assets)
         .run(|cx: &mut App| {
             gpui_component::init(cx);
-            // Follow the system light/dark appearance so every gpui-component
-            // control (editor included) paints with one consistent palette.
             // Follow the system light/dark appearance; `TW_THEME=dark|light`
             // overrides it for screenshots and theme debugging.
             gpui_component::theme::Theme::sync_system_appearance(None, cx);

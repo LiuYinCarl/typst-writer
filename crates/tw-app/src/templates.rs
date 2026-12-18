@@ -5,10 +5,9 @@
 //! picking an entry yields the full source via [`content`], which the caller
 //! loads into the editor.
 //!
-//! Integration pending (owned by the main session, not this branch): the
-//! "File > New from Template" menu entry with its Shift+Cmd+N shortcut, and
-//! the hand-off into `workspace.load_document` once a template is picked.
-//! The menu branch is restructuring `lib.rs`, so wiring here would collide.
+//! Wired into the app through the "File > New from Template" menu entry
+//! (Shift+Cmd+N): picking an entry hands the source to
+//! `workspace.load_document`.
 
 use std::sync::Arc;
 use std::time::Duration;

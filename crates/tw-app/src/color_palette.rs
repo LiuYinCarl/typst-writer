@@ -406,6 +406,7 @@ impl Render for ColorPaletteOverlay {
         div()
             .id("color-palette-dialog-overlay")
             .size_full()
+            .bg(hsla(0.0, 0.0, 0.0, 0.32))
             .flex()
             .items_center()
             .justify_center()
