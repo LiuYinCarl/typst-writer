@@ -14,7 +14,7 @@ use gpui::{
     Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::input::{Editor, EditorState, InputEvent, InputState};
-use gpui_component::{ActiveTheme, h_resizable, resizable_panel, v_flex};
+use gpui_component::{ActiveTheme, WindowExt as _, h_resizable, resizable_panel, v_flex};
 use tw_editor_core::DocumentBuffer;
 use tw_symbols::SymbolCatalog;
 use tw_typst_engine::{Engine, EngineError, EngineEvent, Severity};
@@ -25,8 +25,13 @@ use crate::diagnostics_panel::DiagEntry;
 use crate::settings::{self, PreviewSide, Settings};
 use crate::title_bar::document_title;
 use crate::{
-    ExportPdf, New, Open, RefreshPreview, Save, SaveAs, ToggleDiagnostics, TogglePreviewSide,
-    ToggleSymbols, ZoomIn, ZoomOut, ZoomReset,
+    About, AlignCenter, AlignLeft, AlignRight, BlockMath, Blockquote, BulletList, ClearFormatting,
+    CodeBlock, ExportHtml, ExportPdf, ExportPng, Find, GotoLine, GotoOutline, Heading1, Heading2,
+    Heading3, InlineMath, InsertHorizontalRule, InsertImage, InsertLink, InsertOutline,
+    InsertTable, New, NewFromTemplate, Open, OpenTypstDocs, OrderedList, RefreshPreview, Replace,
+    Save, SaveAs, SetThemeDark, SetThemeLight, SetThemeSystem, TextColor, ToggleBold,
+    ToggleDiagnostics, ToggleHighlight, ToggleItalic, ToggleLineNumbers, ToggleLivePreview,
+    TogglePreviewSide, ToggleStrike, ToggleSymbols, ToggleUnderline, ZoomIn, ZoomOut, ZoomReset,
 };
 
 /// Document shown for a new/empty workspace.
@@ -958,6 +963,12 @@ impl WorkspaceView {
         (self.settings.editor_zoom, self.settings.zoom)
     }
 
+    /// Whether the editor's built-in search panel is showing, exposed for
+    /// UI verification of the find shortcut channel.
+    pub fn editor_search_active(&self, cx: &App) -> bool {
+        self.editor.read(cx).search_session().is_active()
+    }
+
     /// Step or reset one pane's zoom. A `delta` of zero restores 100%.
     pub(crate) fn adjust_zoom(&mut self, target: ZoomTarget, delta: f32, cx: &mut Context<Self>) {
         let next = |current| {
@@ -1002,6 +1013,22 @@ impl WorkspaceView {
         self.settings.diagnostics_visible = !self.settings.diagnostics_visible;
         self.save_settings();
         cx.notify();
+    }
+
+    /// Appearance preference shown in the view menu, exposed for UI
+    /// verification.
+    pub fn theme_mode(&self) -> settings::ThemeModeSetting {
+        self.settings.theme_mode
+    }
+
+    /// Switch the appearance and persist the choice.
+    pub fn set_theme_mode(&mut self, mode: settings::ThemeModeSetting, cx: &mut Context<Self>) {
+        if self.settings.theme_mode != mode {
+            crate::apply_theme_preference(mode, cx);
+            self.settings.theme_mode = mode;
+            self.save_settings();
+            cx.notify();
+        }
     }
 
     fn render_editor_pane(
@@ -1103,6 +1130,10 @@ impl Render for WorkspaceView {
         };
 
         v_flex()
+            // Key context for the workspace-scoped key bindings (find,
+            // insert link): scoped entries rank below the editor's own
+            // context, so its cmd-f / ctrl-k keep working while typing.
+            .key_context("Workspace")
             .size_full()
             .text_color(theme.foreground)
             .on_action(cx.listener(|this, _: &New, window, cx| {
@@ -1133,6 +1164,61 @@ impl Render for WorkspaceView {
             .on_action(
                 cx.listener(|this, _: &ZoomReset, window, cx| this.zoom_focused(None, window, cx)),
             )
+            // Appearance: real implementations backed by settings persistence.
+            .on_action(cx.listener(|this, _: &SetThemeSystem, _, cx| {
+                this.set_theme_mode(settings::ThemeModeSetting::System, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SetThemeLight, _, cx| {
+                this.set_theme_mode(settings::ThemeModeSetting::Light, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SetThemeDark, _, cx| {
+                this.set_theme_mode(settings::ThemeModeSetting::Dark, cx)
+            }))
+            .on_action(cx.listener(|_, _: &OpenTypstDocs, _, _| open_typst_docs()))
+            .on_action(cx.listener(|_, _: &About, window, cx| {
+                window.push_notification(
+                    gpui_component::notification::Notification::info(format!(
+                        "typst-writer {}",
+                        env!("CARGO_PKG_VERSION")
+                    )),
+                    cx,
+                );
+            }))
+            // Placeholder actions: menu skeleton and shortcuts ship first,
+            // the features land in later issues.
+            .on_action(cx.listener(|_, _: &NewFromTemplate, _, _| {}))
+            .on_action(cx.listener(|_, _: &ExportPng, _, _| {}))
+            .on_action(cx.listener(|_, _: &ExportHtml, _, _| {}))
+            .on_action(cx.listener(|_, _: &Find, _, _| {}))
+            .on_action(cx.listener(|_, _: &Replace, _, _| {}))
+            .on_action(cx.listener(|_, _: &ToggleBold, _, _| {}))
+            .on_action(cx.listener(|_, _: &ToggleItalic, _, _| {}))
+            .on_action(cx.listener(|_, _: &ToggleUnderline, _, _| {}))
+            .on_action(cx.listener(|_, _: &ToggleStrike, _, _| {}))
+            .on_action(cx.listener(|_, _: &ToggleHighlight, _, _| {}))
+            .on_action(cx.listener(|_, _: &ClearFormatting, _, _| {}))
+            .on_action(cx.listener(|_, _: &Heading1, _, _| {}))
+            .on_action(cx.listener(|_, _: &Heading2, _, _| {}))
+            .on_action(cx.listener(|_, _: &Heading3, _, _| {}))
+            .on_action(cx.listener(|_, _: &BulletList, _, _| {}))
+            .on_action(cx.listener(|_, _: &OrderedList, _, _| {}))
+            .on_action(cx.listener(|_, _: &Blockquote, _, _| {}))
+            .on_action(cx.listener(|_, _: &CodeBlock, _, _| {}))
+            .on_action(cx.listener(|_, _: &AlignCenter, _, _| {}))
+            .on_action(cx.listener(|_, _: &AlignLeft, _, _| {}))
+            .on_action(cx.listener(|_, _: &AlignRight, _, _| {}))
+            .on_action(cx.listener(|_, _: &TextColor, _, _| {}))
+            .on_action(cx.listener(|_, _: &InlineMath, _, _| {}))
+            .on_action(cx.listener(|_, _: &BlockMath, _, _| {}))
+            .on_action(cx.listener(|_, _: &InsertTable, _, _| {}))
+            .on_action(cx.listener(|_, _: &InsertImage, _, _| {}))
+            .on_action(cx.listener(|_, _: &InsertLink, _, _| {}))
+            .on_action(cx.listener(|_, _: &InsertOutline, _, _| {}))
+            .on_action(cx.listener(|_, _: &InsertHorizontalRule, _, _| {}))
+            .on_action(cx.listener(|_, _: &ToggleLivePreview, _, _| {}))
+            .on_action(cx.listener(|_, _: &ToggleLineNumbers, _, _| {}))
+            .on_action(cx.listener(|_, _: &GotoLine, _, _| {}))
+            .on_action(cx.listener(|_, _: &GotoOutline, _, _| {}))
             .child(self.render_title_bar(cx))
             .child(
                 div().flex_1().min_h_0().child(
@@ -1163,6 +1249,27 @@ pub fn window_title(document: String, dirty: bool) -> String {
         format!("{document} — 已编辑")
     } else {
         document
+    }
+}
+
+/// Location of the Typst manual, opened by the help menu.
+pub const TYPST_DOCS_URL: &str = "https://typst.app/docs";
+
+/// Open the Typst manual with the platform's URL handler. Deliberately
+/// dependency-free: the system `open`/`xdg-open`/`explorer` tools do the work.
+fn open_typst_docs() {
+    #[cfg(target_os = "macos")]
+    let program = "open";
+    #[cfg(target_os = "windows")]
+    let program = "explorer";
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let program = "xdg-open";
+
+    if let Err(error) = std::process::Command::new(program)
+        .arg(TYPST_DOCS_URL)
+        .spawn()
+    {
+        log::warn!("tw-app: failed to open {TYPST_DOCS_URL} via {program}: {error}");
     }
 }
 

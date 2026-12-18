@@ -423,3 +423,102 @@ fn window_shortcuts_open_and_export_without_panicking(cx: &mut TestAppContext) {
     assert!(vcx.debug_bounds("preview-pane").is_some());
     assert!(vcx.debug_bounds("editor-pane").is_some());
 }
+
+#[gpui::test]
+fn menu_actions_dispatch_without_panicking(cx: &mut TestAppContext) {
+    use tw_app::{
+        AlignCenter, CodeBlock, ExportHtml, ExportPng, Find, GotoLine, Heading1, InlineMath,
+        InsertLink, NewFromTemplate, Replace, SetThemeDark, SetThemeLight, SetThemeSystem,
+        TextColor, ToggleBold, ToggleLineNumbers, ToggleLivePreview,
+    };
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    let _ = draw(vcx);
+
+    // Placeholder actions resolve to empty handlers today; dispatching the
+    // menu commands must neither panic nor disturb the layout.
+    vcx.dispatch_action(NewFromTemplate);
+    vcx.dispatch_action(ExportPng);
+    vcx.dispatch_action(ExportHtml);
+    vcx.dispatch_action(Find);
+    vcx.dispatch_action(Replace);
+    vcx.dispatch_action(ToggleBold);
+    vcx.dispatch_action(Heading1);
+    vcx.dispatch_action(CodeBlock);
+    vcx.dispatch_action(AlignCenter);
+    vcx.dispatch_action(TextColor);
+    vcx.dispatch_action(InlineMath);
+    vcx.dispatch_action(InsertLink);
+    vcx.dispatch_action(ToggleLivePreview);
+    vcx.dispatch_action(ToggleLineNumbers);
+    vcx.dispatch_action(GotoLine);
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+
+    // Appearance commands are real: the preference flips and persists in
+    // the workspace settings (tests run without touching real storage).
+    vcx.dispatch_action(SetThemeDark);
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.theme_mode())),
+        tw_app::settings::ThemeModeSetting::Dark
+    );
+    vcx.dispatch_action(SetThemeLight);
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.theme_mode())),
+        tw_app::settings::ThemeModeSetting::Light
+    );
+    vcx.dispatch_action(SetThemeSystem);
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.theme_mode())),
+        tw_app::settings::ThemeModeSetting::System
+    );
+
+    // The edit menu dispatches the editor's own action types; the editor
+    // has focus, so they are handled by the editor itself.
+    vcx.dispatch_action(gpui_base::input::Undo);
+    vcx.dispatch_action(gpui_base::input::SelectAll);
+    vcx.run_until_parked();
+
+    assert!(vcx.debug_bounds("preview-pane").is_some());
+    assert!(vcx.debug_bounds("editor-pane").is_some());
+}
+
+#[gpui::test]
+fn cmd_f_still_opens_the_builtin_editor_search(cx: &mut TestAppContext) {
+    use tw_app::Find;
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    let _ = draw(vcx);
+    assert!(
+        !vcx.update(|_, cx| view.read_with(cx, |view, _| view.editor_search_active(cx))),
+        "search starts closed"
+    );
+
+    // The editor holds focus, so its context-scoped search binding must
+    // win over the workspace-scoped find placeholder (deeper context takes
+    // precedence in the keymap).
+    vcx.simulate_keystrokes("cmd-f");
+    vcx.run_until_parked();
+    assert!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.editor_search_active(cx))),
+        "cmd-f with the editor focused opens the built-in search"
+    );
+
+    // Outside the editor the placeholder answers instead: blur the editor
+    // and the workspace handler resolves the action without a search panel.
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert!(
+        !vcx.update(|_, cx| view.read_with(cx, |view, _| view.editor_search_active(cx))),
+        "escape closes the built-in search"
+    );
+    vcx.dispatch_action(Find);
+    vcx.run_until_parked();
+    assert!(
+        !vcx.update(|_, cx| view.read_with(cx, |view, _| view.editor_search_active(cx))),
+        "the placeholder find action must not open the search panel"
+    );
+}

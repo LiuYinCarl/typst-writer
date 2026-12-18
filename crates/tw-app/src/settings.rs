@@ -20,6 +20,18 @@ pub enum PreviewSide {
     Left,
 }
 
+/// Which appearance the interface follows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThemeModeSetting {
+    /// Track the system light/dark appearance.
+    #[default]
+    System,
+    /// Always use the light palette.
+    Light,
+    /// Always use the dark palette.
+    Dark,
+}
+
 /// User settings persisted across runs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -32,6 +44,8 @@ pub struct Settings {
     pub editor_zoom: f32,
     /// Whether the symbol drawer is open over the source editor.
     pub symbols_visible: bool,
+    /// Appearance selected in the view menu.
+    pub theme_mode: ThemeModeSetting,
 }
 
 impl Default for Settings {
@@ -42,6 +56,7 @@ impl Default for Settings {
             zoom: 1.0,
             editor_zoom: 1.0,
             symbols_visible: false,
+            theme_mode: ThemeModeSetting::System,
         }
     }
 }
@@ -110,6 +125,7 @@ mod tests {
         assert_eq!(s.zoom, 1.0);
         assert_eq!(s.editor_zoom, 1.0);
         assert!(!s.symbols_visible);
+        assert_eq!(s.theme_mode, ThemeModeSetting::System);
     }
 
     #[test]
@@ -122,6 +138,7 @@ mod tests {
             zoom: 1.5,
             editor_zoom: 1.2,
             symbols_visible: true,
+            theme_mode: ThemeModeSetting::Dark,
         };
         save(&path, &s).unwrap();
         let loaded = load(&path);
@@ -192,6 +209,8 @@ mod tests {
         assert_eq!(loaded.zoom, 1.5);
         assert_eq!(loaded.editor_zoom, 1.0);
         assert!(!loaded.symbols_visible);
+        // Files written before the field existed follow the system.
+        assert_eq!(loaded.theme_mode, ThemeModeSetting::System);
     }
 
     #[test]
