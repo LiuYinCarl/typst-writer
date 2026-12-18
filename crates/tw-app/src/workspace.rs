@@ -1048,6 +1048,16 @@ impl WorkspaceView {
         .detach();
     }
 
+    /// Export the document as a standalone HTML file. HTML export is gated
+    /// upstream (see `export::html_export_supported`), so this currently
+    /// only reports the limitation; the real path lands with engine support.
+    pub fn handle_export_html(&mut self, cx: &mut Context<Self>) {
+        if !export::html_export_supported() {
+            self.compile_status = CompileStatus::Failed("HTML 导出暂未支持".to_string());
+            cx.notify();
+        }
+    }
+
     /// Apply a text transform (from `crate::format`) to the editor's primary
     /// selection as one undoable step, then keep the returned range selected.
     fn apply_format(
@@ -1599,7 +1609,7 @@ impl Render for WorkspaceView {
             .on_action(
                 cx.listener(|this, _: &ExportPng, window, cx| this.handle_export_png(window, cx)),
             )
-            .on_action(cx.listener(|_, _: &ExportHtml, _, _| {}))
+            .on_action(cx.listener(|this, _: &ExportHtml, _, cx| this.handle_export_html(cx)))
             .on_action(cx.listener(|_, _: &Find, _, _| {}))
             .on_action(cx.listener(|_, _: &Replace, _, _| {}))
             .on_action(cx.listener(|_, _: &InlineMath, _, _| {}))
