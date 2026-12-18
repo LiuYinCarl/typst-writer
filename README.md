@@ -11,11 +11,14 @@ macOS 优先的原生 Typst 编辑器：GPUI（Zed 同款 UI 框架）驱动的�
 
 ## 下载安装
 
-前往 [Releases](https://github.com/LiuYinCarl/typst-writer/releases) 下载
-`typst-writer-*-aarch64-apple-darwin.tar.gz`，解压后把 `Typst-writer.app`
-拖入 `/Applications`（构建未公证，首次打开前先
-`xattr -dr com.apple.quarantine Typst-writer.app`）。
-每次代码合入 `main` 都会自动发布一个新版本，见 AGENTS.md「发布纪律」。
+前往 [Releases](https://github.com/LiuYinCarl/typst-writer/releases)，每次代码
+合入 `main` 都会自动发布一个新版本（见 AGENTS.md「发布纪律」），提供三平台产物：
+
+| 平台 | 产物 | 说明 |
+|---|---|---|
+| macOS（Apple Silicon） | `typst-writer-*-aarch64-apple-darwin.tar.gz` | 内含 `Typst-writer.app`；未公证，首次打开前 `xattr -dr com.apple.quarantine /Applications/Typst-writer.app` |
+| Linux（x86_64） | `typst-writer-*-linux-x86_64.tar.gz` | X11/Wayland 双后端；运行时依赖 libwayland/libxkbcommon/libfreetype/libfontconfig |
+| Windows（x86_64） | `typst-writer-*-windows-x86_64.zip` | 解压后运行 `typst-writer.exe` |
 
 ## 特性（当前实现）
 

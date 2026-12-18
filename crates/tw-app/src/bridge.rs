@@ -84,7 +84,8 @@ fn lsp_range(start: Utf16Pos, end: Utf16Pos) -> lsp_types::Range {
     }
 }
 
-/// Default application data directory (macOS-first, with a Unix fallback).
+/// Default application data directory (macOS-first, with Windows and Unix
+/// fallbacks).
 ///
 /// Tests and experimental runs set `TW_APP_DATA_DIR` to redirect settings and
 /// symbol-usage storage away from the user's real directory.
@@ -97,6 +98,10 @@ pub fn app_data_dir() -> Option<PathBuf> {
 pub fn app_data_dir_with(override_dir: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
     if let Some(dir) = override_dir {
         return Some(PathBuf::from(dir));
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        return Some(PathBuf::from(appdata).join("typst-writer"));
     }
     let home = std::env::var_os("HOME")?;
     let mut path = PathBuf::from(home);

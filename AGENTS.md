@@ -7,7 +7,10 @@ AI 代理与贡献者的开发说明。事实与命令以本文件为准。
 1. **语言与最低版本**：Rust，edition 2024，MSRV 1.92（由 typst 0.15 决定；本地工具链 1.100）。
 2. **依赖管理器**：cargo（workspace，`crates/*` 多 crate 布局）。
 3. **许可证**：Apache-2.0（默认选择，如需闭源商用可改，修改时同步 Cargo.toml `license` 字段）。
-4. **CI 平台与目标平台**：GitHub Actions，runner `macos-15`（macOS 是 GPUI 一级平台，也是本项目首发平台；Linux CI 待 gpui Linux 支持稳定后加入）。
+4. **CI 平台与目标平台**：GitHub Actions。门禁（lint/test/coverage/deny）在 `macos-15`
+   上执行（macOS 是 GPUI 一级平台，也是本项目首发平台）；Release 流水线额外在
+   `ubuntu-24.04` 与 `windows-latest` 上构建，产出三平台二进制（见「发布纪律」）。
+   Linux/Windows 的单元测试门禁待 GPUI 支持稳定后加入，当前由发布构建覆盖编译正确性。
 5. **发布渠道**：GitHub Releases（公开仓库 LiuYinCarl/typst-writer），见下方「发布纪律」。
 
 ## 目录结构
@@ -69,13 +72,16 @@ scripts/coverage.sh 90             # 临时提高覆盖率阈值
 ## 发布纪律（重要）
 
 - **每次代码修改合入 `main` 后必须产出 release**：`.github/workflows/release.yml`
-  在 push 到 `main` 时自动执行门禁（fmt / clippy / test）→ release 构建 →
-  打包 `.app` 并发布 prerelease（tag `v<版本>-r<run 编号>`）。不手动绕过；
+  在 push 到 `main` 时自动执行门禁（fmt / clippy / test）→ 三平台矩阵构建 →
+  打包并发布 prerelease（tag `v<版本>-r<run 编号>`）。不手动绕过；
   这是本仓库的既定规则，新增贡献者与代理必须遵守。
+- **三平台产物**：macOS Apple Silicon（`Typst-writer.app`，ad-hoc 签名）、
+  Linux x86_64（tar.gz，X11/Wayland 双后端）、Windows x86_64（zip）。
+  Linux 构建需要 `pkg-config libwayland-dev libxkbcommon-dev
+  libfreetype6-dev libfontconfig-dev`；Windows 直接 MSVC 构建。
 - 稳定版发布：手动 push 纯 semver tag（`v0.1.0` 形式，无 `-r` 后缀），
   同一工作流以非 prerelease 发布。
-- 发布产物为 Apple Silicon 的 `.app` 打包（ad-hoc 签名，未公证，
-  安装说明模板在 `.github/release-body.md`）。
+- 构建未经公证；各平台安装说明模板在 `.github/release-body.md`。
 - CI（`.github/workflows/ci.yml`）与 Release 是两条独立流水线；
   Release 自带门禁，不依赖 CI 结果。
 
