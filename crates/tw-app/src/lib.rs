@@ -17,6 +17,8 @@ pub mod templates;
 pub mod title_bar;
 pub mod workspace;
 
+use std::path::{Path, PathBuf};
+
 use gpui::{
     App, AppContext as _, Bounds, KeyBinding, Menu, MenuItem, Pixels, TaskExt as _,
     TitlebarOptions, WindowBounds, WindowOptions, actions, point, px, size,
@@ -39,6 +41,8 @@ actions!(
         Open,
         Save,
         SaveAs,
+        RevealInFinder,
+        ClearRecentFiles,
         ExportPdf,
         // Placeholder: template gallery (later issue).
         NewFromTemplate,
@@ -103,6 +107,17 @@ actions!(
         About,
     ]
 );
+
+/// Opens one document from the「打开最近」submenu. Parameterized action
+/// because gpui menu items carry actions only -- there is no handler
+/// closure variant to attach per-item data to -- so each recent file gets
+/// its own action instance dispatched through the regular action pipeline.
+#[derive(Clone, Debug, PartialEq, gpui::Action)]
+#[action(namespace = typst_writer, no_json)]
+pub struct OpenRecent {
+    /// Absolute path of the document to open.
+    pub path: PathBuf,
+}
 
 /// Apply an appearance preference to the global theme. Every window,
 /// including ones opened afterwards, picks up the change.
@@ -232,10 +247,12 @@ pub fn key_bindings() -> Vec<KeyBinding> {
     keys
 }
 
-/// The complete top-level menu bar. Items whose features are not implemented
-/// yet are bound to placeholder actions so the skeleton and shortcuts are
-/// stable while later issues fill them in.
-pub fn app_menus() -> Vec<Menu> {
+/// The complete top-level menu bar, with the「打开最近」submenu built from
+/// `recent` (empty before the workspace loads its settings). Items whose
+/// features are not implemented yet are bound to placeholder actions so the
+/// skeleton and shortcuts are stable while later issues fill them in.
+pub fn app_menus(recent: &[PathBuf]) -> Vec<Menu> {
+    let reveal_label = reveal_menu_label();
     vec![
         Menu {
             name: "typst-writer".into(),
@@ -252,9 +269,11 @@ pub fn app_menus() -> Vec<Menu> {
                 MenuItem::action("新建", New),
                 MenuItem::action("新建自模板…", NewFromTemplate),
                 MenuItem::action("打开…", Open),
+                MenuItem::submenu(recent_files_menu(recent)),
                 MenuItem::separator(),
                 MenuItem::action("存储", Save),
                 MenuItem::action("存储为…", SaveAs),
+                MenuItem::action(reveal_label, RevealInFinder),
                 MenuItem::separator(),
                 MenuItem::action("导出 PDF…", ExportPdf),
                 MenuItem::action("导出 PNG…", ExportPng),
@@ -386,6 +405,60 @@ pub fn app_menus() -> Vec<Menu> {
     ]
 }
 
+/// Menu label for the reveal command. The file manager's name follows the
+/// platform, unlike the rest of the Chinese labels.
+pub fn reveal_menu_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "在 Finder 中显示"
+    } else if cfg!(target_os = "windows") {
+        "在资源管理器中显示"
+    } else {
+        "在文件管理器中显示"
+    }
+}
+
+/// The「打开最近」submenu: one item per recent document plus the trailing
+/// clear entry. The submenu stays visible with an empty list -- the clear
+/// entry is disabled then, the way platform Open Recent menus behave.
+fn recent_files_menu(recent: &[PathBuf]) -> Menu {
+    let current_dir = std::env::current_dir().ok();
+    let mut items: Vec<MenuItem> = recent
+        .iter()
+        .map(|path| {
+            MenuItem::action(
+                recent_item_label(path, current_dir.as_deref()),
+                OpenRecent { path: path.clone() },
+            )
+        })
+        .collect();
+    if !items.is_empty() {
+        items.push(MenuItem::separator());
+    }
+    items.push(MenuItem::action("清除最近列表", ClearRecentFiles).disabled(recent.is_empty()));
+    Menu {
+        name: "打开最近".into(),
+        disabled: false,
+        items,
+    }
+}
+
+/// Menu label for one recent file: the file name, suffixed with the
+/// abbreviated parent directory unless the document sits in the current
+/// directory (or it cannot be determined, in which case the suffix
+/// disambiguates).
+pub fn recent_item_label(path: &Path, current_dir: Option<&Path>) -> String {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    match path.parent() {
+        Some(parent) if Some(parent) != current_dir => {
+            format!("{name} — {}", title_bar::abbreviate_home(parent))
+        }
+        _ => name,
+    }
+}
+
 /// Options for the main window: the system title bar is hidden and the
 /// workspace paints its own, with the toolbar in it, the way a window with a
 /// full-size content view and a unified toolbar does.
@@ -437,7 +510,9 @@ pub fn run(on_started: impl FnOnce(&mut App) + 'static) {
             register_typst_language(cx);
 
             cx.bind_keys(key_bindings());
-            cx.set_menus(app_menus());
+            // The workspace refreshes this with the persisted recent list
+            // once its settings are loaded.
+            cx.set_menus(app_menus(&[]));
             cx.on_action(|_: &Quit, cx| cx.quit());
             on_started(cx);
 
@@ -527,7 +602,7 @@ mod tests {
                 acc
             });
 
-        let menu_actions = menu_action_ids(&app_menus());
+        let menu_actions = menu_action_ids(&app_menus(&[]));
 
         for (id, keys) in &shortcuts {
             assert!(
@@ -554,7 +629,7 @@ mod tests {
 
     #[test]
     fn menus_cover_the_top_level_skeleton() {
-        let menus = app_menus();
+        let menus = app_menus(&[]);
         let names: Vec<_> = menus.iter().map(|menu| menu.name.to_string()).collect();
         assert_eq!(
             names,
@@ -574,8 +649,11 @@ mod tests {
             "新建",
             "新建自模板…",
             "打开…",
+            "打开最近",
+            "清除最近列表",
             "存储",
             "存储为…",
+            reveal_menu_label(),
             "导出 PDF…",
             "导出 PNG…",
             "导出 HTML…",
@@ -639,10 +717,119 @@ mod tests {
     }
 
     #[test]
+    fn recent_files_shape_the_open_recent_submenu() {
+        let recents = vec![
+            PathBuf::from("/tmp/paper/main.typ"),
+            PathBuf::from("/tmp/笔记.typ"),
+        ];
+        let menus = app_menus(&recents);
+        let file_menu = menus
+            .iter()
+            .find(|menu| menu.name == "文件")
+            .expect("file menu");
+        let item = file_menu
+            .items
+            .iter()
+            .find(|item| matches!(item, MenuItem::Submenu(menu) if menu.name == "打开最近"))
+            .expect("打开最近 submenu");
+        let MenuItem::Submenu(submenu) = item else {
+            unreachable!("matched above");
+        };
+
+        // One action item per recent file, in order, each carrying its own
+        // parameterized action; then the trailing clear entry. Downcasting
+        // through `as_any` checks the payloads the items dispatch with.
+        let items: Vec<(String, Option<PathBuf>)> = submenu
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                MenuItem::Action { name, action, .. } => Some((
+                    name.to_string(),
+                    action
+                        .as_any()
+                        .downcast_ref::<OpenRecent>()
+                        .map(|open| open.path.clone()),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            items,
+            vec![
+                (
+                    "main.typ — /tmp/paper".to_string(),
+                    Some(PathBuf::from("/tmp/paper/main.typ"))
+                ),
+                (
+                    "笔记.typ — /tmp".to_string(),
+                    Some(PathBuf::from("/tmp/笔记.typ"))
+                ),
+                ("清除最近列表".to_string(), None),
+            ],
+            "newest first, path payloads intact, clear entry at the tail"
+        );
+
+        // The clear entry sits behind a separator at the tail.
+        assert!(matches!(
+            submenu.items[submenu.items.len() - 2],
+            MenuItem::Separator
+        ));
+    }
+
+    #[test]
+    fn empty_recent_list_keeps_the_submenu_with_a_disabled_clear_entry() {
+        let menus = app_menus(&[]);
+        let file_menu = menus
+            .iter()
+            .find(|menu| menu.name == "文件")
+            .expect("file menu");
+        let MenuItem::Submenu(submenu) = file_menu
+            .items
+            .iter()
+            .find(|item| matches!(item, MenuItem::Submenu(menu) if menu.name == "打开最近"))
+            .expect("打开最近 submenu")
+        else {
+            unreachable!("matched above");
+        };
+        assert_eq!(submenu.items.len(), 1, "only the clear entry remains");
+        assert!(
+            submenu.items[0].is_disabled(),
+            "clearing an empty list is disabled"
+        );
+    }
+
+    #[test]
+    fn recent_item_labels_name_the_file_and_disambiguate_the_folder() {
+        // Documents in the current directory need no suffix.
+        assert_eq!(
+            recent_item_label(
+                Path::new("/tmp/paper/main.typ"),
+                Some(Path::new("/tmp/paper"))
+            ),
+            "main.typ"
+        );
+        // Otherwise the parent directory is appended (unabbreviated here; the
+        // HOME abbreviation itself is covered by the title_bar tests).
+        assert_eq!(
+            recent_item_label(
+                Path::new("/tmp/paper/main.typ"),
+                Some(Path::new("/elsewhere"))
+            ),
+            "main.typ — /tmp/paper"
+        );
+        assert_eq!(
+            recent_item_label(Path::new("/tmp/paper/main.typ"), None),
+            "main.typ — /tmp/paper"
+        );
+        // Paths without a file name fall back to the full path.
+        assert_eq!(recent_item_label(Path::new("/"), None), "/");
+    }
+
+    #[test]
     fn edit_menu_reuses_the_editor_action_types() {
         // Menu and editor keystrokes must share one channel: the items bind
         // the very types gpui-base's input registered.
-        let edit = app_menus()
+        let edit = app_menus(&[])
             .into_iter()
             .find(|menu| menu.name == "编辑")
             .expect("edit menu");
