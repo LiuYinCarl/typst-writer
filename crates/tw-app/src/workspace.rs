@@ -2428,13 +2428,6 @@ impl Render for WorkspaceView {
             // outside the editor.
             .on_action(cx.listener(|this, _: &Find, _, cx| this.open_editor_search(false, cx)))
             .on_action(cx.listener(|this, _: &Replace, _, cx| this.open_editor_search(true, cx)))
-            .on_action(cx.listener(|_, _: &InlineMath, _, _| {}))
-            .on_action(cx.listener(|_, _: &BlockMath, _, _| {}))
-            .on_action(cx.listener(|_, _: &InsertTable, _, _| {}))
-            .on_action(cx.listener(|_, _: &InsertImage, _, _| {}))
-            .on_action(cx.listener(|_, _: &InsertLink, _, _| {}))
-            .on_action(cx.listener(|_, _: &InsertOutline, _, _| {}))
-            .on_action(cx.listener(|_, _: &InsertHorizontalRule, _, _| {}))
             // Insert menu: snippets go through the same one-step undoable
             // EditPlan channel as the format commands; the table and link
             // commands open their dialogs first.
