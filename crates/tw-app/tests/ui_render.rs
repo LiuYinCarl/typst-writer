@@ -436,7 +436,9 @@ fn menu_actions_dispatch_without_panicking(cx: &mut TestAppContext) {
     let _ = draw(vcx);
 
     // Placeholder actions resolve to empty handlers today; dispatching the
-    // menu commands must neither panic nor disturb the layout.
+    // menu commands must neither panic nor disturb the layout. The reveal
+    // and clear-recent commands are no-ops with no document and an empty
+    // list, and belong to the same contract.
     vcx.dispatch_action(NewFromTemplate);
     vcx.dispatch_action(ExportPng);
     vcx.dispatch_action(ExportHtml);
@@ -452,6 +454,8 @@ fn menu_actions_dispatch_without_panicking(cx: &mut TestAppContext) {
     vcx.dispatch_action(ToggleLivePreview);
     vcx.dispatch_action(ToggleLineNumbers);
     vcx.dispatch_action(GotoLine);
+    vcx.dispatch_action(tw_app::RevealInFinder);
+    vcx.dispatch_action(tw_app::ClearRecentFiles);
     vcx.run_until_parked();
     let _ = draw(vcx);
 
@@ -593,4 +597,157 @@ fn toggle_bold_wraps_the_selection(cx: &mut TestAppContext) {
         text.starts_with("你好 world"),
         "second cmd-b should unwrap: {text}"
     );
+}
+
+/// Open one document through the parameterized「打开最近」action.
+fn open_recent(vcx: &mut gpui::VisualTestContext, path: std::path::PathBuf) {
+    vcx.dispatch_action(tw_app::OpenRecent { path });
+    vcx.run_until_parked();
+}
+
+/// The workspace's recent list, read through the live entity.
+fn recent_list(
+    view: &gpui::Entity<WorkspaceView>,
+    vcx: &mut gpui::VisualTestContext,
+) -> Vec<std::path::PathBuf> {
+    vcx.update(|_, cx| view.read_with(cx, |view, _| view.recent_files().to_vec()))
+}
+
+/// The「打开最近」submenu as currently registered with the platform.
+fn recent_submenu(menus: &[gpui::OwnedMenu]) -> gpui::OwnedMenu {
+    let file_menu = menus
+        .iter()
+        .find(|menu| menu.name == "文件")
+        .expect("file menu");
+    match file_menu
+        .items
+        .iter()
+        .find(|item| matches!(item, gpui::OwnedMenuItem::Submenu(menu) if menu.name == "打开最近"))
+        .expect("打开最近 submenu")
+    {
+        gpui::OwnedMenuItem::Submenu(menu) => menu.clone(),
+        _ => unreachable!("matched above"),
+    }
+}
+
+#[gpui::test]
+fn recent_files_flow_from_menu_dispatch_to_clear(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let alpha = dir.path().join("alpha.typ");
+    let beta = dir.path().join("beta.typ");
+    std::fs::write(&alpha, "= alpha\n第一个\n").unwrap();
+    std::fs::write(&beta, "= beta\n第二个\n").unwrap();
+
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    let _ = draw(vcx);
+
+    // Reveal with no document and clearing an empty list are both no-ops.
+    vcx.dispatch_action(tw_app::RevealInFinder);
+    vcx.dispatch_action(tw_app::ClearRecentFiles);
+    vcx.run_until_parked();
+    assert!(
+        recent_list(&view, vcx).is_empty(),
+        "a fresh workspace records nothing"
+    );
+
+    // Opening through the action loads the document and records it (the
+    // test runs without settings storage, so nothing reaches disk).
+    open_recent(vcx, beta.clone());
+    let text = vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)));
+    assert!(text.contains("beta"), "beta should be loaded: {text}");
+    assert_eq!(recent_list(&view, vcx), vec![beta.clone()]);
+
+    open_recent(vcx, alpha.clone());
+    assert_eq!(recent_list(&view, vcx), vec![alpha.clone(), beta.clone()]);
+
+    // Re-opening moves the file back to the front instead of duplicating.
+    open_recent(vcx, beta.clone());
+    assert_eq!(recent_list(&view, vcx), vec![beta.clone(), alpha.clone()]);
+
+    // Every record refreshed the app menus: the live menu bar shows the
+    // latest order with one item per file plus the clear entry.
+    let menus = vcx.update(|_, cx| cx.get_menus().expect("app menus registered"));
+    let recent_menu = recent_submenu(&menus);
+    let action_names: Vec<String> = recent_menu
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            gpui::OwnedMenuItem::Action { name, .. } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        action_names.len() >= 3
+            && action_names[0].starts_with("beta.typ")
+            && action_names[1].starts_with("alpha.typ")
+            && action_names.last() == Some(&"清除最近列表".to_string()),
+        "menu should list recents newest first plus the clear entry: {action_names:?}"
+    );
+
+    // Clearing empties both the workspace list and the refreshed menus.
+    vcx.dispatch_action(tw_app::ClearRecentFiles);
+    vcx.run_until_parked();
+    assert!(recent_list(&view, vcx).is_empty(), "clear empties the list");
+    let menus = vcx.update(|_, cx| cx.get_menus().expect("app menus registered"));
+    let recent_menu = recent_submenu(&menus);
+    // Only the (disabled) clear entry remains; the per-file items are gone.
+    let remaining: Vec<String> = recent_menu
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            gpui::OwnedMenuItem::Action { name, .. } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        remaining,
+        vec!["清除最近列表"],
+        "only the clear entry remains after clearing"
+    );
+    assert!(
+        recent_menu
+            .items
+            .iter()
+            .any(|item| matches!(item, gpui::OwnedMenuItem::Action { disabled: true, .. })),
+        "the clear entry is disabled while the list is empty"
+    );
+
+    assert!(vcx.debug_bounds("preview-pane").is_some());
+}
+
+#[gpui::test]
+fn startup_prunes_missing_recent_files_and_persists(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let existing = dir.path().join("exists.typ");
+    std::fs::write(&existing, "= 保留\n").unwrap();
+    let stale = dir.path().join("prune-me-stale.typ");
+    let settings_path = dir.path().join("settings.json");
+    tw_app::settings::save(
+        &settings_path,
+        &tw_app::settings::Settings {
+            recent_files: vec![stale.clone(), existing.clone()],
+            ..tw_app::settings::Settings::default()
+        },
+    )
+    .unwrap();
+
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        tw_app::register_typst_language(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (view, vcx) = cx.add_window_view(|window, cx| {
+        WorkspaceView::with_storage(window, cx, None, Some(settings_path.clone()), None)
+    });
+    vcx.run_until_parked();
+
+    // The stale entry is gone from the in-memory list...
+    let recents = vcx.update(|_, cx| view.read_with(cx, |view, _| view.recent_files().to_vec()));
+    assert_eq!(recents, vec![existing.clone()]);
+    // ...and the pruned list was persisted back to disk.
+    let saved = std::fs::read_to_string(&settings_path).unwrap();
+    assert!(!saved.contains("prune-me-stale"), "{saved}");
+    assert!(saved.contains("exists.typ"), "{saved}");
 }

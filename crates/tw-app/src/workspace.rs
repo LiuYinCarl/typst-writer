@@ -27,12 +27,13 @@ use crate::settings::{self, PreviewSide, Settings};
 use crate::title_bar::document_title;
 use crate::{
     About, AlignCenter, AlignLeft, AlignRight, BlockMath, Blockquote, BulletList, ClearFormatting,
-    CodeBlock, ExportHtml, ExportPdf, ExportPng, Find, GotoLine, GotoOutline, Heading1, Heading2,
-    Heading3, InlineMath, InsertHorizontalRule, InsertImage, InsertLink, InsertOutline,
-    InsertTable, New, NewFromTemplate, Open, OpenTypstDocs, OrderedList, RefreshPreview, Replace,
-    Save, SaveAs, SetThemeDark, SetThemeLight, SetThemeSystem, TextColor, ToggleBold,
-    ToggleDiagnostics, ToggleHighlight, ToggleItalic, ToggleLineNumbers, ToggleLivePreview,
-    TogglePreviewSide, ToggleStrike, ToggleSymbols, ToggleUnderline, ZoomIn, ZoomOut, ZoomReset,
+    ClearRecentFiles, CodeBlock, ExportHtml, ExportPdf, ExportPng, Find, GotoLine, GotoOutline,
+    Heading1, Heading2, Heading3, InlineMath, InsertHorizontalRule, InsertImage, InsertLink,
+    InsertOutline, InsertTable, New, NewFromTemplate, Open, OpenRecent, OpenTypstDocs, OrderedList,
+    RefreshPreview, Replace, RevealInFinder, Save, SaveAs, SetThemeDark, SetThemeLight,
+    SetThemeSystem, TextColor, ToggleBold, ToggleDiagnostics, ToggleHighlight, ToggleItalic,
+    ToggleLineNumbers, ToggleLivePreview, TogglePreviewSide, ToggleStrike, ToggleSymbols,
+    ToggleUnderline, ZoomIn, ZoomOut, ZoomReset,
 };
 
 /// Document shown for a new/empty workspace.
@@ -303,6 +304,16 @@ impl WorkspaceView {
             pending_save_as: None,
             pending_pdf: None,
         };
+
+        // Prune stale recent entries once at startup. The disk is only
+        // touched when the loaded list was non-empty and pruning actually
+        // removed something, so a clean start never writes.
+        if !this.settings.recent_files.is_empty() {
+            if this.settings.prune_recent_files() {
+                this.save_settings();
+            }
+            this.refresh_recent_menus(cx);
+        }
 
         // Open the document passed on the command line, if any. Note
         // `set_value` suppresses change events, so the engine, stats and
@@ -671,6 +682,25 @@ impl WorkspaceView {
         }
     }
 
+    /// Record `path` at the front of the recent list, persist it, and
+    /// rebuild the app menus so the「打开最近」submenu shows the new order.
+    fn record_recent_file(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.settings.push_recent_file(path);
+        self.save_settings();
+        self.refresh_recent_menus(cx);
+    }
+
+    /// Rebuild the app menus from the current recent list. `Context` derefs
+    /// to `App`, which owns the platform menu bar.
+    fn refresh_recent_menus(&mut self, cx: &mut Context<Self>) {
+        cx.set_menus(crate::app_menus(&self.settings.recent_files));
+    }
+
+    /// Recent document list, exposed for UI verification.
+    pub fn recent_files(&self) -> &[PathBuf] {
+        &self.settings.recent_files
+    }
+
     pub fn save_usage(&mut self) {
         if let Some(path) = self.usage_path.clone() {
             if let Some(parent) = path.parent()
@@ -792,7 +822,52 @@ impl WorkspaceView {
             cx.notify();
             return;
         };
-        self.load_document(text, Some(path), window, cx);
+        self.load_document(text, Some(path.clone()), window, cx);
+        self.record_recent_file(&path, cx);
+    }
+
+    /// [`Self::open_path`] for the「打开最近」submenu: the parameterized
+    /// `OpenRecent` action lands here, and opening moves the file back to
+    /// the front of the recent list.
+    pub(crate) fn open_recent(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_path(path, window, cx);
+    }
+
+    /// Reveal the current document in the platform file manager. Untitled
+    /// documents have no file to reveal and do nothing.
+    fn reveal_current_document(&self) {
+        let Some(path) = self.file_path.as_deref() else {
+            return;
+        };
+        #[cfg(target_os = "macos")]
+        let mut command = {
+            let mut command = std::process::Command::new("open");
+            command.arg("-R").arg(path);
+            command
+        };
+        #[cfg(target_os = "windows")]
+        let mut command = {
+            let mut command = std::process::Command::new("explorer");
+            command.arg(format!("/select,{}", path.display()));
+            command
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let mut command = {
+            let mut command = std::process::Command::new("xdg-open");
+            command.arg(path.parent().unwrap_or(path));
+            command
+        };
+        if let Err(error) = command.spawn() {
+            log::warn!(
+                "tw-app: failed to reveal {} in the file manager: {error}",
+                path.display()
+            );
+        }
     }
 
     fn write_to_path(&mut self, path: PathBuf, _window: &mut Window, cx: &mut Context<Self>) {
@@ -801,9 +876,10 @@ impl WorkspaceView {
         let path_changed = self.file_path.as_deref() != Some(path.as_path());
         match std::fs::write(&path, &text) {
             Ok(()) => {
-                self.file_path = Some(path);
+                self.file_path = Some(path.clone());
                 self.saved_digest = Some(digest(&text));
                 self.dirty = false;
+                self.record_recent_file(&path, cx);
                 if path_changed {
                     let uri = document_uri(self.file_path.as_deref());
                     self.engine
@@ -1267,6 +1343,16 @@ impl Render for WorkspaceView {
                 this.load_document(String::new(), None, window, cx);
             }))
             .on_action(cx.listener(|this, _: &Open, _, cx| this.handle_open(cx)))
+            .on_action(cx.listener(|this, action: &OpenRecent, window, cx| {
+                this.open_recent(action.path.clone(), window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ClearRecentFiles, _, cx| {
+                this.settings.recent_files.clear();
+                this.save_settings();
+                this.refresh_recent_menus(cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &RevealInFinder, _, _| this.reveal_current_document()))
             .on_action(cx.listener(|this, _: &Save, window, cx| this.handle_save(window, cx)))
             .on_action(cx.listener(|this, _: &SaveAs, window, cx| this.handle_save_as(window, cx)))
             .on_action(cx.listener(|this, _: &ExportPdf, _, cx| this.handle_export_pdf(cx)))

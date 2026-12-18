@@ -10,6 +10,8 @@ pub const MIN_ZOOM: f32 = 0.25;
 pub const MAX_ZOOM: f32 = 4.0;
 /// Increment applied by the pane zoom controls.
 pub const ZOOM_STEP: f32 = 0.1;
+/// Entries kept in the file menu's「打开最近」list.
+pub const MAX_RECENT_FILES: usize = 10;
 
 /// Which side the preview pane occupies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,6 +48,8 @@ pub struct Settings {
     pub symbols_visible: bool,
     /// Appearance selected in the view menu.
     pub theme_mode: ThemeModeSetting,
+    /// Recently opened documents, most recent first.
+    pub recent_files: Vec<PathBuf>,
 }
 
 impl Default for Settings {
@@ -57,6 +61,7 @@ impl Default for Settings {
             editor_zoom: 1.0,
             symbols_visible: false,
             theme_mode: ThemeModeSetting::System,
+            recent_files: Vec::new(),
         }
     }
 }
@@ -67,6 +72,24 @@ impl Settings {
         self.zoom = clamped_zoom(self.zoom);
         self.editor_zoom = clamped_zoom(self.editor_zoom);
         self
+    }
+
+    /// Move `path` to the front of the recent list, dropping any older
+    /// duplicate first. The path is stored absolute and the list is kept
+    /// at [`MAX_RECENT_FILES`] entries.
+    pub fn push_recent_file(&mut self, path: &Path) {
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        self.recent_files.retain(|recent| recent != &path);
+        self.recent_files.insert(0, path);
+        self.recent_files.truncate(MAX_RECENT_FILES);
+    }
+
+    /// Drop recent entries whose files no longer exist on disk. Returns
+    /// whether anything was removed, so callers persist only real changes.
+    pub fn prune_recent_files(&mut self) -> bool {
+        let before = self.recent_files.len();
+        self.recent_files.retain(|path| path.exists());
+        self.recent_files.len() != before
     }
 }
 
@@ -126,6 +149,7 @@ mod tests {
         assert_eq!(s.editor_zoom, 1.0);
         assert!(!s.symbols_visible);
         assert_eq!(s.theme_mode, ThemeModeSetting::System);
+        assert!(s.recent_files.is_empty());
     }
 
     #[test]
@@ -139,6 +163,10 @@ mod tests {
             editor_zoom: 1.2,
             symbols_visible: true,
             theme_mode: ThemeModeSetting::Dark,
+            recent_files: vec![
+                PathBuf::from("/tmp/paper/main.typ"),
+                PathBuf::from("/tmp/笔记.typ"),
+            ],
         };
         save(&path, &s).unwrap();
         let loaded = load(&path);
@@ -211,6 +239,56 @@ mod tests {
         assert!(!loaded.symbols_visible);
         // Files written before the field existed follow the system.
         assert_eq!(loaded.theme_mode, ThemeModeSetting::System);
+        // Settings written before the recent list existed load empty.
+        assert!(loaded.recent_files.is_empty());
+    }
+
+    #[test]
+    fn push_recent_file_dedupes_and_moves_to_front() {
+        let mut s = Settings::default();
+        s.push_recent_file(Path::new("/tmp/a.typ"));
+        s.push_recent_file(Path::new("/tmp/b.typ"));
+        s.push_recent_file(Path::new("/tmp/a.typ"));
+        assert_eq!(
+            s.recent_files,
+            vec![PathBuf::from("/tmp/a.typ"), PathBuf::from("/tmp/b.typ"),]
+        );
+        // A relative path is stored absolute, so the same file dedupes.
+        let cwd = std::env::current_dir().unwrap();
+        let relative = cwd.join("relative.typ");
+        s.push_recent_file(Path::new("relative.typ"));
+        assert!(s.recent_files.contains(&relative));
+        let count = s.recent_files.iter().filter(|p| **p == relative).count();
+        assert_eq!(count, 1, "relative and absolute spellings dedupe");
+    }
+
+    #[test]
+    fn push_recent_file_caps_the_list() {
+        let mut s = Settings::default();
+        for i in 0..(MAX_RECENT_FILES + 5) {
+            s.push_recent_file(Path::new(&format!("/tmp/doc-{i}.typ")));
+        }
+        assert_eq!(s.recent_files.len(), MAX_RECENT_FILES);
+        // The newest entry survives; the oldest ones fell off the end.
+        assert_eq!(
+            s.recent_files[0],
+            PathBuf::from(format!("/tmp/doc-{}.typ", MAX_RECENT_FILES + 4))
+        );
+    }
+
+    #[test]
+    fn prune_recent_files_drops_missing_entries() {
+        let dir = tempdir().unwrap();
+        let kept = dir.path().join("kept.typ");
+        std::fs::write(&kept, "= x\n").unwrap();
+        let mut s = Settings {
+            recent_files: vec![PathBuf::from("/nonexistent/gone.typ"), kept.clone()],
+            ..Settings::default()
+        };
+        assert!(s.prune_recent_files());
+        assert_eq!(s.recent_files, vec![kept]);
+        // Nothing to remove: the second call reports no change.
+        assert!(!s.prune_recent_files());
     }
 
     #[test]
