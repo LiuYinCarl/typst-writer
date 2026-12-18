@@ -1,10 +1,5 @@
+# 依赖升级是本仓库的手动纪律（见 AGENTS.md「版本锁定纪律」与 `make deps-update`）：
+# typst/gpui 家族精确锁定、跨版本升级需整体评估，因此关闭 Dependabot
+# 的自动版本升级 PR。安全公告（Dependabot alerts）不受影响。
 version: 2
-updates:
-  - package-ecosystem: cargo
-    directory: /
-    schedule:
-      interval: weekly
-  - package-ecosystem: github-actions
-    directory: /
-    schedule:
-      interval: weekly
+updates: []
