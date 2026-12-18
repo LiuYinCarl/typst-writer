@@ -1,10 +1,21 @@
 # typst-writer
 
+[![CI](https://github.com/LiuYinCarl/typst-writer/actions/workflows/ci.yml/badge.svg)](https://github.com/LiuYinCarl/typst-writer/actions/workflows/ci.yml)
+[![Release](https://github.com/LiuYinCarl/typst-writer/actions/workflows/release.yml/badge.svg)](https://github.com/LiuYinCarl/typst-writer/releases)
+
 macOS 优先的原生 Typst 编辑器：GPUI（Zed 同款 UI 框架）驱动的分栏写作界面，
 进程内实时预览、tinymist 语言智能、数学符号面板。
 
 > 状态：M1 可运行骨架完成。设计依据见 [RESEARCH.md](RESEARCH.md)，
 > 开发约定见 [AGENTS.md](AGENTS.md)。
+
+## 下载安装
+
+前往 [Releases](https://github.com/LiuYinCarl/typst-writer/releases) 下载
+`typst-writer-*-aarch64-apple-darwin.tar.gz`，解压后把 `Typst-writer.app`
+拖入 `/Applications`（构建未公证，首次打开前先
+`xattr -dr com.apple.quarantine Typst-writer.app`）。
+每次代码合入 `main` 都会自动发布一个新版本，见 AGENTS.md「发布纪律」。
 
 ## 特性（当前实现）
 

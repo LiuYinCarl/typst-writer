@@ -1,0 +1,86 @@
+# Release pipeline: every change landing on main must produce a release
+# (AGENTS.md "发布纪律"). Pushes to main build, test and publish a dated
+# prerelease (v<version>-r<run-number>); pushing a plain semver tag vX.Y.Z
+# publishes a stable release instead.
+
+name: Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    name: gate + build + publish
+    runs-on: macos-15
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b
+        with:
+          persist-credentials: false
+      # Swatinem/rust-cache v2.9.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+
+      - name: gate (fmt + clippy + test)
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace
+
+      - name: resolve version and tag
+        id: meta
+        run: |
+          VERSION="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            PRERELEASE="false"
+          else
+            TAG="v${VERSION}-r${GITHUB_RUN_NUMBER}"
+            PRERELEASE="true"
+          fi
+          {
+            echo "version=${VERSION}"
+            echo "tag=${TAG}"
+            echo "prerelease=${PRERELEASE}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: build (release)
+        run: cargo build --release -p tw-app
+
+      - name: package (.app bundle + tarball)
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          APP="typst-writer-${TAG}-aarch64-apple-darwin"
+          mkdir -p "pack/${APP}/Typst-writer.app/Contents/MacOS"
+          cp target/release/typst-writer "pack/${APP}/Typst-writer.app/Contents/MacOS/"
+          sed -e "s/@VERSION@/${VERSION}/" -e "s/@TAG@/${TAG}/" \
+            .github/app-Info.plist > "pack/${APP}/Typst-writer.app/Contents/Info.plist"
+          codesign --force -s - "pack/${APP}/Typst-writer.app"
+          cp README.md LICENSE "pack/${APP}/"
+          tar -czf "${APP}.tar.gz" -C pack "${APP}"
+          echo "ASSET=${APP}.tar.gz" >> "$GITHUB_ENV"
+
+      - name: publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+          NOTES: ${{ github.workspace }}/.github/release-body.md
+        run: |
+          FLAG=""
+          if [[ "$PRERELEASE" == "true" ]]; then FLAG="--prerelease"; fi
+          gh release create "$TAG" "$ASSET" \
+            --target "$GITHUB_SHA" \
+            $FLAG \
+            --title "$TAG" \
+            --notes-file "$NOTES"

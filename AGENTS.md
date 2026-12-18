@@ -8,7 +8,7 @@ AI 代理与贡献者的开发说明。事实与命令以本文件为准。
 2. **依赖管理器**：cargo（workspace，`crates/*` 多 crate 布局）。
 3. **许可证**：Apache-2.0（默认选择，如需闭源商用可改，修改时同步 Cargo.toml `license` 字段）。
 4. **CI 平台与目标平台**：GitHub Actions，runner `macos-15`（macOS 是 GPUI 一级平台，也是本项目首发平台；Linux CI 待 gpui Linux 支持稳定后加入）。
-5. **发布渠道**：暂定本地开发 / GitHub Release（未定，首次发布前确认）。
+5. **发布渠道**：GitHub Releases（公开仓库 LiuYinCarl/typst-writer），见下方「发布纪律」。
 
 ## 目录结构
 
@@ -65,6 +65,19 @@ scripts/coverage.sh 90             # 临时提高覆盖率阈值
   同一 World 实例并发编译。
 - 预览渲染管线：typst compile -> typst-render(Pixmap RGBA) -> GPUI RenderImage，页级缓存。
 - 数学符号插入优先直接插入 Unicode 字符（typst 数学模式原生支持），名称形式作为备选。
+
+## 发布纪律（重要）
+
+- **每次代码修改合入 `main` 后必须产出 release**：`.github/workflows/release.yml`
+  在 push 到 `main` 时自动执行门禁（fmt / clippy / test）→ release 构建 →
+  打包 `.app` 并发布 prerelease（tag `v<版本>-r<run 编号>`）。不手动绕过；
+  这是本仓库的既定规则，新增贡献者与代理必须遵守。
+- 稳定版发布：手动 push 纯 semver tag（`v0.1.0` 形式，无 `-r` 后缀），
+  同一工作流以非 prerelease 发布。
+- 发布产物为 Apple Silicon 的 `.app` 打包（ad-hoc 签名，未公证，
+  安装说明模板在 `.github/release-body.md`）。
+- CI（`.github/workflows/ci.yml`）与 Release 是两条独立流水线；
+  Release 自带门禁，不依赖 CI 结果。
 
 ## 代码与提交约定
 
