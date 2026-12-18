@@ -1445,9 +1445,6 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|_, _: &Find, _, _| {}))
             .on_action(cx.listener(|_, _: &Replace, _, _| {}))
             .on_action(cx.listener(|_, _: &CodeBlock, _, _| {}))
-            .on_action(
-                cx.listener(|this, _: &TextColor, window, cx| this.open_color_palette(window, cx)),
-            )
             .on_action(cx.listener(|_, _: &InlineMath, _, _| {}))
             .on_action(cx.listener(|_, _: &BlockMath, _, _| {}))
             .on_action(cx.listener(|_, _: &InsertTable, _, _| {}))
@@ -1459,10 +1456,13 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|_, _: &ToggleLineNumbers, _, _| {}))
             .on_action(cx.listener(|_, _: &GotoLine, _, _| {}))
             .on_action(cx.listener(|_, _: &GotoOutline, _, _| {}))
-            // Wired to the format primitives module.
+            // Wired to the format primitives module and overlay pickers.
             .on_action(cx.listener(|this, _: &NewFromTemplate, window, cx| {
                 this.open_template_picker(window, cx)
             }))
+            .on_action(
+                cx.listener(|this, _: &TextColor, window, cx| this.open_color_palette(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &ToggleBold, window, cx| {
                 this.apply_format(
                     |t, r| crate::format::wrap_selection_plan(t, r, crate::format::CharStyle::Bold),
