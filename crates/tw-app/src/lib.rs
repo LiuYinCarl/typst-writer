@@ -10,6 +10,8 @@ pub mod providers;
 pub mod settings;
 pub mod status_bar;
 pub mod symbols_panel;
+pub mod template_dialog;
+pub mod templates;
 pub mod title_bar;
 pub mod workspace;
 
