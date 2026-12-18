@@ -7,6 +7,8 @@ pub mod color_palette;
 pub mod controls;
 pub mod diagnostics_panel;
 pub mod format;
+pub mod goto_dialog;
+pub mod outline;
 pub mod preview;
 pub mod providers;
 pub mod settings;
@@ -104,9 +106,12 @@ actions!(
         InsertLink,
         InsertOutline,
         InsertHorizontalRule,
-        // Placeholder: navigation (later issue).
+        // Real: navigation (see workspace.rs).
         GotoLine,
         GotoOutline,
+        // Real: cursor history (see workspace.rs).
+        CursorBack,
+        CursorForward,
         // Help menu.
         OpenTypstDocs,
         About,
@@ -193,6 +198,9 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         "cmd-alt-1" => Heading1,
         "cmd-alt-2" => Heading2,
         "cmd-alt-3" => Heading3,
+        "cmd-l" => GotoLine,
+        "cmd-[" => CursorBack,
+        "cmd-]" => CursorForward,
         "cmd-z" => gpui_base::input::Undo,
         "cmd-shift-z" => gpui_base::input::Redo,
         "cmd-x" => gpui_base::input::Cut,
@@ -223,6 +231,9 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         "ctrl-alt-1" => Heading1,
         "ctrl-alt-2" => Heading2,
         "ctrl-alt-3" => Heading3,
+        "ctrl-l" => GotoLine,
+        "ctrl-[" => CursorBack,
+        "ctrl-]" => CursorForward,
         "ctrl-z" => gpui_base::input::Undo,
         "ctrl-shift-z" => gpui_base::input::Redo,
         "ctrl-x" => gpui_base::input::Cut,
@@ -399,6 +410,9 @@ pub fn app_menus(settings: &Settings) -> Vec<Menu> {
             items: vec![
                 MenuItem::action("跳转到行…", GotoLine),
                 MenuItem::action("大纲…", GotoOutline),
+                MenuItem::separator(),
+                MenuItem::action("后退", CursorBack),
+                MenuItem::action("前进", CursorForward),
             ],
         },
         Menu {
