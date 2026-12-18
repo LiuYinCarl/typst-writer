@@ -30,4 +30,7 @@ mod types;
 pub use client::{ClientConfig, ClientHandle, LspEvent, ServerCommand, spawn};
 pub use error::LspError;
 pub use framing::{FrameDecoder, MAX_FRAME_SIZE, frame_message};
-pub use types::{LspDiagnostic, LspPosition, LspRange, LspTextEdit, file_uri_from_path};
+pub use types::{
+    LspDiagnostic, LspPosition, LspRange, LspTextEdit, SemanticToken, decode_semantic_tokens,
+    file_uri_from_path, semantic_token_legend, semantic_tokens_from_result,
+};
