@@ -10,30 +10,39 @@ use std::time::{Duration, Instant};
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
-    App, AppContext as _, Context, Entity, EventEmitter, Focusable as _, InteractiveElement as _,
-    IntoElement, ParentElement as _, Pixels, Render, SharedString, Styled as _, Subscription,
-    Window, div, prelude::FluentBuilder as _, px,
+    AnyElement, App, AppContext as _, Context, ElementId, Entity, EventEmitter, Focusable as _,
+    FontWeight, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels,
+    Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    div, hsla, prelude::FluentBuilder as _, px,
 };
+use gpui_base::motion::{Presence, Transition};
+use gpui_component::button::ButtonVariants as _;
 use gpui_component::input::{Editor, EditorState, InputEvent, InputState};
-use gpui_component::{ActiveTheme, WindowExt as _, h_resizable, resizable_panel, v_flex};
+use gpui_component::{
+    ActiveTheme, Sizable as _, WindowExt as _, h_flex, h_resizable, resizable_panel, v_flex,
+};
 use tw_editor_core::DocumentBuffer;
 use tw_symbols::SymbolCatalog;
 use tw_typst_engine::{Engine, EngineError, EngineEvent, Severity};
 
 use crate::bridge;
-use crate::controls::{pane_footer, with_zoom_gestures, zoom_stepper};
+use crate::controls::{
+    FOOTER_HEIGHT, PANEL_HEADER_HEIGHT, SMALL_TEXT, pane_footer, with_zoom_gestures, zoom_stepper,
+};
 use crate::diagnostics_panel::DiagEntry;
+use crate::outline::OutlineEntry;
 use crate::settings::{self, PreviewSide, Settings};
 use crate::title_bar::document_title;
 use crate::{
     About, AlignCenter, AlignLeft, AlignRight, BlockMath, Blockquote, BulletList, ClearFormatting,
-    ClearRecentFiles, CodeBlock, ExportHtml, ExportPdf, ExportPng, Find, GotoLine, GotoOutline,
-    Heading1, Heading2, Heading3, HeadingDemote, HeadingPromote, InlineMath, InsertHorizontalRule,
-    InsertImage, InsertLink, InsertOutline, InsertTable, New, NewFromTemplate, Open, OpenRecent,
-    OpenTypstDocs, OrderedList, RefreshPreview, Replace, RevealInFinder, Save, SaveAs,
-    SetThemeDark, SetThemeLight, SetThemeSystem, TextColor, ToggleBold, ToggleDiagnostics,
-    ToggleHighlight, ToggleItalic, ToggleLineNumbers, ToggleLivePreview, TogglePreviewSide,
-    ToggleStrike, ToggleSymbols, ToggleUnderline, ZoomIn, ZoomOut, ZoomReset,
+    ClearRecentFiles, CodeBlock, CursorBack, CursorForward, ExportHtml, ExportPdf, ExportPng, Find,
+    GotoLine, GotoOutline, Heading1, Heading2, Heading3, HeadingDemote, HeadingPromote, InlineMath,
+    InsertHorizontalRule, InsertImage, InsertLink, InsertOutline, InsertTable, New,
+    NewFromTemplate, Open, OpenRecent, OpenTypstDocs, OrderedList, RefreshPreview, Replace,
+    RevealInFinder, Save, SaveAs, SetThemeDark, SetThemeLight, SetThemeSystem, TextColor,
+    ToggleBold, ToggleDiagnostics, ToggleHighlight, ToggleItalic, ToggleLineNumbers,
+    ToggleLivePreview, TogglePreviewSide, ToggleStrike, ToggleSymbols, ToggleUnderline, ZoomIn,
+    ZoomOut, ZoomReset,
 };
 
 /// Document shown for a new/empty workspace.
@@ -131,6 +140,57 @@ pub(crate) struct InsertedSymbol {
     pub(crate) until: Instant,
 }
 
+/// Duration of the outline panel's slide in and out.
+const OUTLINE_MOTION: Duration = Duration::from_millis(220);
+/// Width of the outline panel.
+const OUTLINE_WIDTH: f32 = 240.0;
+/// How many positions the cursor history keeps in each direction.
+const CURSOR_HISTORY_LIMIT: usize = 50;
+
+/// Browser-style cursor navigation history. `record` pushes the position a
+/// jump departs from onto the back stack (consecutive duplicates collapse,
+/// the stack caps at [`CURSOR_HISTORY_LIMIT`], and going somewhere new
+/// clears the forward stack); `back` and `forward` trade entries between
+/// the two stacks around the current position.
+#[derive(Debug, Default)]
+struct CursorHistory {
+    back: Vec<lsp_types::Position>,
+    forward: Vec<lsp_types::Position>,
+}
+
+/// Push onto a history stack, forgetting the oldest entry past the cap.
+fn push_capped(stack: &mut Vec<lsp_types::Position>, pos: lsp_types::Position) {
+    stack.push(pos);
+    if stack.len() > CURSOR_HISTORY_LIMIT {
+        stack.remove(0);
+    }
+}
+
+impl CursorHistory {
+    /// Remember `pos` as the place the next jump departs from.
+    fn record(&mut self, pos: lsp_types::Position) {
+        if self.back.last() == Some(&pos) {
+            return;
+        }
+        push_capped(&mut self.back, pos);
+        self.forward.clear();
+    }
+
+    /// The position to return to, keeping `current` one `forward` away.
+    fn back(&mut self, current: lsp_types::Position) -> Option<lsp_types::Position> {
+        let pos = self.back.pop()?;
+        push_capped(&mut self.forward, current);
+        Some(pos)
+    }
+
+    /// The position to return to, keeping `current` one `back` away.
+    fn forward(&mut self, current: lsp_types::Position) -> Option<lsp_types::Position> {
+        let pos = self.forward.pop()?;
+        push_capped(&mut self.back, current);
+        Some(pos)
+    }
+}
+
 /// Line and column of the editor caret, shown in the editor footer. A view
 /// of its own, so moving the caret redraws this label and not the workspace.
 pub struct CursorStatus {
@@ -199,6 +259,16 @@ pub struct WorkspaceView {
     pub(crate) template_picker: Option<Entity<crate::template_dialog::TemplatePicker>>,
     /// Mounted「文字颜色」palette, `None` while closed.
     pub(crate) color_palette: Option<Entity<crate::color_palette::ColorPaletteOverlay>>,
+    /// Mounted「跳转到行」dialog, `None` while closed.
+    pub(crate) goto_dialog: Option<Entity<crate::goto_dialog::GotoDialog>>,
+    /// Whether the outline sidebar shows over the editor pane.
+    pub(crate) outline_open: bool,
+    /// Heading entries the outline panel lists, refreshed with a debounce on
+    /// edits and recomputed synchronously when a document loads or the panel
+    /// opens.
+    pub(crate) outline_entries: Vec<OutlineEntry>,
+    /// Where the cursor came from, for the back/forward commands.
+    cursor_history: CursorHistory,
     /// Thumbnails rendered off-thread, applied to the picker on the next
     /// frame (window access is not available from the background task).
     pending_thumbnails: Option<HashMap<&'static str, Arc<gpui::RenderImage>>>,
@@ -297,6 +367,10 @@ impl WorkspaceView {
             inserted_symbol: None,
             template_picker: None,
             color_palette: None,
+            goto_dialog: None,
+            outline_open: false,
+            outline_entries: Vec::new(),
+            cursor_history: CursorHistory::default(),
             pending_thumbnails: None,
             dirty: false,
             saved_digest: Some(digest(DEFAULT_DOC)),
@@ -341,6 +415,11 @@ impl WorkspaceView {
             }
         }
 
+        // Seed the outline from whatever the editor now holds (the demo
+        // document or the file passed on the command line).
+        let text = this.editor_text(cx);
+        this.outline_entries = crate::outline::outline(&text);
+
         this.spawn_engine_pump(cx);
         this.spawn_lsp(cx);
         this
@@ -363,6 +442,12 @@ impl WorkspaceView {
     #[doc(hidden)]
     pub fn close_color_palette_for_testing(&mut self) {
         self.color_palette = None;
+    }
+
+    /// Test hook: close the goto-line dialog without driving its UI.
+    #[doc(hidden)]
+    pub fn close_goto_dialog_for_testing(&mut self) {
+        self.goto_dialog = None;
     }
 
     pub fn focus_editor(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -634,6 +719,23 @@ impl WorkspaceView {
             .ok();
         })
         .detach();
+
+        // Debounced outline refresh: the sidebar re-parses the document only
+        // once typing has settled for a moment.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(COMPILE_DEBOUNCE).await;
+            this.update(cx, |this, cx| {
+                if this.changed_version == version {
+                    let text = this.editor_text(cx);
+                    this.outline_entries = crate::outline::outline(&text);
+                    if this.outline_open {
+                        cx.notify();
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
         cx.notify();
     }
 
@@ -769,26 +871,112 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    pub(crate) fn jump_to_byte(
-        &mut self,
-        byte: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// Jump the cursor to a byte offset, first recording where it departs
+    /// from. Outline entries, diagnostics and preview clicks all come
+    /// through here, so every jump leaves one back step behind.
+    pub fn jump_to_byte(&mut self, byte: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.editor.read(cx).cursor_position();
+        self.cursor_history.record(current);
         let text = self.editor_text(cx);
         let Some(pos) = tw_text::byte_to_utf16_pos(&text, byte) else {
             return;
         };
+        self.move_cursor_to(
+            lsp_types::Position {
+                line: pos.line,
+                character: pos.character,
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Move the cursor without touching the history stacks: the restore
+    /// path of the back/forward commands.
+    fn move_cursor_to(
+        &mut self,
+        pos: lsp_types::Position,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.editor.update(cx, |ed, cx| {
-            ed.set_cursor_position(
-                lsp_types::Position {
-                    line: pos.line,
-                    character: pos.character,
-                },
-                window,
-                cx,
-            );
+            ed.set_cursor_position(pos, window, cx);
         });
+        cx.notify();
+    }
+
+    /// The cursor-back command: return to the position the last jump left.
+    fn handle_cursor_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.editor.read(cx).cursor_position();
+        let Some(pos) = self.cursor_history.back(current) else {
+            return;
+        };
+        self.move_cursor_to(pos, window, cx);
+    }
+
+    /// The cursor-forward command: re-apply the most recent back step.
+    fn handle_cursor_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.editor.read(cx).cursor_position();
+        let Some(pos) = self.cursor_history.forward(current) else {
+            return;
+        };
+        self.move_cursor_to(pos, window, cx);
+    }
+
+    /// Jump to a 0-based line (clamped into the document), the confirm path
+    /// of the goto dialog.
+    fn goto_line(&mut self, line_0based: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.editor_text(cx);
+        let starts = tw_text::line_starts(&text);
+        // `line_starts` is never empty, so the clamp always lands in range.
+        let last = starts.len().saturating_sub(1);
+        let byte = starts[line_0based.min(last)];
+        self.jump_to_byte(byte, window, cx);
+    }
+
+    /// Open the「跳转到行」dialog over the workspace. It clamps against the
+    /// current line count; confirming jumps and closes, cancelling closes.
+    fn open_goto_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let workspace = cx.entity().downgrade();
+        let line_count = tw_text::line_count(&self.editor_text(cx));
+        let ws_confirm = workspace.clone();
+        let ws_cancel = workspace;
+        self.goto_dialog = Some(cx.new(|dialog_cx| {
+            crate::goto_dialog::GotoDialog::new(
+                window,
+                dialog_cx,
+                line_count,
+                move |line, window, cx| {
+                    if let Some(workspace) = ws_confirm.upgrade() {
+                        workspace.update(cx, |this, cx| {
+                            this.goto_dialog = None;
+                            this.goto_line(line, window, cx);
+                        });
+                    }
+                },
+            )
+            .with_on_cancel(move |_, cx| {
+                if let Some(workspace) = ws_cancel.upgrade() {
+                    workspace.update(cx, |this, cx| {
+                        this.goto_dialog = None;
+                        cx.notify();
+                    });
+                }
+            })
+        }));
+        cx.notify();
+    }
+
+    /// Show or hide the outline sidebar. Opening re-parses the live text so
+    /// the panel never shows stale headings.
+    fn toggle_outline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.outline_open = !self.outline_open;
+        if self.outline_open {
+            let text = self.editor_text(cx);
+            self.outline_entries = crate::outline::outline(&text);
+        } else {
+            self.focus_editor(window, cx);
+        }
         cx.notify();
     }
 
@@ -820,6 +1008,10 @@ impl WorkspaceView {
         self.engine.submit(text.clone());
         self.reset_lsp_document(uri, &text, cx);
         self.apply_editor_diagnostics(&text, cx);
+        // A fresh document invalidates both the outline and the places the
+        // cursor history points at.
+        self.outline_entries = crate::outline::outline(&text);
+        self.cursor_history = CursorHistory::default();
         self.focus_editor(window, cx);
         cx.notify();
     }
@@ -1241,6 +1433,7 @@ impl WorkspaceView {
             .size_full()
             .text_size(theme.mono_font_size * editor_zoom);
         let symbols = self.render_symbols_panel(window, cx);
+        let outline = self.render_outline_panel(window, cx);
 
         let footer = pane_footer(cx)
             .debug_selector(|| "editor-footer".into())
@@ -1267,6 +1460,187 @@ impl WorkspaceView {
             cx,
         )
         .children(symbols)
+        .children(outline)
+    }
+
+    /// The outline sidebar as a layer over the editor pane, or `None` while
+    /// it is fully hidden. Same slide-in treatment as the symbol panel.
+    fn render_outline_panel(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let presence = Presence::new("outline-panel", self.outline_open)
+            .transition(Transition::new(OUTLINE_MOTION))
+            .sample(window, cx);
+        if !presence.should_render() {
+            return None;
+        }
+        let progress = presence.progress;
+        let theme = cx.theme().clone();
+
+        let mut rows: Vec<AnyElement> = Vec::new();
+        if self.outline_entries.is_empty() {
+            rows.push(
+                v_flex()
+                    .size_full()
+                    .items_center()
+                    .justify_center()
+                    .py(px(24.0))
+                    .text_size(px(SMALL_TEXT))
+                    .text_color(theme.muted_foreground)
+                    .child("文档还没有标题")
+                    .into_any_element(),
+            );
+        } else {
+            rows.extend(
+                self.outline_entries
+                    .iter()
+                    .enumerate()
+                    .map(|(ix, entry)| self.outline_entry_row(ix, entry, cx)),
+            );
+        }
+
+        let panel = v_flex()
+            .id("outline-drawer")
+            .debug_selector(|| "outline-panel".into())
+            .role(Role::Complementary)
+            .aria_label("文档大纲")
+            // Clicks inside the drawer belong to the outline: without this
+            // they fall through to the editor underneath, which would also
+            // move the caret to the click point.
+            .occlude()
+            .relative()
+            .h_full()
+            .flex_none()
+            .w(px(OUTLINE_WIDTH))
+            .bg(theme.sidebar)
+            .border_l_1()
+            .border_color(theme.sidebar_border)
+            // A soft drop so the panel reads as floating over the editor.
+            .shadow(vec![gpui_component::box_shadow(
+                px(-12.0),
+                px(0.0),
+                px(28.0),
+                px(0.0),
+                hsla(0.0, 0.0, 0.0, 0.12),
+            )])
+            .opacity(progress)
+            // Slide in from the right edge of the pane.
+            .left(px(OUTLINE_WIDTH * (1.0 - progress)))
+            .child(
+                h_flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_2()
+                    .h(px(PANEL_HEADER_HEIGHT))
+                    .px(px(12.0))
+                    .child(
+                        crate::assets::Lucide::FileText
+                            .svg()
+                            .flex_none()
+                            .size(px(14.0))
+                            .text_color(theme.muted_foreground),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.foreground)
+                            .child("大纲"),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        gpui_component::button::Button::new("outline-close")
+                            .ghost()
+                            .xsmall()
+                            .debug_selector(|| "outline-close".to_string())
+                            .icon(crate::assets::Lucide::X)
+                            .tooltip("关闭大纲面板")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.toggle_outline(window, cx)),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("outline-list")
+                    .debug_selector(|| "outline-list".into())
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px(px(6.0))
+                    .pb(px(12.0))
+                    .children(rows),
+            );
+
+        Some(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .bottom(px(FOOTER_HEIGHT))
+                .overflow_hidden()
+                .child(h_flex().size_full().justify_end().child(panel))
+                .into_any_element(),
+        )
+    }
+
+    /// One heading row of the outline: a level tag, the title, indented by
+    /// heading depth; clicking jumps to the heading line.
+    fn outline_entry_row(
+        &self,
+        index: usize,
+        entry: &OutlineEntry,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let indent = (entry.level.saturating_sub(1)) as f32 * 14.0;
+        let byte = entry.byte;
+        let label: SharedString = if entry.title.is_empty() {
+            "（无标题）".into()
+        } else {
+            entry.title.clone().into()
+        };
+
+        div()
+            .id(ElementId::Name(format!("outline-entry-{index}").into()))
+            .debug_selector(move || format!("outline-entry-{index}"))
+            .role(Role::TreeItem)
+            .flex_none()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .pl(px(indent + 6.0))
+            .pr(px(6.0))
+            .py(px(4.0))
+            .rounded(px(6.0))
+            .cursor_pointer()
+            .hover(|style| style.bg(theme.secondary))
+            .on_mouse_down(MouseButton::Left, {
+                cx.listener(move |this, _, window, cx| {
+                    this.jump_to_byte(byte, window, cx);
+                })
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(16.0))
+                    .text_size(px(SMALL_TEXT))
+                    .text_color(theme.muted_foreground)
+                    .child(format!("H{}", entry.level)),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.0))
+                    .text_color(theme.foreground)
+                    .child(label),
+            )
+            .into_any_element()
     }
 
     pub(crate) fn effective_diagnostics(&self, cx: &App) -> Vec<DiagEntry> {
@@ -1539,8 +1913,20 @@ impl Render for WorkspaceView {
             .on_action(cx.listener(|_, _: &InsertHorizontalRule, _, _| {}))
             .on_action(cx.listener(|_, _: &ToggleLivePreview, _, _| {}))
             .on_action(cx.listener(|_, _: &ToggleLineNumbers, _, _| {}))
-            .on_action(cx.listener(|_, _: &GotoLine, _, _| {}))
-            .on_action(cx.listener(|_, _: &GotoOutline, _, _| {}))
+            // Navigation: the goto dialog, the outline sidebar and the
+            // cursor history commands.
+            .on_action(
+                cx.listener(|this, _: &GotoLine, window, cx| this.open_goto_dialog(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &GotoOutline, window, cx| this.toggle_outline(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &CursorBack, window, cx| this.handle_cursor_back(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &CursorForward, window, cx| {
+                this.handle_cursor_forward(window, cx)
+            }))
             // Wired to the format primitives module and overlay pickers.
             .on_action(cx.listener(|this, _: &NewFromTemplate, window, cx| {
                 this.open_template_picker(window, cx)
@@ -1784,6 +2170,20 @@ impl Render for WorkspaceView {
                         .child(palette),
                 )
             })
+            .when_some(self.goto_dialog.clone(), |this, dialog| {
+                this.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(gpui::black().opacity(0.35))
+                        .occlude()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .debug_selector(|| "goto-line-overlay".into())
+                        .child(dialog),
+                )
+            })
             .child(self.render_status_bar(cx))
     }
 }
@@ -1942,5 +2342,71 @@ mod tests {
     fn zoom_targets_follow_focus() {
         assert_eq!(ZoomTarget::for_focus(true), ZoomTarget::Editor);
         assert_eq!(ZoomTarget::for_focus(false), ZoomTarget::Preview);
+    }
+
+    fn position_at(line: u32) -> lsp_types::Position {
+        lsp_types::Position { line, character: 0 }
+    }
+
+    #[test]
+    fn cursor_history_walks_back_and_forward() {
+        let mut history = CursorHistory::default();
+        assert!(history.back(position_at(9)).is_none(), "empty history");
+
+        // Jump 0 -> 5 -> 10 records the two departure points.
+        history.record(position_at(0));
+        history.record(position_at(5));
+        assert!(
+            history.forward(position_at(10)).is_none(),
+            "nothing is forward before the first back"
+        );
+        assert_eq!(history.back(position_at(10)), Some(position_at(5)));
+        assert_eq!(history.back(position_at(5)), Some(position_at(0)));
+        assert!(
+            history.back(position_at(0)).is_none(),
+            "both recorded steps are used up"
+        );
+        assert_eq!(history.forward(position_at(0)), Some(position_at(5)));
+        assert_eq!(history.forward(position_at(5)), Some(position_at(10)));
+        assert!(history.forward(position_at(10)).is_none());
+    }
+
+    #[test]
+    fn cursor_history_collapses_consecutive_duplicates() {
+        let mut history = CursorHistory::default();
+        history.record(position_at(3));
+        history.record(position_at(3));
+        history.record(position_at(3));
+        assert_eq!(
+            history.back(position_at(3)),
+            Some(position_at(3)),
+            "one entry, not three"
+        );
+    }
+
+    #[test]
+    fn a_new_jump_clears_the_forward_stack() {
+        let mut history = CursorHistory::default();
+        history.record(position_at(0));
+        assert_eq!(history.back(position_at(5)), Some(position_at(0)));
+        history.record(position_at(5));
+        history.record(position_at(20));
+        assert!(
+            history.forward(position_at(20)).is_none(),
+            "stale forward steps are gone after jumping somewhere new"
+        );
+    }
+
+    #[test]
+    fn cursor_history_caps_at_the_limit() {
+        let mut history = CursorHistory::default();
+        for line in 0..(CURSOR_HISTORY_LIMIT + 5) as u32 {
+            history.record(position_at(line));
+        }
+        assert_eq!(history.back.len(), CURSOR_HISTORY_LIMIT);
+        assert_eq!(
+            history.back[0].line, 5,
+            "the oldest entries fell off the front"
+        );
     }
 }

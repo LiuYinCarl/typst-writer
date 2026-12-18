@@ -813,3 +813,128 @@ fn startup_prunes_missing_recent_files_and_persists(cx: &mut TestAppContext) {
     assert!(!saved.contains("prune-me-stale"), "{saved}");
     assert!(saved.contains("exists.typ"), "{saved}");
 }
+
+/// The editor cursor's 0-based line, read through the live entity.
+fn cursor_line(view: &gpui::Entity<WorkspaceView>, vcx: &mut gpui::VisualTestContext) -> u32 {
+    vcx.update(|_, cx| {
+        view.read_with(cx, |view, cx| {
+            view.editor_entity().read(cx).cursor_position().line
+        })
+    })
+}
+
+#[test]
+fn outline_parses_two_levels_with_titles_and_offsets() {
+    // Pure-function level: one entry per heading with its level, trimmed
+    // title and the byte offset of the heading line.
+    let entries = tw_app::outline::outline("= 一级标题\n正文段落\n== 二级标题\n");
+    assert_eq!(entries.len(), 2, "one entry per heading: {entries:?}");
+    assert_eq!(entries[0].level, 1);
+    assert_eq!(entries[0].title, "一级标题");
+    assert_eq!(entries[0].byte, 0);
+    assert_eq!(entries[1].level, 2);
+    assert_eq!(entries[1].title, "二级标题");
+    // "= 一级标题\n" is 2 + 12 + 1 = 15 bytes, "正文段落\n" is 12 + 1 = 13.
+    assert_eq!(entries[1].byte, 28);
+}
+
+#[gpui::test]
+fn goto_line_opens_the_dialog_overlay_and_closes(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    let _ = draw(vcx);
+    assert!(vcx.debug_bounds("goto-line-overlay").is_none());
+
+    // The 跳转到行 command mounts the dialog over the workspace.
+    vcx.dispatch_action(tw_app::GotoLine);
+    let _ = draw(vcx);
+    let overlay = vcx
+        .debug_bounds("goto-line-overlay")
+        .expect("goto dialog overlay after GotoLine");
+    assert!(
+        overlay.size.width > px(0.0) && overlay.size.height > px(0.0),
+        "dialog must be laid out: {overlay:?}"
+    );
+
+    // The test hook closes it without driving the dialog UI.
+    vcx.update(|_window, cx| {
+        view.update(cx, |view, _| view.close_goto_dialog_for_testing());
+    });
+    let _ = draw(vcx);
+    assert!(
+        vcx.debug_bounds("goto-line-overlay").is_none(),
+        "dialog should close via the test hook"
+    );
+}
+
+#[gpui::test]
+fn outline_panel_toggles_and_entry_clicks_jump_with_history(cx: &mut TestAppContext) {
+    use tw_app::{CursorBack, GotoOutline};
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+
+    // A two-level document: the second heading starts on line 2.
+    let text = "= 一级标题\n正文段落\n== 二级标题\n";
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.editor_entity().update(cx, |editor, cx| {
+                editor.set_value(text.to_string(), window, cx);
+                editor.set_selections(vec![(0..0, false)], cx);
+            });
+        });
+    });
+    let _ = draw(vcx);
+    assert_eq!(cursor_line(&view, vcx), 0, "the cursor starts on line 0");
+    assert!(vcx.debug_bounds("outline-panel").is_none());
+
+    // The 大纲 command slides the panel in over the editor.
+    vcx.dispatch_action(GotoOutline);
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    let panel = vcx
+        .debug_bounds("outline-panel")
+        .expect("outline panel after GotoOutline");
+    assert!(
+        panel.size.width > px(0.0),
+        "panel must be laid out: {panel:?}"
+    );
+
+    // Clicking the second outline entry jumps to its heading line and
+    // leaves the departure point one `back` step away.
+    let entry = vcx.debug_bounds("outline-entry-1").expect("second entry");
+    vcx.simulate_click(entry.center(), Modifiers::none());
+    vcx.run_until_parked();
+    assert_eq!(
+        cursor_line(&view, vcx),
+        2,
+        "clicking the outline entry jumps to the heading line"
+    );
+
+    // History: the back command returns to where the jump departed from.
+    vcx.dispatch_action(CursorBack);
+    vcx.run_until_parked();
+    assert_eq!(
+        cursor_line(&view, vcx),
+        0,
+        "cursor back restores the pre-jump position"
+    );
+
+    // Forward returns to the heading again, completing the round trip.
+    vcx.dispatch_action(tw_app::CursorForward);
+    vcx.run_until_parked();
+    assert_eq!(
+        cursor_line(&view, vcx),
+        2,
+        "cursor forward re-applies the jump"
+    );
+
+    // The panel stays open across navigation and closes on the second toggle.
+    assert!(vcx.debug_bounds("outline-panel").is_some());
+    vcx.dispatch_action(GotoOutline);
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    assert!(
+        vcx.debug_bounds("outline-panel").is_none(),
+        "second 大纲 dispatch should hide the outline panel"
+    );
+}
