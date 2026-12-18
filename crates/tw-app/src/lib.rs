@@ -12,6 +12,7 @@ pub mod goto_dialog;
 pub mod outline;
 pub mod preview;
 pub mod providers;
+pub mod semantic_tokens;
 pub mod settings;
 pub mod status_bar;
 pub mod symbols_panel;
