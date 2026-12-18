@@ -1174,6 +1174,99 @@ fn outline_panel_toggles_and_entry_clicks_jump_with_history(cx: &mut TestAppCont
     );
 }
 
+/// The preview viewport's vertical scroll offset, read through the live
+/// entity (negative when scrolled down).
+fn preview_scroll_y(view: &gpui::Entity<WorkspaceView>, vcx: &mut gpui::VisualTestContext) -> f32 {
+    vcx.update(|_, cx| view.read_with(cx, |view, _| view.preview_scroll_y()))
+}
+
+/// Move the editor caret to a byte offset of the document.
+fn set_cursor_byte(
+    view: &gpui::Entity<WorkspaceView>,
+    vcx: &mut gpui::VisualTestContext,
+    byte: usize,
+) {
+    vcx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.editor_entity().update(cx, |ed, cx| {
+                ed.set_selections(vec![(byte..byte, false)], cx)
+            });
+        });
+    });
+}
+
+#[gpui::test]
+fn preview_follows_the_cursor_and_respects_the_toggle(cx: &mut TestAppContext) {
+    use tw_app::ToggleScrollSync;
+
+    // Eight short pages; the heading of the last one sits far enough down
+    // that following it must scroll the viewport.
+    let dir = tempfile::tempdir().unwrap();
+    let doc = dir.path().join("multi.typ");
+    let mut text = String::from("#set page(width: 400pt, height: 300pt, margin: 10pt)\n");
+    for i in 1..=8 {
+        text.push_str(&format!("= 第 {i} 页\n\n第 {i} 页的正文内容。\n"));
+        if i < 8 {
+            text.push_str("\n#pagebreak()\n\n");
+        }
+    }
+    std::fs::write(&doc, &text).unwrap();
+    // Caret anchors sit on body text: pure markup punctuation (like the
+    // `=` that opens a heading) legitimately maps to no on-page content.
+    let last_page_text = text.find("第 8 页的正文内容").unwrap();
+    let second_page_text = text.find("第 2 页的正文内容").unwrap();
+
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    open_recent(vcx, doc);
+    wait_for_bounds(vcx, "page-1");
+    let _ = draw(vcx);
+    let before = preview_scroll_y(&view, vcx);
+
+    // Caret onto the last page's body; once the debounce lapses the
+    // preview must have scrolled down to follow it. No edit was made, so
+    // the follow only consumed the compile output that was already there.
+    set_cursor_byte(&view, vcx, last_page_text);
+    vcx.executor().advance_clock(Duration::from_millis(250));
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    let after = preview_scroll_y(&view, vcx);
+    let debug = vcx.update(|_, cx| view.read_with(cx, |view, _| view.preview_follow_debug()));
+    assert!(
+        after < before - 100.0,
+        "the preview must scroll to the caret's page: {before} -> {after} (debug {debug:?})"
+    );
+
+    // With the switch off, caret moves leave the viewport where it is.
+    vcx.dispatch_action(ToggleScrollSync);
+    vcx.run_until_parked();
+    assert!(
+        !vcx.update(|_, cx| view.read_with(cx, |view, _| view.scroll_sync_enabled())),
+        "the toggle should turn scroll sync off"
+    );
+    set_cursor_byte(&view, vcx, second_page_text);
+    vcx.executor().advance_clock(Duration::from_millis(250));
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    assert_eq!(
+        preview_scroll_y(&view, vcx),
+        after,
+        "scroll sync off must not follow the caret"
+    );
+
+    // Re-enabling catches up with the caret right away: it still sits near
+    // the top (page 2), so the viewport travels back up.
+    vcx.dispatch_action(ToggleScrollSync);
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    assert!(vcx.update(|_, cx| view.read_with(cx, |view, _| view.scroll_sync_enabled())));
+    let resumed = preview_scroll_y(&view, vcx);
+    assert!(
+        resumed > after + 100.0,
+        "re-enabling must catch up with the caret near the top: {after} -> {resumed}"
+    );
+}
+
 /// End-to-end proof for PNG export, without a window: a real engine compile
 /// renders page bitmaps, `export::png_bytes` encodes them, and the files
 /// written to a temp directory carry the PNG signature, decode to the exact
