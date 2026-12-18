@@ -23,6 +23,7 @@ use tw_typst_engine::{Engine, EngineError, EngineEvent, Severity};
 use crate::bridge;
 use crate::controls::{pane_footer, with_zoom_gestures, zoom_stepper};
 use crate::diagnostics_panel::DiagEntry;
+use crate::export;
 use crate::settings::{self, PreviewSide, Settings};
 use crate::title_bar::document_title;
 use crate::{
@@ -979,6 +980,74 @@ impl WorkspaceView {
         .detach();
     }
 
+    /// Export every compiled page as a PNG file into a user-chosen folder.
+    /// Aborts when the latest compilation is missing or carries errors, so
+    /// exports always mirror what the preview shows.
+    pub fn handle_export_png(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(output) = self.last_output.clone() else {
+            self.compile_status = CompileStatus::Failed("尚无编译结果，无法导出 PNG".to_string());
+            cx.notify();
+            return;
+        };
+        if output
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error)
+        {
+            self.compile_status = CompileStatus::Failed("存在编译错误，无法导出 PNG".to_string());
+            cx.notify();
+            return;
+        }
+        let document = self.file_path.clone();
+        let task = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(dirs))) = task.await else {
+                return;
+            };
+            let Some(dir) = dirs.into_iter().next() else {
+                return;
+            };
+            // Encoding and disk writes stay off the UI thread; large
+            // documents must not freeze the window.
+            let result = cx
+                .background_spawn(async move {
+                    let total = output.pages.len();
+                    for (index, page) in output.pages.iter().enumerate() {
+                        let path =
+                            dir.join(export::png_file_stem(document.as_deref(), index, total));
+                        let bytes = export::png_bytes(page)?;
+                        std::fs::write(&path, bytes)
+                            .map_err(|error| format!("{}：{error}", path.display()))?;
+                    }
+                    Ok::<usize, String>(total)
+                })
+                .await;
+            this.update_in(cx, |this, window, cx| match result {
+                Ok(count) => {
+                    this.compile_status = CompileStatus::Ok(0);
+                    cx.notify();
+                    window.push_notification(
+                        gpui_component::notification::Notification::info(format!(
+                            "已导出 {count} 页 PNG"
+                        )),
+                        cx,
+                    );
+                }
+                Err(e) => {
+                    this.compile_status = CompileStatus::Failed(format!("PNG 导出失败：{e}"));
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Apply a text transform (from `crate::format`) to the editor's primary
     /// selection as one undoable step, then keep the returned range selected.
     fn apply_format(
@@ -1524,9 +1593,12 @@ impl Render for WorkspaceView {
                     cx,
                 );
             }))
-            // Placeholder actions: menu skeleton and shortcuts ship first,
+            // Export actions are implemented; the rest of this group is
+            // still placeholder: menu skeleton and shortcuts ship first,
             // the features land in later issues (see the roadmap issue).
-            .on_action(cx.listener(|_, _: &ExportPng, _, _| {}))
+            .on_action(
+                cx.listener(|this, _: &ExportPng, window, cx| this.handle_export_png(window, cx)),
+            )
             .on_action(cx.listener(|_, _: &ExportHtml, _, _| {}))
             .on_action(cx.listener(|_, _: &Find, _, _| {}))
             .on_action(cx.listener(|_, _: &Replace, _, _| {}))

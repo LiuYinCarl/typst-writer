@@ -813,3 +813,65 @@ fn startup_prunes_missing_recent_files_and_persists(cx: &mut TestAppContext) {
     assert!(!saved.contains("prune-me-stale"), "{saved}");
     assert!(saved.contains("exists.typ"), "{saved}");
 }
+
+/// End-to-end proof for PNG export, without a window: a real engine compile
+/// renders page bitmaps, `export::png_bytes` encodes them, and the files
+/// written to a temp directory carry the PNG signature, decode to the exact
+/// page geometry, and use the documented names.
+#[test]
+fn png_export_writes_valid_files() {
+    use std::time::Duration;
+
+    use image::GenericImageView as _;
+    use tw_typst_engine::{Engine, EngineConfig};
+
+    const SOURCE: &str =
+        "#set page(width: 100pt, height: 60pt)\nPage One\n\n#pagebreak()\n\nPage Two";
+    const PNG_SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    engine.submit(SOURCE.to_string());
+    let output = engine.compile_blocking(Duration::from_secs(30)).unwrap();
+    assert!(
+        !output
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == tw_typst_engine::Severity::Error),
+        "source must compile cleanly: {:?}",
+        output.diagnostics
+    );
+    assert_eq!(output.pages.len(), 2);
+
+    let dir = tempfile::tempdir().unwrap();
+    let total = output.pages.len();
+    let mut first_bytes: Option<Vec<u8>> = None;
+    for (index, page) in output.pages.iter().enumerate() {
+        let bytes = tw_app::export::png_bytes(page).unwrap();
+        assert_eq!(
+            &bytes[..8],
+            &PNG_SIGNATURE,
+            "every exported page starts with the PNG signature"
+        );
+        let decoded = image::load_from_memory(&bytes).unwrap();
+        assert_eq!(decoded.dimensions(), (page.width_px, page.height_px));
+
+        let path = dir
+            .path()
+            .join(tw_app::export::png_file_stem(None, index, total));
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(path.is_file());
+        if index == 0 {
+            first_bytes = Some(bytes);
+        }
+    }
+    assert!(dir.path().join("未命名-1.png").is_file());
+    assert!(dir.path().join("未命名-2.png").is_file());
+
+    // Optional dump for manual inspection, mirroring the engine's
+    // TW_RENDER_DUMP diagnostic hook.
+    if let Ok(out) = std::env::var("TW_EXPORT_DUMP")
+        && let Some(bytes) = first_bytes
+    {
+        std::fs::write(out, bytes).unwrap();
+    }
+}
