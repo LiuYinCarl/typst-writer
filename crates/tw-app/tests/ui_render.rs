@@ -429,8 +429,8 @@ fn menu_actions_dispatch_without_panicking(cx: &mut TestAppContext) {
     use tw_app::{
         AlignCenter, ClearRecentFiles, CodeBlock, ExportHtml, ExportPng, Find, GotoLine, Heading1,
         HeadingDemote, HeadingPromote, InlineMath, InsertLink, NewFromTemplate, Replace,
-        RevealInFinder, SetThemeDark, SetThemeLight, SetThemeSystem, TextColor, ToggleBold,
-        ToggleLineNumbers, ToggleLivePreview,
+        RevealInFinder, SetThemeDark, SetThemeLight, SetThemeSystem, TextColor, ToggleAutoSave,
+        ToggleBold, ToggleLineNumbers, ToggleLivePreview, ToggleSoftWrap,
     };
     let (view, vcx) = setup(cx);
     vcx.simulate_resize(size(px(1200.), px(800.)));
@@ -455,8 +455,6 @@ fn menu_actions_dispatch_without_panicking(cx: &mut TestAppContext) {
     vcx.dispatch_action(TextColor);
     vcx.dispatch_action(InlineMath);
     vcx.dispatch_action(InsertLink);
-    vcx.dispatch_action(ToggleLivePreview);
-    vcx.dispatch_action(ToggleLineNumbers);
     vcx.dispatch_action(GotoLine);
     vcx.dispatch_action(RevealInFinder);
     vcx.dispatch_action(ClearRecentFiles);
@@ -483,6 +481,45 @@ fn menu_actions_dispatch_without_panicking(cx: &mut TestAppContext) {
         vcx.update(|_, cx| view.read_with(cx, |view, _| view.theme_mode())),
         tw_app::settings::ThemeModeSetting::System
     );
+
+    // The view / file switches are real too: each command flips its setting,
+    // and a second dispatch restores it.
+    let switch_of = |view: &gpui::Entity<WorkspaceView>,
+                     vcx: &mut gpui::VisualTestContext,
+                     read: fn(&WorkspaceView) -> bool| {
+        vcx.update(|_, cx| view.read_with(cx, |view, _| read(view)))
+    };
+
+    vcx.dispatch_action(ToggleLivePreview);
+    vcx.run_until_parked();
+    assert!(
+        !switch_of(&view, vcx, WorkspaceView::live_preview_enabled),
+        "实时预览 should flip off"
+    );
+    vcx.dispatch_action(ToggleLivePreview);
+    vcx.run_until_parked();
+    assert!(switch_of(&view, vcx, WorkspaceView::live_preview_enabled));
+
+    vcx.dispatch_action(ToggleLineNumbers);
+    vcx.run_until_parked();
+    assert!(!switch_of(&view, vcx, WorkspaceView::line_numbers_enabled));
+    vcx.dispatch_action(ToggleLineNumbers);
+    vcx.run_until_parked();
+    assert!(switch_of(&view, vcx, WorkspaceView::line_numbers_enabled));
+
+    vcx.dispatch_action(ToggleSoftWrap);
+    vcx.run_until_parked();
+    assert!(!switch_of(&view, vcx, WorkspaceView::soft_wrap_enabled));
+    vcx.dispatch_action(ToggleSoftWrap);
+    vcx.run_until_parked();
+    assert!(switch_of(&view, vcx, WorkspaceView::soft_wrap_enabled));
+
+    vcx.dispatch_action(ToggleAutoSave);
+    vcx.run_until_parked();
+    assert!(!switch_of(&view, vcx, WorkspaceView::auto_save_enabled));
+    vcx.dispatch_action(ToggleAutoSave);
+    vcx.run_until_parked();
+    assert!(switch_of(&view, vcx, WorkspaceView::auto_save_enabled));
 
     // The edit menu dispatches the editor's own action types; the editor
     // has focus, so they are handled by the editor itself.
@@ -812,4 +849,202 @@ fn startup_prunes_missing_recent_files_and_persists(cx: &mut TestAppContext) {
     let saved = std::fs::read_to_string(&settings_path).unwrap();
     assert!(!saved.contains("prune-me-stale"), "{saved}");
     assert!(saved.contains("exists.typ"), "{saved}");
+}
+
+/// Compile output version read through the live entity, advanced once per
+/// engine compile.
+fn compiled_version(view: &gpui::Entity<WorkspaceView>, vcx: &mut gpui::VisualTestContext) -> u64 {
+    vcx.update(|_, cx| view.read_with(cx, |view, _| view.compiled_version()))
+}
+
+/// Draw until the compile output version reaches `at_least` (the engine
+/// compiles on a real thread, so the result lands a few frames late).
+fn wait_for_version(
+    view: &gpui::Entity<WorkspaceView>,
+    vcx: &mut gpui::VisualTestContext,
+    at_least: u64,
+) -> u64 {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        vcx.run_until_parked();
+        let version = compiled_version(view, vcx);
+        if version >= at_least {
+            return version;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for compile version >= {at_least}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[gpui::test]
+fn live_preview_pause_skips_compiles_until_refresh(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    wait_for_bounds(vcx, "page-0");
+    let baseline = wait_for_version(&view, vcx, 1);
+    assert!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.live_preview_enabled())),
+        "live preview starts on"
+    );
+
+    // Pausing keeps the status bar note up and the engine quiet while the
+    // document is edited.
+    vcx.dispatch_action(tw_app::ToggleLivePreview);
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    assert!(
+        !vcx.update(|_, cx| view.read_with(cx, |view, _| view.live_preview_enabled())),
+        "the toggle should pause live preview"
+    );
+    assert!(
+        vcx.debug_bounds("preview-paused").is_some(),
+        "a paused preview shows the status note"
+    );
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.editor_entity()
+                .update(cx, |ed, cx| ed.insert("x".to_string(), window, cx));
+        });
+    });
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    assert_eq!(
+        compiled_version(&view, vcx),
+        baseline,
+        "edits made while paused must not reach the engine"
+    );
+
+    //「重新编译」still forces one compile while the preview is paused.
+    vcx.dispatch_action(tw_app::RefreshPreview);
+    wait_for_version(&view, vcx, baseline + 1);
+
+    // Re-enabling catches the preview up with the current text.
+    vcx.dispatch_action(tw_app::ToggleLivePreview);
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("preview-paused").is_none());
+    wait_for_version(&view, vcx, baseline + 2);
+}
+
+#[gpui::test]
+fn auto_save_writes_back_the_open_document(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let doc = dir.path().join("doc.typ");
+    std::fs::write(&doc, "= alpha\n").unwrap();
+
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    open_recent(vcx, doc.clone());
+
+    // One edit, then the idle wait elapses: the file carries the edit, the
+    // workspace is clean again, and the status bar notes the save.
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.editor_entity()
+                .update(cx, |ed, cx| ed.insert("x".to_string(), window, cx));
+        });
+    });
+    assert!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.is_dirty())),
+        "the edit marks the document dirty"
+    );
+    vcx.executor().advance_clock(Duration::from_secs(4));
+    vcx.run_until_parked();
+    let saved = std::fs::read_to_string(&doc).unwrap();
+    assert!(
+        saved.contains('x'),
+        "auto-save should write the edit: {saved}"
+    );
+    assert!(
+        !vcx.update(|_, cx| view.read_with(cx, |view, _| view.is_dirty())),
+        "auto-save clears the dirty mark"
+    );
+    let _ = draw(vcx);
+    assert!(
+        vcx.debug_bounds("auto-saved-note").is_some(),
+        "the status bar notes the auto-save while it is fresh"
+    );
+
+    // With the switch off, edits stay dirty and never reach the file.
+    vcx.dispatch_action(tw_app::ToggleAutoSave);
+    vcx.run_until_parked();
+    assert!(
+        !vcx.update(|_, cx| view.read_with(cx, |view, _| view.auto_save_enabled())),
+        "the toggle should turn auto-save off"
+    );
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.editor_entity()
+                .update(cx, |ed, cx| ed.insert("y".to_string(), window, cx));
+        });
+    });
+    vcx.executor().advance_clock(Duration::from_secs(4));
+    vcx.run_until_parked();
+    let saved = std::fs::read_to_string(&doc).unwrap();
+    assert!(
+        !saved.contains('y'),
+        "auto-save off must not write: {saved}"
+    );
+    assert!(vcx.update(|_, cx| view.read_with(cx, |view, _| view.is_dirty())));
+}
+
+#[gpui::test]
+fn auto_save_skips_untitled_documents(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.editor_entity()
+                .update(cx, |ed, cx| ed.insert("x".to_string(), window, cx));
+        });
+    });
+    vcx.executor().advance_clock(Duration::from_secs(4));
+    vcx.run_until_parked();
+    assert!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.is_dirty())),
+        "a document without a file is never auto-saved"
+    );
+}
+
+#[gpui::test]
+fn persisted_switches_apply_at_startup(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let settings_path = dir.path().join("settings.json");
+    tw_app::settings::save(
+        &settings_path,
+        &tw_app::settings::Settings {
+            live_preview: false,
+            line_numbers: false,
+            soft_wrap: false,
+            auto_save: false,
+            ..tw_app::settings::Settings::default()
+        },
+    )
+    .unwrap();
+
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        tw_app::register_typst_language(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (view, vcx) = cx.add_window_view(|window, cx| {
+        WorkspaceView::with_storage(window, cx, None, Some(settings_path.clone()), None)
+    });
+    vcx.run_until_parked();
+    assert!(!vcx.update(|_, cx| view.read_with(cx, |v, _| v.live_preview_enabled())));
+    assert!(!vcx.update(|_, cx| view.read_with(cx, |v, _| v.line_numbers_enabled())));
+    assert!(!vcx.update(|_, cx| view.read_with(cx, |v, _| v.soft_wrap_enabled())));
+    assert!(!vcx.update(|_, cx| view.read_with(cx, |v, _| v.auto_save_enabled())));
+
+    // The workspace renders normally with every switch off.
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    let tree = draw(vcx);
+    let (_, texts, _) = aria_facts(&tree);
+    assert!(
+        texts.join("\n").contains("你好，typst-writer"),
+        "the editor should expose the demo document: {texts:?}"
+    );
 }
