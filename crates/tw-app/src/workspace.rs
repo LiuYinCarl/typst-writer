@@ -48,7 +48,8 @@ use crate::{
     RefreshPreview, Replace, RevealInFinder, Save, SaveAs, SetThemeDark, SetThemeLight,
     SetThemeSystem, TextColor, ToggleAutoSave, ToggleBold, ToggleDiagnostics, ToggleHighlight,
     ToggleItalic, ToggleLineNumbers, ToggleLivePreview, TogglePreviewSide, ToggleScrollSync,
-    ToggleSoftWrap, ToggleStrike, ToggleSymbols, ToggleUnderline, ZoomIn, ZoomOut, ZoomReset,
+    ToggleSoftWrap, ToggleStrike, ToggleSymbols, ToggleUnderline, ViewSwitches, ZoomIn, ZoomOut,
+    ZoomReset,
 };
 
 /// Document shown for a new/empty workspace.
@@ -1284,10 +1285,15 @@ impl WorkspaceView {
     }
 
     /// Rebuild the app menus from the current settings: the「打开最近」
-    /// submenu and the checkmark states of the view / auto-save switches.
+    /// submenu, the auto-save checkmark and the view switches. The view
+    /// checkmarks report the active tab, not the settings.
     /// `Context` derefs to `App`, which owns the platform menu bar.
     fn refresh_app_menus(&mut self, cx: &mut Context<Self>) {
-        cx.set_menus(crate::app_menus(&self.settings));
+        let view = ViewSwitches {
+            line_numbers: self.active_doc().line_numbers,
+            soft_wrap: self.active_doc().soft_wrap,
+        };
+        cx.set_menus(crate::app_menus(&self.settings, view));
     }
 
     /// Recent document list, exposed for UI verification.
