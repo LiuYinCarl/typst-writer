@@ -589,6 +589,12 @@ fn menu_actions_dispatch_without_panicking(cx: &mut TestAppContext) {
     vcx.dispatch_action(ClearRecentFiles);
     vcx.run_until_parked();
     let _ = draw(vcx);
+    // The modal guard intentionally leaves the template picker open while
+    // background commands are dispatched. Close it before testing view
+    // switches, which are also blocked while a modal is active.
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    let _ = draw(vcx);
 
     // Appearance commands are real: the preference flips and persists in
     // the workspace settings (tests run without touching real storage).
