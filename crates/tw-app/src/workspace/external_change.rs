@@ -1,0 +1,180 @@
+//! External-change detection: the disk snapshot model, the re-stat pass on
+//! compile landings, and the「重新加载」/「保留我的版本」answers to the
+//! external-change note.
+
+use super::*;
+
+impl WorkspaceView {
+    /// Re-stat every open document's file and mark the ones whose disk state
+    /// no longer matches the snapshot taken at open/save/reload time. Runs on
+    /// compile landings: the cheapest steady moment after every relevant
+    /// interaction (edits settle, tabs switch, pins change, refresh runs) --
+    /// the UI toolkit keeps window-activation notifications private, so
+    /// there is no public re-focus hook to hang this on. The cost is one
+    /// stat per open document per compile.
+    pub(crate) fn refresh_external_changes(&mut self, cx: &mut Context<Self>) {
+        let mut noticed = false;
+        for doc in &mut self.documents {
+            // Sticky once noticed: a later compile must not clear the flag,
+            // because the disk still differs from the buffer's baseline.
+            // Only reload, keep-my-version or an explicit save resolve it.
+            if doc.file_path.is_none() || doc.external_changed {
+                continue;
+            }
+            let path = doc.file_path.clone();
+            if path
+                .as_deref()
+                .is_some_and(|path| disk_differs(doc.disk_snapshot, path))
+            {
+                doc.external_changed = true;
+                noticed = true;
+            }
+        }
+        if noticed {
+            cx.notify();
+        }
+    }
+
+    /// The「重新加载」click on the external-change note. A clean document
+    /// reloads from disk right away; a dirty one confirms first, because
+    /// reloading discards the unsaved edits and must never happen silently.
+    pub(crate) fn handle_external_reload_click(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.modal_open() {
+            return;
+        }
+        let doc = self.focus_doc();
+        if !doc.external_changed || doc.file_path.is_none() {
+            return;
+        }
+        if !doc.dirty {
+            self.reload_active_document_from_disk(window, cx);
+            return;
+        }
+        let prompt = window.prompt(
+            PromptLevel::Warning,
+            "文件已在磁盘上修改",
+            Some("重新加载会丢弃未保存的修改。"),
+            &[
+                PromptButton::ok("重新加载"),
+                PromptButton::cancel("取消"),
+                PromptButton::new("保留我的版本"),
+            ],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(choice) = prompt.await else {
+                return;
+            };
+            this.update_in(cx, |this, window, cx| match choice {
+                0 => this.reload_active_document_from_disk(window, cx),
+                2 => this.keep_active_document_version(window, cx),
+                _ => {
+                    this.focus_editor(window, cx);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Read the focused document's file back into the editor through the
+    /// per-document replace path ([`Self::load_document_at`]), which
+    /// recompiles, re-syncs the language-server entry and re-applies
+    /// diagnostics. The replace path also re-takes the disk snapshot, so the
+    /// note clears.
+    fn reload_active_document_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.focus_doc().file_path.clone() else {
+            return;
+        };
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                let ix = self.focus_doc_index();
+                self.load_document_at(ix, text, Some(path), window, cx);
+            }
+            Err(error) => {
+                self.show_command_notice(
+                    format!("无法重新加载 {}: {error}", path.display()),
+                    NoticeKind::Error,
+                    cx,
+                );
+            }
+        }
+    }
+
+    /// The「保留我的版本」answer: treat the disk content as already seen.
+    /// The buffer stays untouched and no recompile runs; the snapshot moves
+    /// to the file's current state so only later outside writes notify.
+    pub(crate) fn keep_active_document_version(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self.focus_doc().file_path.clone() else {
+            return;
+        };
+        let ix = self.focus_doc_index();
+        let doc = &mut self.documents[ix];
+        doc.disk_snapshot = DiskSnapshot::stat(&path);
+        doc.external_changed = false;
+        // The auto-save timer the pending conflict suppressed is gone: arm
+        // a fresh one so an auto-saved document with unsaved changes still
+        // settles onto the disk. A newer edit replaces this timer with its
+        // own, and a clean document lets the due check decline.
+        let version = self.documents[ix].changed_version;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(AUTO_SAVE_IDLE).await;
+            this.update(cx, |this, cx| this.auto_save_if_due(ix, version, cx))
+                .ok();
+        })
+        .detach();
+        self.focus_editor(window, cx);
+        cx.notify();
+    }
+}
+
+/// Disk state a document was last opened, saved or reloaded against:
+/// modification time plus size, all a stat can tell without reading the
+/// file back. A rewrite that preserves both values (same-size write inside
+/// one timestamp step) is indistinguishable at this cost; reloads of dirty
+/// documents additionally go through a confirmation, so nothing is ever
+/// silently overwritten.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DiskSnapshot {
+    pub(crate) mtime: Option<SystemTime>,
+    pub(crate) size: u64,
+}
+
+impl DiskSnapshot {
+    /// Snapshot `path`'s current disk state; `None` when the file cannot be
+    /// stated (missing or inaccessible).
+    pub(crate) fn stat(path: &Path) -> Option<Self> {
+        let metadata = std::fs::metadata(path).ok()?;
+        Some(Self {
+            mtime: metadata.modified().ok(),
+            size: metadata.len(),
+        })
+    }
+}
+
+/// Whether `current` describes a file state other than `baseline`. Either
+/// side missing (the file vanished, or there never was a baseline) never
+/// counts as a change: with nothing comparable, no note should fire.
+pub(crate) fn snapshot_differs(
+    baseline: Option<DiskSnapshot>,
+    current: Option<DiskSnapshot>,
+) -> bool {
+    match (baseline, current) {
+        (Some(baseline), Some(current)) => baseline != current,
+        _ => false,
+    }
+}
+
+/// Whether `path`'s disk state now differs from `baseline`.
+pub(crate) fn disk_differs(baseline: Option<DiskSnapshot>, path: &Path) -> bool {
+    snapshot_differs(baseline, DiskSnapshot::stat(path))
+}
