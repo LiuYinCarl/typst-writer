@@ -246,7 +246,7 @@ impl WorkspaceView {
     /// recorded only after a successful scroll, so a compile that lands later
     /// can retry the pending follow.
     pub(crate) fn sync_preview_to_cursor(&mut self, cx: &mut gpui::Context<Self>) {
-        let byte = self.active_doc().editor.read(cx).cursor();
+        let byte = self.focus_doc().editor.read(cx).cursor();
         if !self.settings.scroll_sync {
             return;
         }
@@ -295,7 +295,7 @@ impl WorkspaceView {
         if !self.entry_on_active_tab() {
             return;
         }
-        let byte = self.active_doc().editor.read(cx).cursor();
+        let byte = self.focus_doc().editor.read(cx).cursor();
         if self.synced_cursor_byte == Some(byte) {
             return;
         }
@@ -401,7 +401,7 @@ impl WorkspaceView {
         };
         // Acknowledge the caret before the editor scroll notifies its
         // observers (see the guard above).
-        let cursor = self.active_doc().editor.read(cx).cursor();
+        let cursor = self.focus_doc().editor.read(cx).cursor();
         self.synced_cursor_byte = Some(cursor);
         self.scroll_editor_to_byte(byte, cx);
     }
@@ -416,7 +416,7 @@ impl WorkspaceView {
         let Some(line) = tw_text::byte_to_line_col(&text, byte).map(|pos| pos.line as usize) else {
             return;
         };
-        self.active_doc().editor.update(cx, |editor, cx| {
+        self.focus_doc().editor.update(cx, |editor, cx| {
             let Some(line_height) = editor.line_height() else {
                 return;
             };

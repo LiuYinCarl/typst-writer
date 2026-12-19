@@ -764,22 +764,22 @@ impl WorkspaceView {
             .position(|doc| doc.file_path.as_deref() == Some(pinned))
     }
 
-    /// Whether the preview entry coincides with the tab on screen. Only then
-    /// do the editor caret and the compiled output share one byte space, so
-    /// the cursor-follow, the reverse scroll sync and the editor squiggles
-    /// are confined to this case.
+    /// Whether the preview entry coincides with the focused group's
+    /// document. Only then do the editor caret and the compiled output
+    /// share one byte space, so the cursor-follow, the reverse scroll sync
+    /// and the editor squiggles are confined to this case.
     pub(crate) fn entry_on_active_tab(&self) -> bool {
-        self.pinned_entry.is_none() || self.pinned_doc_index() == Some(self.active)
+        self.entry_on_doc(self.focus_doc_index())
     }
 
     /// Pages the preview pane shows: the pinned entry's when one is pinned
     /// (its own tab's slots, or the workspace-level slots while the entry
-    /// compiles from disk), the active document's otherwise.
+    /// compiles from disk), the focused document's otherwise.
     pub(crate) fn entry_pages(&self) -> &[Arc<gpui::RenderImage>] {
         match self.pinned_doc_index() {
             Some(ix) => &self.documents[ix].pages,
             None if self.pinned_entry.is_some() => &self.pinned_pages,
-            None => &self.active_doc().pages,
+            None => &self.focus_doc().pages,
         }
     }
 
@@ -788,7 +788,7 @@ impl WorkspaceView {
         match self.pinned_doc_index() {
             Some(ix) => &self.documents[ix].page_sizes,
             None if self.pinned_entry.is_some() => &self.pinned_page_sizes,
-            None => &self.active_doc().page_sizes,
+            None => &self.focus_doc().page_sizes,
         }
     }
 
@@ -798,7 +798,7 @@ impl WorkspaceView {
         match self.pinned_doc_index() {
             Some(ix) => self.documents[ix].last_output.clone(),
             None if self.pinned_entry.is_some() => self.pinned_last_output.clone(),
-            None => self.active_doc().last_output.clone(),
+            None => self.focus_doc().last_output.clone(),
         }
     }
 
@@ -807,7 +807,7 @@ impl WorkspaceView {
         match self.pinned_doc_index() {
             Some(ix) => &self.documents[ix].compile_status,
             None if self.pinned_entry.is_some() => &self.pinned_status,
-            None => &self.active_doc().compile_status,
+            None => &self.focus_doc().compile_status,
         }
     }
 
@@ -816,7 +816,7 @@ impl WorkspaceView {
         match self.pinned_doc_index() {
             Some(ix) => &self.documents[ix].engine_diagnostics,
             None if self.pinned_entry.is_some() => &self.pinned_engine_diagnostics,
-            None => &self.active_doc().engine_diagnostics,
+            None => &self.focus_doc().engine_diagnostics,
         }
     }
 
@@ -828,7 +828,7 @@ impl WorkspaceView {
         if self.modal_open() {
             return;
         }
-        let Some(path) = self.active_doc().file_path.clone() else {
+        let Some(path) = self.focus_doc().file_path.clone() else {
             self.show_command_notice(
                 "未存储的文档无法设为预览入口，请先存储",
                 NoticeKind::Error,
@@ -857,7 +857,7 @@ impl WorkspaceView {
         }
         self.clear_pinned_slots();
         self.reset_preview_follow();
-        self.active_doc_mut().compile_status = CompileStatus::Compiling;
+        self.focus_doc_mut().compile_status = CompileStatus::Compiling;
         self.submit_entry(cx);
         cx.notify();
     }
@@ -898,9 +898,10 @@ impl WorkspaceView {
         .detach();
         // Caret moves surface as editor notifications (there is no dedicated
         // selection event), the same signal the status bar's cursor label
-        // observes. They drive the preview scroll follow.
+        // observes. They drive the preview scroll follow of the focused
+        // group's document.
         cx.observe(&editor, move |this, _, cx| {
-            if this.active == ix {
+            if this.focus_doc_index() == ix {
                 this.schedule_cursor_sync(cx);
             }
         })
@@ -908,8 +909,8 @@ impl WorkspaceView {
     }
 
     /// Give keyboard focus to the document, where typing belongs.
-    /// The editor entity of the active document, for tests and future
-    /// integrations that need to drive the text surface directly.
+    /// The editor entity of the left group's document, for tests and future
+    /// integrations that need to drive the main text surface directly.
     pub fn editor_entity(&self) -> &Entity<EditorState> {
         &self.active_doc().editor
     }
@@ -945,7 +946,7 @@ impl WorkspaceView {
     }
 
     pub fn focus_editor(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.active_doc()
+        self.focus_doc()
             .editor
             .update(cx, |editor, cx| editor.focus(window, cx));
     }
@@ -958,7 +959,7 @@ impl WorkspaceView {
         if self.modal_open() {
             return;
         }
-        self.active_doc()
+        self.focus_doc()
             .editor
             .update(cx, |editor, cx| editor.open_search(replace_mode, cx));
     }
@@ -1041,7 +1042,7 @@ impl WorkspaceView {
                             this.pinned_engine_diagnostics = diagnostics;
                         }
                         None => {
-                            let doc = this.active_doc_mut();
+                            let doc = this.focus_doc_mut();
                             doc.compiled_version = version;
                             doc.pages = pages;
                             doc.page_sizes = sizes;
@@ -1055,10 +1056,11 @@ impl WorkspaceView {
                     // text on screen: the pinned entry's diagnostics speak
                     // another file's byte space.
                     if !this.lsp_bridge_ready && this.entry_on_active_tab() {
-                        let text = this.editor_text(cx);
-                        this.apply_editor_diagnostics(&text, cx);
+                        let ix = this.focus_doc_index();
+                        let text = this.documents[ix].editor_text(cx);
+                        this.apply_doc_diagnostics(ix, &text, cx);
                     }
-                    let cursor = this.active_doc().editor.read(cx).cursor();
+                    let cursor = this.focus_doc().editor.read(cx).cursor();
                     // The reverse follow acknowledges the caret into
                     // `synced_cursor_byte` (see `sync_editor_to_preview`), so
                     // a recompile never yanks the preview away from a page
@@ -1110,7 +1112,8 @@ impl WorkspaceView {
 
         // Wire the tinymist-backed providers into the editor (completion,
         // hover, go-to-definition).
-        self.install_lsp_providers(client.clone(), uri.clone(), cx);
+        let ix = self.active;
+        self.install_lsp_providers(ix, client.clone(), uri.clone(), cx);
 
         self.lsp = Some(crate::providers::ConnectedLsp { client });
         self.lsp_bridge_ready = true;
@@ -1172,9 +1175,11 @@ impl WorkspaceView {
                         file: None,
                     })
                     .collect();
-                if ix == self.active && self.lsp_bridge_ready {
+                // Every group's editor paints its own document's results,
+                // so both visible tabs stay current.
+                if self.doc_on_screen(ix) && self.lsp_bridge_ready {
                     let text = self.documents[ix].editor_text(cx);
-                    self.apply_editor_diagnostics(&text, cx);
+                    self.apply_doc_diagnostics(ix, &text, cx);
                 }
                 cx.notify();
             }
@@ -1187,8 +1192,9 @@ impl WorkspaceView {
                     doc.lsp_diagnostics.clear();
                 }
                 self.clear_lsp_providers(cx);
-                let text = self.editor_text(cx);
-                self.apply_editor_diagnostics(&text, cx);
+                let ix = self.focus_doc_index();
+                let text = self.documents[ix].editor_text(cx);
+                self.apply_doc_diagnostics(ix, &text, cx);
                 cx.notify();
             }
         }
@@ -1196,12 +1202,13 @@ impl WorkspaceView {
 
     fn install_lsp_providers(
         &self,
+        ix: usize,
         client: tw_lsp::ClientHandle,
         uri: String,
         cx: &mut Context<Self>,
     ) {
         let bridge = std::rc::Rc::new(crate::providers::LspBridge { client, uri });
-        self.active_doc().editor.update(cx, |ed, cx| {
+        self.documents[ix].editor.update(cx, |ed, cx| {
             let lsp = ed.lsp_mut();
             lsp.completion_provider = Some(bridge.clone());
             lsp.hover_provider = Some(bridge.clone());
@@ -1247,8 +1254,10 @@ impl WorkspaceView {
             lsp.client.did_open(&uri, text);
             self.documents[ix].lsp_open = true;
         }
-        if ix == self.active {
-            self.install_lsp_providers(lsp.client.clone(), uri, cx);
+        // Every group showing the document wires its own providers: the
+        // bridge is per editor and speaks this document's URI.
+        if self.doc_on_screen(ix) {
+            self.install_lsp_providers(ix, lsp.client.clone(), uri, cx);
         }
     }
 
@@ -1267,8 +1276,9 @@ impl WorkspaceView {
         self.documents[ix].lsp_open = false;
     }
 
+    /// The focused document's current text.
     pub fn editor_text(&self, cx: &App) -> String {
-        self.active_doc().editor.read(cx).value().to_string()
+        self.focus_doc().editor.read(cx).value().to_string()
     }
 
     /// Compile the current preview entry and wake the thread. This owns the
@@ -1291,7 +1301,7 @@ impl WorkspaceView {
     /// active document, exactly as before the pin existed.
     fn entry_compile_inputs(&self, cx: &App) -> (String, Vec<(String, String)>, Option<PathBuf>) {
         let Some(pinned) = self.pinned_entry.clone() else {
-            let doc = self.active_doc();
+            let doc = self.focus_doc();
             return (
                 doc.editor_text(cx),
                 Vec::new(),
@@ -1409,7 +1419,7 @@ impl WorkspaceView {
                 add_engine_counts(&mut counts, &self.pinned_engine_diagnostics);
             }
             None => {
-                let doc = self.active_doc();
+                let doc = self.focus_doc();
                 if self.lsp_bridge_ready {
                     for entry in &doc.lsp_diagnostics {
                         counts.add(entry.severity);
@@ -1435,16 +1445,20 @@ impl WorkspaceView {
         }
         let version = self.documents[ix].changed_version;
 
-        // Only the visible document can receive edits; guard the pipelines
-        // anyway so a programmatic change to a background tab cannot hijack
-        // the engine or the language server.
-        if ix == self.active {
+        // Only a document visible in either group can receive edits; guard
+        // the pipelines anyway so a programmatic change to a background tab
+        // cannot hijack the engine or the language server.
+        if self.doc_on_screen(ix) {
             // Live preview off pauses the compile pipeline; the language
             // server still receives every change, so diagnostics keep
             // flowing. The compile targets the preview entry: while a pin
             // points at another file, editing an imported chapter keeps
-            // recompiling the pinned document (through the shadowed buffer).
-            if self.settings.live_preview {
+            // recompiling the pinned document (through the shadowed
+            // buffer); without a pin only an edit of the entry's own
+            // document can change what the entry compiles to.
+            if self.settings.live_preview
+                && (self.pinned_entry.is_some() || ix == self.focus_doc_index())
+            {
                 self.submit_entry(cx);
             }
             if let Some(lsp) = self.lsp.as_ref() {
@@ -1463,11 +1477,11 @@ impl WorkspaceView {
                     .documents
                     .get(ix)
                     .is_some_and(|doc| doc.changed_version == version)
-                    && ix == this.active
+                    && ix == this.focus_doc_index()
                     && !this.lsp_bridge_ready
                 {
-                    let text = this.editor_text(cx);
-                    this.apply_editor_diagnostics(&text, cx);
+                    let text = this.documents[ix].editor_text(cx);
+                    this.apply_doc_diagnostics(ix, &text, cx);
                 }
             })
             .ok();
@@ -1682,8 +1696,8 @@ impl WorkspaceView {
     /// `Context` derefs to `App`, which owns the platform menu bar.
     fn refresh_app_menus(&mut self, cx: &mut Context<Self>) {
         let view = ViewSwitches {
-            line_numbers: self.active_doc().line_numbers,
-            soft_wrap: self.active_doc().soft_wrap,
+            line_numbers: self.focus_doc().line_numbers,
+            soft_wrap: self.focus_doc().soft_wrap,
         };
         cx.set_menus(crate::app_menus(&self.settings, view));
     }
@@ -1714,7 +1728,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let text = tw_symbols::unicode_form(entry);
-        self.active_doc().editor.update(cx, |ed, cx| {
+        self.focus_doc().editor.update(cx, |ed, cx| {
             ed.insert(text, window, cx);
         });
         self.usage.record_use(&entry.path);
@@ -1769,8 +1783,8 @@ impl WorkspaceView {
     /// from. Outline entries, diagnostics and preview clicks all come
     /// through here, so every jump leaves one back step behind.
     pub fn jump_to_byte(&mut self, byte: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let current = self.active_doc().editor.read(cx).cursor_position();
-        self.active_doc_mut().cursor_history.record(current);
+        let current = self.focus_doc().editor.read(cx).cursor_position();
+        self.focus_doc_mut().cursor_history.record(current);
         let text = self.editor_text(cx);
         let Some(pos) = tw_text::byte_to_utf16_pos(&text, byte) else {
             return;
@@ -1815,7 +1829,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.active_doc().editor.update(cx, |ed, cx| {
+        self.focus_doc().editor.update(cx, |ed, cx| {
             ed.set_cursor_position(pos, window, cx);
         });
         cx.notify();
@@ -1826,8 +1840,8 @@ impl WorkspaceView {
         if self.modal_open() {
             return;
         }
-        let current = self.active_doc().editor.read(cx).cursor_position();
-        let Some(pos) = self.active_doc_mut().cursor_history.back(current) else {
+        let current = self.focus_doc().editor.read(cx).cursor_position();
+        let Some(pos) = self.focus_doc_mut().cursor_history.back(current) else {
             return;
         };
         self.move_cursor_to(pos, window, cx);
@@ -1838,8 +1852,8 @@ impl WorkspaceView {
         if self.modal_open() {
             return;
         }
-        let current = self.active_doc().editor.read(cx).cursor_position();
-        let Some(pos) = self.active_doc_mut().cursor_history.forward(current) else {
+        let current = self.focus_doc().editor.read(cx).cursor_position();
+        let Some(pos) = self.focus_doc_mut().cursor_history.forward(current) else {
             return;
         };
         self.move_cursor_to(pos, window, cx);
@@ -1903,7 +1917,7 @@ impl WorkspaceView {
         let workspace = cx.entity().downgrade();
         let text = self.editor_text(cx);
         let initial_text = self
-            .active_doc()
+            .focus_doc()
             .editor
             .read(cx)
             .selections()
@@ -2017,7 +2031,7 @@ impl WorkspaceView {
         if self.modal_open() {
             return;
         }
-        let Some(document) = self.active_doc().file_path.clone() else {
+        let Some(document) = self.focus_doc().file_path.clone() else {
             self.show_command_notice("请先保存文档后再插入图像", NoticeKind::Error, cx);
             return;
         };
@@ -2095,7 +2109,7 @@ impl WorkspaceView {
 
     fn document_matches(&self, generation: u64, document: &Path) -> bool {
         self.document_generation == generation
-            && self.active_doc().file_path.as_deref() == Some(document)
+            && self.focus_doc().file_path.as_deref() == Some(document)
     }
 
     fn cancel_stale_image_insert(&mut self, cx: &mut Context<Self>) {
@@ -2235,11 +2249,11 @@ impl WorkspaceView {
             .count()
     }
 
-    /// `(chars, words, lines)` of the active document -- the numbers the
+    /// `(chars, words, lines)` of the focused document -- the numbers the
     /// status bar reports -- exposed for UI verification.
     #[doc(hidden)]
     pub fn active_document_stats_for_testing(&self) -> (usize, usize, usize) {
-        let stats = &self.active_doc().stats;
+        let stats = &self.focus_doc().stats;
         (stats.chars, stats.words, stats.lines)
     }
 
@@ -2276,11 +2290,12 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// Replace the content and path of the active document. Used by the
-    /// command line startup path and tests; interactive commands open a
-    /// separate tab instead.
-    pub fn load_document(
+    /// Replace the content and path of the document at `ix`. Used by the
+    /// command line startup path and the external-change reload; interactive
+    /// commands open a separate tab instead.
+    fn load_document_at(
         &mut self,
+        ix: usize,
         text: String,
         path: Option<PathBuf>,
         window: &mut Window,
@@ -2295,7 +2310,7 @@ impl WorkspaceView {
             // document never shares a URI or label with another tab.
             self.untitled_count += 1;
             let ordinal = self.untitled_count;
-            let doc = self.active_doc_mut();
+            let doc = &mut self.documents[ix];
             doc.file_path = path;
             doc.disk_snapshot = disk_snapshot;
             doc.external_changed = false;
@@ -2331,10 +2346,23 @@ impl WorkspaceView {
         // must not scroll the editor onto a stale page.
         self.reset_preview_follow();
         self.submit_entry(cx);
-        self.lsp_sync_document_uri(self.active, &text, cx);
-        self.apply_editor_diagnostics(&text, cx);
+        self.lsp_sync_document_uri(ix, &text, cx);
+        self.apply_doc_diagnostics(ix, &text, cx);
         self.focus_editor(window, cx);
         cx.notify();
+    }
+
+    /// [`Self::load_document_at`] for the left group's document. The command
+    /// line startup path and tests land here.
+    pub fn load_document(
+        &mut self,
+        text: String,
+        path: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ix = self.active;
+        self.load_document_at(ix, text, path, window, cx);
     }
 
     /// Open `text` as a new tab and make it active, backed by `path` when
@@ -2641,9 +2669,9 @@ impl WorkspaceView {
                 self.record_recent_file(&path, cx);
                 if path_changed {
                     self.documents[ix].compile_status = CompileStatus::Compiling;
-                    if ix == self.active {
+                    if ix == self.focus_doc_index() {
                         self.submit_entry(cx);
-                        self.apply_editor_diagnostics(&text, cx);
+                        self.apply_doc_diagnostics(ix, &text, cx);
                     }
                     self.lsp_sync_document_uri(ix, &text, cx);
                 }
@@ -2656,9 +2684,10 @@ impl WorkspaceView {
         }
     }
 
-    /// [`Self::save_document_to`] for the active document.
+    /// [`Self::save_document_to`] for the focused document.
     fn write_active_document_to(&mut self, path: PathBuf, cx: &mut Context<Self>) -> bool {
-        self.save_document_to(self.active, path, cx)
+        let ix = self.focus_doc_index();
+        self.save_document_to(ix, path, cx)
     }
 
     /// Re-stat every open document's file and mark the ones whose disk state
@@ -2702,7 +2731,7 @@ impl WorkspaceView {
         if self.modal_open() {
             return;
         }
-        let doc = self.active_doc();
+        let doc = self.focus_doc();
         if !doc.external_changed || doc.file_path.is_none() {
             return;
         }
@@ -2738,16 +2767,20 @@ impl WorkspaceView {
         .detach();
     }
 
-    /// Read the active document's file back into the editor through the
-    /// per-document replace path ([`Self::load_document`]), which recompiles,
-    /// re-syncs the language-server entry and re-applies diagnostics. The
-    /// replace path also re-takes the disk snapshot, so the note clears.
+    /// Read the focused document's file back into the editor through the
+    /// per-document replace path ([`Self::load_document_at`]), which
+    /// recompiles, re-syncs the language-server entry and re-applies
+    /// diagnostics. The replace path also re-takes the disk snapshot, so the
+    /// note clears.
     fn reload_active_document_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(path) = self.active_doc().file_path.clone() else {
+        let Some(path) = self.focus_doc().file_path.clone() else {
             return;
         };
         match std::fs::read_to_string(&path) {
-            Ok(text) => self.load_document(text, Some(path), window, cx),
+            Ok(text) => {
+                let ix = self.focus_doc_index();
+                self.load_document_at(ix, text, Some(path), window, cx);
+            }
             Err(error) => {
                 self.show_command_notice(
                     format!("无法重新加载 {}: {error}", path.display()),
@@ -2766,17 +2799,17 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(path) = self.active_doc().file_path.clone() else {
+        let Some(path) = self.focus_doc().file_path.clone() else {
             return;
         };
-        let doc = self.active_doc_mut();
+        let ix = self.focus_doc_index();
+        let doc = &mut self.documents[ix];
         doc.disk_snapshot = DiskSnapshot::stat(&path);
         doc.external_changed = false;
         // The auto-save timer the pending conflict suppressed is gone: arm
         // a fresh one so an auto-saved document with unsaved changes still
         // settles onto the disk. A newer edit replaces this timer with its
         // own, and a clean document lets the due check decline.
-        let ix = self.active;
         let version = self.documents[ix].changed_version;
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(AUTO_SAVE_IDLE).await;
@@ -2792,7 +2825,7 @@ impl WorkspaceView {
         if self.modal_open() {
             return;
         }
-        match self.active_doc().file_path.clone() {
+        match self.focus_doc().file_path.clone() {
             Some(path) => {
                 let _ = self.write_active_document_to(path, cx);
                 cx.notify();
@@ -3078,7 +3111,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let document = self.active_doc().file_path.clone();
+        let document = self.focus_doc().file_path.clone();
         let engine = Arc::clone(&self.engine);
         // Like the PDF path, PNG export follows the preview entry so the
         // exported pages match what the preview shows.
@@ -3159,7 +3192,7 @@ impl WorkspaceView {
         }
         let text = self.editor_text(cx);
         let Some((range, _reversed)) = self
-            .active_doc()
+            .focus_doc()
             .editor
             .read(cx)
             .selections()
@@ -3169,7 +3202,7 @@ impl WorkspaceView {
             return;
         };
         let plan = transform(&text, range);
-        self.active_doc().editor.update(cx, |editor, cx| {
+        self.focus_doc().editor.update(cx, |editor, cx| {
             // Replace only the markers' span, so the viewport stays put and
             // the whole operation undoes as one step.
             editor.set_selections(vec![(plan.replaced, false)], cx);
@@ -3332,7 +3365,7 @@ impl WorkspaceView {
     /// Apply a zoom step (or a reset) to the pane that owns zoom commands.
     fn zoom_focused(&mut self, delta: Option<f32>, window: &mut Window, cx: &mut Context<Self>) {
         let editor_focused = self
-            .active_doc()
+            .focus_doc()
             .editor
             .read(cx)
             .focus_handle(cx)
@@ -3468,44 +3501,44 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// Whether the active tab shows the line-number gutter, exposed for UI
+    /// Whether the focused tab shows the line-number gutter, exposed for UI
     /// verification.
     pub fn line_numbers_enabled(&self) -> bool {
-        self.active_doc().line_numbers
+        self.focus_doc().line_numbers
     }
 
-    /// Toggle the line-number gutter of the active tab and apply it to its
+    /// Toggle the line-number gutter of the focused tab and apply it to its
     /// editor. View switches are per tab: the persisted switches only seed
     /// the tabs opened afterwards and stay untouched here.
     pub(crate) fn toggle_line_numbers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let shown = {
-            let doc = self.active_doc_mut();
+            let doc = self.focus_doc_mut();
             doc.line_numbers = !doc.line_numbers;
             doc.line_numbers
         };
-        self.active_doc().editor.update(cx, |editor, cx| {
+        self.focus_doc().editor.update(cx, |editor, cx| {
             editor.set_line_number(shown, window, cx);
         });
         self.refresh_app_menus(cx);
         cx.notify();
     }
 
-    /// Whether long lines wrap at the pane width in the active tab,
+    /// Whether long lines wrap at the pane width in the focused tab,
     /// exposed for UI verification.
     pub fn soft_wrap_enabled(&self) -> bool {
-        self.active_doc().soft_wrap
+        self.focus_doc().soft_wrap
     }
 
-    /// Toggle soft wrap in the active tab and apply it to its editor. The
+    /// Toggle soft wrap in the focused tab and apply it to its editor. The
     /// state setter re-lays the text out and keeps the viewport sane across
     /// the change; other tabs keep their own wrap state.
     pub(crate) fn toggle_soft_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let wrap = {
-            let doc = self.active_doc_mut();
+            let doc = self.focus_doc_mut();
             doc.soft_wrap = !doc.soft_wrap;
             doc.soft_wrap
         };
-        self.active_doc().editor.update(cx, |editor, cx| {
+        self.focus_doc().editor.update(cx, |editor, cx| {
             editor.set_soft_wrap(wrap, window, cx);
         });
         self.refresh_app_menus(cx);
@@ -3527,18 +3560,18 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// Whether the active document's text differs from the last load or
+    /// Whether the focused document's text differs from the last load or
     /// save, exposed for UI verification.
     pub fn is_dirty(&self) -> bool {
-        self.active_doc().dirty
+        self.focus_doc().dirty
     }
 
     /// Version of the newest compile output the engine delivered for the
-    /// active document, exposed for UI verification of the live-preview
+    /// focused document, exposed for UI verification of the live-preview
     /// pause (edits made while the preview is paused never advance it).
     #[doc(hidden)]
     pub fn compiled_version(&self) -> u64 {
-        self.active_doc().compiled_version
+        self.focus_doc().compiled_version
     }
 
     /// Appearance preference shown in the view menu, exposed for UI
@@ -3873,7 +3906,7 @@ impl WorkspaceView {
     pub(crate) fn effective_diagnostics(&self, cx: &App) -> Vec<DiagEntry> {
         // The panel reports the preview entry's results, so its scope always
         // matches what the preview compiled. Without a pin the entry is the
-        // active document and nothing changes.
+        // focused document and nothing changes.
         if let Some(ix) = self.pinned_doc_index() {
             let doc = &self.documents[ix];
             if self.lsp_bridge_ready {
@@ -3893,7 +3926,7 @@ impl WorkspaceView {
                 .unwrap_or_default();
             return convert_engine_diagnostics(&self.pinned_engine_diagnostics, &text);
         }
-        let doc = self.active_doc();
+        let doc = self.focus_doc();
         if self.lsp_bridge_ready {
             doc.lsp_diagnostics.clone()
         } else {
@@ -4080,7 +4113,9 @@ impl Render for WorkspaceView {
                 if this.modal_open() {
                     return;
                 }
-                let id = this.active_doc().id;
+                // cmd-w closes the focused group's document; with the split
+                // closed that is simply the active tab.
+                let id = this.focus_doc().id;
                 this.request_close_document(id, window, cx);
             }))
             .on_action(cx.listener(|this, _: &Quit, window, cx| {
@@ -4118,7 +4153,7 @@ impl Render for WorkspaceView {
                 match this.pinned_doc_index() {
                     Some(ix) => this.documents[ix].compile_status = CompileStatus::Compiling,
                     None if this.pinned_entry.is_some() => this.clear_pinned_slots(),
-                    None => this.active_doc_mut().compile_status = CompileStatus::Compiling,
+                    None => this.focus_doc_mut().compile_status = CompileStatus::Compiling,
                 }
                 cx.notify();
             }))
