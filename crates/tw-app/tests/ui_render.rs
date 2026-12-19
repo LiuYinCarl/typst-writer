@@ -617,8 +617,9 @@ fn menu_actions_dispatch_without_panicking(cx: &mut TestAppContext) {
         tw_app::settings::ThemeModeSetting::System
     );
 
-    // The view / file switches are real too: each command flips its setting,
-    // and a second dispatch restores it.
+    // The view / file switches are real too: each command flips the
+    // active tab's (or the workspace's) switch, and a second dispatch
+    // restores it.
     let switch_of = |view: &gpui::Entity<WorkspaceView>,
                      vcx: &mut gpui::VisualTestContext,
                      read: fn(&WorkspaceView) -> bool| {
@@ -1783,6 +1784,106 @@ fn persisted_switches_apply_at_startup(cx: &mut TestAppContext) {
         texts.join("\n").contains("你好，typst-writer"),
         "the editor should expose the demo document: {texts:?}"
     );
+}
+
+/// `(line_numbers, soft_wrap)` of tab `ix`, through the workspace hook.
+fn view_switches(
+    view: &gpui::Entity<WorkspaceView>,
+    vcx: &mut gpui::VisualTestContext,
+    ix: usize,
+) -> Option<(bool, bool)> {
+    vcx.update(|_, cx| view.read_with(cx, |view, _| view.document_view_switches_for_testing(ix)))
+}
+
+/// The line-number gutter width the active editor laid out with. A code
+/// editor reserves a fixed hitbox column even with the numbers hidden, so
+/// the assertions compare widths: showing the numbers makes it wider.
+fn active_gutter_width(
+    view: &gpui::Entity<WorkspaceView>,
+    vcx: &mut gpui::VisualTestContext,
+) -> gpui::Pixels {
+    vcx.update(|_, cx| {
+        view.read_with(cx, |view, cx| {
+            view.editor_entity().read(cx).line_number_width()
+        })
+    })
+}
+
+#[gpui::test]
+fn view_switches_stay_per_tab(cx: &mut TestAppContext) {
+    use tw_app::{ToggleLineNumbers, ToggleSoftWrap};
+
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    let _ = draw(vcx);
+
+    // Defaults: the demo tab shows the gutter and wraps.
+    assert_eq!(view_switches(&view, vcx, 0), Some((true, true)));
+    let _ = draw(vcx);
+    let gutter_shown = active_gutter_width(&view, vcx);
+
+    // The first toggle moves only the active tab; the persisted switches
+    // that seed future tabs stay untouched.
+    vcx.dispatch_action(ToggleLineNumbers);
+    vcx.dispatch_action(ToggleSoftWrap);
+    vcx.run_until_parked();
+    assert_eq!(view_switches(&view, vcx, 0), Some((false, false)));
+
+    // A second tab seeds from the persisted default (still on), while the
+    // first tab keeps its switched-off state.
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.open_document_tab_for_testing("= 第二个标签\n".to_string(), None, window, cx)
+        });
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.active_tab_for_testing())),
+        1
+    );
+    assert_eq!(view_switches(&view, vcx, 1), Some((true, true)));
+    assert_eq!(view_switches(&view, vcx, 0), Some((false, false)));
+
+    // Switching tabs brings the view state back: the demo tab's editor
+    // hides the gutter again after the switch re-applies its state.
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| view.switch_to_tab_for_testing(0, window, cx));
+    });
+    vcx.run_until_parked();
+    assert!(
+        !vcx.update(|_, cx| view.read_with(cx, |view, _| view.line_numbers_enabled())),
+        "the demo tab keeps its gutter switched off"
+    );
+    assert!(
+        !vcx.update(|_, cx| view.read_with(cx, |view, _| view.soft_wrap_enabled())),
+        "the demo tab keeps wrap switched off"
+    );
+    let _ = draw(vcx);
+    let gutter_hidden = active_gutter_width(&view, vcx);
+    assert!(
+        gutter_hidden < gutter_shown,
+        "the demo tab's editor lays out without the numbers: {gutter_hidden} < {gutter_shown}"
+    );
+
+    // And the second tab shows the gutter again.
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| view.switch_to_tab_for_testing(1, window, cx));
+    });
+    vcx.run_until_parked();
+    assert!(vcx.update(|_, cx| view.read_with(cx, |view, _| view.line_numbers_enabled())));
+    let _ = draw(vcx);
+    let gutter_shown_again = active_gutter_width(&view, vcx);
+    assert!(
+        gutter_shown_again > gutter_hidden,
+        "the second tab's editor lays out with the numbers: {gutter_shown_again} > {gutter_hidden}"
+    );
+
+    // The global shortcut only moves the active tab: toggling wrap on the
+    // second tab leaves the demo tab's switches alone.
+    vcx.dispatch_action(ToggleSoftWrap);
+    vcx.run_until_parked();
+    assert_eq!(view_switches(&view, vcx, 1), Some((true, false)));
+    assert_eq!(view_switches(&view, vcx, 0), Some((false, false)));
 }
 
 /// The editor cursor's 0-based line, read through the live entity.

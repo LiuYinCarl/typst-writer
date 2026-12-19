@@ -57,9 +57,11 @@ pub struct Settings {
     /// view. The linkage only reads the newest compile output; it never
     /// triggers a recompile.
     pub scroll_sync: bool,
-    /// Whether the source editor shows the line-number gutter.
+    /// Whether a newly opened tab shows the line-number gutter. The view
+    /// switches are per tab once opened; this only seeds new tabs.
     pub line_numbers: bool,
-    /// Whether long source lines wrap at the pane width.
+    /// Whether long source lines wrap at the pane width in a newly opened
+    /// tab. Like [`Self::line_numbers`], this only seeds new tabs.
     pub soft_wrap: bool,
     /// Whether the document is written back to its file automatically after
     /// a short idle following each edit. Untitled documents are never
