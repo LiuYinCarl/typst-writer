@@ -117,7 +117,7 @@ impl WorkspaceView {
         // and an existing selection. An empty label falls back to the URL.
         let snippet = crate::link_dialog::link_snippet(&url, &text);
         self.apply_format(
-            |t, r| crate::insert::insert_literal(t, r, &snippet),
+            |t, r| tw_markup::insert::insert_literal(t, r, &snippet),
             window,
             cx,
         );
@@ -143,9 +143,9 @@ impl WorkspaceView {
                     if let Some(workspace) = ws_insert.upgrade() {
                         workspace.update(cx, |this, cx| {
                             this.table_dialog = None;
-                            let snippet = crate::insert::table_skeleton(rows, cols);
+                            let snippet = tw_markup::insert::table_skeleton(rows, cols);
                             this.apply_format(
-                                |t, r| crate::insert::insert_literal(t, r, &snippet),
+                                |t, r| tw_markup::insert::insert_literal(t, r, &snippet),
                                 window,
                                 cx,
                             );

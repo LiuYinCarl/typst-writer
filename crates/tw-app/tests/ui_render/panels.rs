@@ -93,7 +93,7 @@ fn text_color_opens_the_palette_overlay_and_closes(cx: &mut TestAppContext) {
 fn outline_parses_two_levels_with_titles_and_offsets() {
     // Pure-function level: one entry per heading with its level, trimmed
     // title and the byte offset of the heading line.
-    let entries = tw_app::outline::outline("= 一级标题\n正文段落\n== 二级标题\n");
+    let entries = tw_markup::outline::outline("= 一级标题\n正文段落\n== 二级标题\n");
     assert_eq!(entries.len(), 2, "one entry per heading: {entries:?}");
     assert_eq!(entries[0].level, 1);
     assert_eq!(entries[0].title, "一级标题");

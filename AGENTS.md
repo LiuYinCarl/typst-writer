@@ -18,6 +18,7 @@ AI 代理与贡献者的开发说明。事实与命令以本文件为准。
 ```
 crates/
   tw-text/          文本底座：rope 封装、字节/UTF-16/行列坐标换算、编辑操作、文档统计
+  tw-markup/        纯逻辑：格式化/插入/大纲等 Typst 标记变换，无 GPUI
   tw-typst-engine/  进程内 typst：World 实现、专用线程编译、页面位图渲染、双向跳转、PDF 导出
   tw-lsp/           tinymist LSP 客户端：JSON-RPC over stdio、诊断/补全/hover/格式化、UTF-16 位置换算
   tw-symbols/       符号面板数据：codex 符号枚举、分类、模糊搜索、收藏/最近使用

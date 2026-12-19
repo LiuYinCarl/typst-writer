@@ -52,7 +52,7 @@ impl WorkspaceView {
             doc.page_sizes.clear();
             // A fresh document invalidates both the outline and the places
             // the cursor history points at.
-            doc.outline_entries = crate::outline::outline(&text);
+            doc.outline_entries = tw_markup::outline::outline(&text);
             doc.cursor_history = CursorHistory::default();
             doc.compile_status = CompileStatus::Compiling;
         }
@@ -131,7 +131,7 @@ impl WorkspaceView {
             compile_status: CompileStatus::Compiling,
             pages: Vec::new(),
             page_sizes: Vec::new(),
-            outline_entries: crate::outline::outline(&text),
+            outline_entries: tw_markup::outline::outline(&text),
             cursor_history: CursorHistory::default(),
         };
         self.documents.push(doc);

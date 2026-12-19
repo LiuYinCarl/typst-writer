@@ -156,14 +156,14 @@ impl WorkspaceView {
             // commands open their dialogs first.
             .on_action(cx.listener(|this, _: &InlineMath, window, cx| {
                 this.apply_format(
-                    |t, r| crate::insert::insert_snippet(t, r, crate::insert::INLINE_MATH),
+                    |t, r| tw_markup::insert::insert_snippet(t, r, tw_markup::insert::INLINE_MATH),
                     window,
                     cx,
                 )
             }))
             .on_action(cx.listener(|this, _: &BlockMath, window, cx| {
                 this.apply_format(
-                    |t, r| crate::insert::insert_snippet(t, r, crate::insert::BLOCK_MATH),
+                    |t, r| tw_markup::insert::insert_snippet(t, r, tw_markup::insert::BLOCK_MATH),
                     window,
                     cx,
                 )
@@ -179,14 +179,16 @@ impl WorkspaceView {
             )
             .on_action(cx.listener(|this, _: &InsertOutline, window, cx| {
                 this.apply_format(
-                    |t, r| crate::insert::insert_snippet(t, r, crate::insert::OUTLINE),
+                    |t, r| tw_markup::insert::insert_snippet(t, r, tw_markup::insert::OUTLINE),
                     window,
                     cx,
                 )
             }))
             .on_action(cx.listener(|this, _: &InsertHorizontalRule, window, cx| {
                 this.apply_format(
-                    |t, r| crate::insert::insert_snippet(t, r, crate::insert::HORIZONTAL_RULE),
+                    |t, r| {
+                        tw_markup::insert::insert_snippet(t, r, tw_markup::insert::HORIZONTAL_RULE)
+                    },
                     window,
                     cx,
                 )
@@ -217,7 +219,13 @@ impl WorkspaceView {
             )
             .on_action(cx.listener(|this, _: &ToggleBold, window, cx| {
                 this.apply_format(
-                    |t, r| crate::format::wrap_selection_plan(t, r, crate::format::CharStyle::Bold),
+                    |t, r| {
+                        tw_markup::format::wrap_selection_plan(
+                            t,
+                            r,
+                            tw_markup::format::CharStyle::Bold,
+                        )
+                    },
                     window,
                     cx,
                 )
@@ -225,7 +233,11 @@ impl WorkspaceView {
             .on_action(cx.listener(|this, _: &ToggleItalic, window, cx| {
                 this.apply_format(
                     |t, r| {
-                        crate::format::wrap_selection_plan(t, r, crate::format::CharStyle::Italic)
+                        tw_markup::format::wrap_selection_plan(
+                            t,
+                            r,
+                            tw_markup::format::CharStyle::Italic,
+                        )
                     },
                     window,
                     cx,
@@ -234,10 +246,10 @@ impl WorkspaceView {
             .on_action(cx.listener(|this, _: &ToggleUnderline, window, cx| {
                 this.apply_format(
                     |t, r| {
-                        crate::format::wrap_selection_plan(
+                        tw_markup::format::wrap_selection_plan(
                             t,
                             r,
-                            crate::format::CharStyle::Underline,
+                            tw_markup::format::CharStyle::Underline,
                         )
                     },
                     window,
@@ -247,7 +259,11 @@ impl WorkspaceView {
             .on_action(cx.listener(|this, _: &ToggleStrike, window, cx| {
                 this.apply_format(
                     |t, r| {
-                        crate::format::wrap_selection_plan(t, r, crate::format::CharStyle::Strike)
+                        tw_markup::format::wrap_selection_plan(
+                            t,
+                            r,
+                            tw_markup::format::CharStyle::Strike,
+                        )
                     },
                     window,
                     cx,
@@ -256,10 +272,10 @@ impl WorkspaceView {
             .on_action(cx.listener(|this, _: &ToggleHighlight, window, cx| {
                 this.apply_format(
                     |t, r| {
-                        crate::format::wrap_selection_plan(
+                        tw_markup::format::wrap_selection_plan(
                             t,
                             r,
-                            crate::format::CharStyle::Highlight,
+                            tw_markup::format::CharStyle::Highlight,
                         )
                     },
                     window,
@@ -267,12 +283,16 @@ impl WorkspaceView {
                 )
             }))
             .on_action(cx.listener(|this, _: &ClearFormatting, window, cx| {
-                this.apply_format(crate::format::clear_formatting_plan, window, cx)
+                this.apply_format(tw_markup::format::clear_formatting_plan, window, cx)
             }))
             .on_action(cx.listener(|this, _: &Blockquote, window, cx| {
                 this.apply_format(
                     |t, r| {
-                        crate::format::wrap_selection_plan(t, r, crate::format::CharStyle::Quote)
+                        tw_markup::format::wrap_selection_plan(
+                            t,
+                            r,
+                            tw_markup::format::CharStyle::Quote,
+                        )
                     },
                     window,
                     cx,
@@ -281,10 +301,10 @@ impl WorkspaceView {
             .on_action(cx.listener(|this, _: &AlignCenter, window, cx| {
                 this.apply_format(
                     |t, r| {
-                        crate::format::wrap_selection_plan(
+                        tw_markup::format::wrap_selection_plan(
                             t,
                             r,
-                            crate::format::CharStyle::AlignCenter,
+                            tw_markup::format::CharStyle::AlignCenter,
                         )
                     },
                     window,
@@ -294,10 +314,10 @@ impl WorkspaceView {
             .on_action(cx.listener(|this, _: &AlignLeft, window, cx| {
                 this.apply_format(
                     |t, r| {
-                        crate::format::wrap_selection_plan(
+                        tw_markup::format::wrap_selection_plan(
                             t,
                             r,
-                            crate::format::CharStyle::AlignLeft,
+                            tw_markup::format::CharStyle::AlignLeft,
                         )
                     },
                     window,
@@ -307,10 +327,10 @@ impl WorkspaceView {
             .on_action(cx.listener(|this, _: &AlignRight, window, cx| {
                 this.apply_format(
                     |t, r| {
-                        crate::format::wrap_selection_plan(
+                        tw_markup::format::wrap_selection_plan(
                             t,
                             r,
-                            crate::format::CharStyle::AlignRight,
+                            tw_markup::format::CharStyle::AlignRight,
                         )
                     },
                     window,
@@ -320,7 +340,11 @@ impl WorkspaceView {
             .on_action(cx.listener(|this, _: &Heading1, window, cx| {
                 this.apply_format(
                     |t, r| {
-                        crate::format::transform_lines_plan(t, r, crate::format::LineOp::Heading(1))
+                        tw_markup::format::transform_lines_plan(
+                            t,
+                            r,
+                            tw_markup::format::LineOp::Heading(1),
+                        )
                     },
                     window,
                     cx,
@@ -329,7 +353,11 @@ impl WorkspaceView {
             .on_action(cx.listener(|this, _: &Heading2, window, cx| {
                 this.apply_format(
                     |t, r| {
-                        crate::format::transform_lines_plan(t, r, crate::format::LineOp::Heading(2))
+                        tw_markup::format::transform_lines_plan(
+                            t,
+                            r,
+                            tw_markup::format::LineOp::Heading(2),
+                        )
                     },
                     window,
                     cx,
@@ -338,7 +366,11 @@ impl WorkspaceView {
             .on_action(cx.listener(|this, _: &Heading3, window, cx| {
                 this.apply_format(
                     |t, r| {
-                        crate::format::transform_lines_plan(t, r, crate::format::LineOp::Heading(3))
+                        tw_markup::format::transform_lines_plan(
+                            t,
+                            r,
+                            tw_markup::format::LineOp::Heading(3),
+                        )
                     },
                     window,
                     cx,
@@ -350,10 +382,10 @@ impl WorkspaceView {
             .on_action(cx.listener(|this, _: &HeadingPromote, window, cx| {
                 this.apply_format(
                     |t, r| {
-                        crate::format::transform_lines_plan(
+                        tw_markup::format::transform_lines_plan(
                             t,
                             r,
-                            crate::format::LineOp::HeadingShift(-1),
+                            tw_markup::format::LineOp::HeadingShift(-1),
                         )
                     },
                     window,
@@ -363,10 +395,10 @@ impl WorkspaceView {
             .on_action(cx.listener(|this, _: &HeadingDemote, window, cx| {
                 this.apply_format(
                     |t, r| {
-                        crate::format::transform_lines_plan(
+                        tw_markup::format::transform_lines_plan(
                             t,
                             r,
-                            crate::format::LineOp::HeadingShift(1),
+                            tw_markup::format::LineOp::HeadingShift(1),
                         )
                     },
                     window,
@@ -376,7 +408,11 @@ impl WorkspaceView {
             .on_action(cx.listener(|this, _: &CodeBlock, window, cx| {
                 this.apply_format(
                     |t, r| {
-                        crate::format::transform_lines_plan(t, r, crate::format::LineOp::CodeFence)
+                        tw_markup::format::transform_lines_plan(
+                            t,
+                            r,
+                            tw_markup::format::LineOp::CodeFence,
+                        )
                     },
                     window,
                     cx,
@@ -385,7 +421,11 @@ impl WorkspaceView {
             .on_action(cx.listener(|this, _: &BulletList, window, cx| {
                 this.apply_format(
                     |t, r| {
-                        crate::format::transform_lines_plan(t, r, crate::format::LineOp::BulletList)
+                        tw_markup::format::transform_lines_plan(
+                            t,
+                            r,
+                            tw_markup::format::LineOp::BulletList,
+                        )
                     },
                     window,
                     cx,
@@ -394,10 +434,10 @@ impl WorkspaceView {
             .on_action(cx.listener(|this, _: &OrderedList, window, cx| {
                 this.apply_format(
                     |t, r| {
-                        crate::format::transform_lines_plan(
+                        tw_markup::format::transform_lines_plan(
                             t,
                             r,
-                            crate::format::LineOp::OrderedList,
+                            tw_markup::format::LineOp::OrderedList,
                         )
                     },
                     window,

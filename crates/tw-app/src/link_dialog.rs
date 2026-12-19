@@ -18,7 +18,7 @@ use gpui_component::{ActiveTheme, Sizable as _, box_shadow, h_flex, v_flex};
 
 use crate::assets::Lucide;
 use crate::controls::SMALL_TEXT;
-use crate::insert::escape_typst_string;
+use tw_markup::insert::escape_typst_string;
 
 /// Width of the dialog card, in logical pixels.
 const DIALOG_WIDTH: f32 = 360.0;

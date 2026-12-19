@@ -210,12 +210,12 @@ fn link_snippet_and_table_skeleton_shape_their_output() {
     assert_eq!(tw_app::link_dialog::parse_link_request("   ", "x"), None);
 
     // The table skeleton carries the requested shape and a header row.
-    let skeleton = tw_app::insert::table_skeleton(3, 2);
+    let skeleton = tw_markup::insert::table_skeleton(3, 2);
     assert_eq!(
         skeleton,
         "#table(\n  columns: 2,\n  rows: 3,\n  [表头 1], [表头 2],\n  [ ], [ ],\n  [ ], [ ],\n)"
     );
-    let big = tw_app::insert::table_skeleton(4, 5);
+    let big = tw_markup::insert::table_skeleton(4, 5);
     assert_eq!(
         big.matches("[表头").count(),
         5,
