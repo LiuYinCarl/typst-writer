@@ -3416,3 +3416,245 @@ fn tree_highlight_and_dirty_dot_follow_the_active_tab(cx: &mut TestAppContext) {
     assert!(vcx.debug_bounds("tree-dirty-beta.typ").is_some());
     assert!(vcx.debug_bounds("tree-dirty-alpha.typ").is_none());
 }
+
+/// Draw until the external-change note appears (or the deadline passes):
+/// the detection re-stats the disk when a compile lands, so the note shows
+/// up one engine round-trip after「重新编译」.
+fn wait_for_external_note(vcx: &mut gpui::VisualTestContext) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        vcx.run_until_parked();
+        let _ = draw(vcx);
+        if vcx.debug_bounds("external-change").is_some() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the external-change note"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[gpui::test]
+fn external_change_note_appears_and_one_click_reload_restores_disk_text(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let doc = dir.path().join("doc.typ");
+    std::fs::write(&doc, "= v1\n").unwrap();
+
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    open_recent(vcx, doc.clone());
+    wait_for_bounds(vcx, "page-0");
+    let _ = draw(vcx);
+    assert!(
+        vcx.debug_bounds("external-change").is_none(),
+        "no note before an outside write"
+    );
+
+    // Another program rewrites the file; the next compile landing is the
+    // production moment where the disk is re-statted.
+    std::fs::write(&doc, "= v2 external\n").unwrap();
+    vcx.dispatch_action(tw_app::RefreshPreview);
+    wait_for_external_note(vcx);
+    assert!(
+        vcx.debug_bounds("external-keep").is_none(),
+        "a clean document offers reload only"
+    );
+    assert!(
+        !vcx.update(|_, cx| view.read_with(cx, |view, _| view.is_dirty())),
+        "the note must not dirty a clean document"
+    );
+
+    // One click reloads the disk text through the per-document replace
+    // path, which also recompiles.
+    let baseline = vcx.update(|_, cx| view.read_with(cx, |view, _| view.compiled_version()));
+    let reload = vcx.debug_bounds("external-reload").expect("reload button");
+    vcx.simulate_click(reload.center(), Modifiers::none());
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx))),
+        "= v2 external\n",
+        "reload pulls the disk content into the editor"
+    );
+    assert!(
+        !vcx.update(|_, cx| view.read_with(cx, |view, _| view.is_dirty())),
+        "a reloaded document is clean"
+    );
+    assert!(
+        vcx.debug_bounds("external-change").is_none(),
+        "the note clears once the disk text is loaded"
+    );
+    wait_for_version(&view, vcx, baseline + 1);
+
+    // The note stays quiet while the disk matches the new snapshot.
+    vcx.dispatch_action(tw_app::RefreshPreview);
+    wait_for_version(&view, vcx, baseline + 2);
+    let _ = draw(vcx);
+    assert!(vcx.debug_bounds("external-change").is_none());
+}
+
+#[gpui::test]
+fn external_change_with_local_edits_confirms_before_discarding(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let doc = dir.path().join("doc.typ");
+    std::fs::write(&doc, "= v1\n").unwrap();
+
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    open_recent(vcx, doc.clone());
+    wait_for_bounds(vcx, "page-0");
+
+    // A local edit plus an outside rewrite: the conflict case.
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.editor_entity()
+                .update(cx, |ed, cx| ed.insert("x".to_string(), window, cx));
+        });
+    });
+    assert!(vcx.update(|_, cx| view.read_with(cx, |view, _| view.is_dirty())));
+    std::fs::write(&doc, "= v2 external\n").unwrap();
+    vcx.dispatch_action(tw_app::RefreshPreview);
+    wait_for_external_note(vcx);
+    assert!(
+        vcx.debug_bounds("external-keep").is_some(),
+        "the dirty case offers the keep-my-version escape hatch"
+    );
+
+    // Reload asks first; cancelling keeps both the edits and the note.
+    let reload = vcx.debug_bounds("external-reload").expect("reload button");
+    vcx.simulate_click(reload.center(), Modifiers::none());
+    vcx.run_until_parked();
+    assert!(vcx.has_pending_prompt(), "a dirty reload must confirm");
+    vcx.simulate_prompt_answer("取消");
+    vcx.run_until_parked();
+    assert!(
+        vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)))
+            .starts_with("x"),
+        "cancel keeps the unsaved edit"
+    );
+    assert!(vcx.update(|_, cx| view.read_with(cx, |view, _| view.is_dirty())));
+    let _ = draw(vcx);
+    assert!(
+        vcx.debug_bounds("external-change").is_some(),
+        "cancel leaves the note up"
+    );
+
+    // Confirming discards the edits and loads the disk text.
+    let reload = vcx.debug_bounds("external-reload").expect("reload button");
+    vcx.simulate_click(reload.center(), Modifiers::none());
+    vcx.run_until_parked();
+    assert!(vcx.has_pending_prompt());
+    vcx.simulate_prompt_answer("重新加载");
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx))),
+        "= v2 external\n",
+        "confirming reload replaces the buffer with the disk text"
+    );
+    assert!(!vcx.update(|_, cx| view.read_with(cx, |view, _| view.is_dirty())));
+    let _ = draw(vcx);
+    assert!(vcx.debug_bounds("external-change").is_none());
+}
+
+#[gpui::test]
+fn keep_my_version_silences_the_note_and_updates_the_snapshot(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let doc = dir.path().join("doc.typ");
+    std::fs::write(&doc, "= v1\n").unwrap();
+
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    open_recent(vcx, doc.clone());
+    wait_for_bounds(vcx, "page-0");
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.editor_entity()
+                .update(cx, |ed, cx| ed.insert("x".to_string(), window, cx));
+        });
+    });
+    std::fs::write(&doc, "= v2 external\n").unwrap();
+    vcx.dispatch_action(tw_app::RefreshPreview);
+    wait_for_external_note(vcx);
+    assert!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.external_changed_for_testing(1)))
+            == Some(true),
+        "the active tab carries the notice"
+    );
+
+    // Keep mine: the buffer is untouched, the note clears and the snapshot
+    // moves to the disk's current state.
+    let keep = vcx.debug_bounds("external-keep").expect("keep button");
+    vcx.simulate_click(keep.center(), Modifiers::none());
+    vcx.run_until_parked();
+    assert!(
+        vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)))
+            .starts_with("x"),
+        "keep-my-version must not touch the buffer"
+    );
+    assert!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.external_changed_for_testing(1)))
+            == Some(false),
+        "keep-my-version clears the notice"
+    );
+    assert!(vcx.update(|_, cx| view.read_with(cx, |view, _| view.is_dirty())));
+
+    // The same disk content must not re-notify on later compiles.
+    let baseline = vcx.update(|_, cx| view.read_with(cx, |view, _| view.compiled_version()));
+    vcx.dispatch_action(tw_app::RefreshPreview);
+    wait_for_version(&view, vcx, baseline + 1);
+    let _ = draw(vcx);
+    assert!(vcx.debug_bounds("external-change").is_none());
+
+    // A fresh outside write re-notifies against the new baseline.
+    std::fs::write(&doc, "= v3 external\n").unwrap();
+    vcx.dispatch_action(tw_app::RefreshPreview);
+    wait_for_external_note(vcx);
+}
+
+#[gpui::test]
+fn auto_save_waits_while_an_external_change_is_pending(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let doc = dir.path().join("doc.typ");
+    std::fs::write(&doc, "= v1\n").unwrap();
+
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    open_recent(vcx, doc.clone());
+    wait_for_bounds(vcx, "page-0");
+
+    // Local edit + outside rewrite: auto-save must not silently decide the
+    // conflict while the note is up.
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.editor_entity()
+                .update(cx, |ed, cx| ed.insert("x".to_string(), window, cx));
+        });
+    });
+    std::fs::write(&doc, "= v2 external\n").unwrap();
+    vcx.dispatch_action(tw_app::RefreshPreview);
+    wait_for_external_note(vcx);
+    vcx.executor().advance_clock(Duration::from_secs(4));
+    vcx.run_until_parked();
+    assert_eq!(
+        std::fs::read_to_string(&doc).unwrap(),
+        "= v2 external\n",
+        "auto-save must not overwrite the external content"
+    );
+    assert!(vcx.update(|_, cx| view.read_with(cx, |view, _| view.is_dirty())));
+
+    // Keeping my version settles the conflict; auto-save then writes the
+    // local text back as usual.
+    let keep = vcx.debug_bounds("external-keep").expect("keep button");
+    vcx.simulate_click(keep.center(), Modifiers::none());
+    vcx.run_until_parked();
+    vcx.executor().advance_clock(Duration::from_secs(4));
+    vcx.run_until_parked();
+    let saved = std::fs::read_to_string(&doc).unwrap();
+    assert!(
+        saved.starts_with("x"),
+        "auto-save resumes after the decision: {saved}"
+    );
+    assert!(!vcx.update(|_, cx| view.read_with(cx, |view, _| view.is_dirty())));
+    assert!(vcx.debug_bounds("external-change").is_none());
+}

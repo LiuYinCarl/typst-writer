@@ -5,6 +5,7 @@ use gpui::{
     Context, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
     Styled as _, div, prelude::FluentBuilder as _, px,
 };
+use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::spinner::Spinner;
 use gpui_component::{ActiveTheme, Sizable, Theme, h_flex};
 
@@ -36,6 +37,12 @@ impl WorkspaceView {
             .as_ref()
             .filter(|notice| notice.until > cx.background_executor().now())
             .map(|notice| (notice.kind, notice.message.clone()));
+        // The external-change note acts on the active document: its reload
+        // and keep buttons must never be ambiguous about which file they
+        // touch, so a background tab's notice only appears with its tab.
+        let external_changed =
+            self.active_doc().external_changed && self.active_doc().file_path.is_some();
+        let external_dirty = self.active_doc().dirty;
 
         h_flex()
             .flex_none()
@@ -103,6 +110,41 @@ impl WorkspaceView {
                                 })
                                 .child(message),
                         ),
+                )
+            })
+            .when(external_changed, |bar| {
+                bar.child(
+                    h_flex()
+                        .id("external-change")
+                        .debug_selector(|| "external-change".into())
+                        .items_center()
+                        .gap_1p5()
+                        .child(status_dot(theme.warning, 7.0))
+                        .child(div().child("文件已在磁盘上修改"))
+                        .child(
+                            Button::new("external-reload")
+                                .debug_selector(|| "external-reload".into())
+                                .ghost()
+                                .xsmall()
+                                .text_size(px(SMALL_TEXT))
+                                .label("重新加载")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.handle_external_reload_click(window, cx)
+                                })),
+                        )
+                        .when(external_dirty, |row| {
+                            row.child(
+                                Button::new("external-keep")
+                                    .debug_selector(|| "external-keep".into())
+                                    .ghost()
+                                    .xsmall()
+                                    .text_size(px(SMALL_TEXT))
+                                    .label("保留我的版本")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.keep_active_document_version(window, cx)
+                                    })),
+                            )
+                        }),
                 )
             })
             .when(preview_paused, |bar| {

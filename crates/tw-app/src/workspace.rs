@@ -8,7 +8,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use futures::StreamExt;
 use futures::channel::mpsc;
@@ -267,6 +267,14 @@ pub(crate) struct OpenDocument {
     pub dirty: bool,
     /// Digest of the text as last loaded or saved.
     pub saved_digest: Option<u64>,
+    /// Disk state the file was last opened, saved or reloaded against;
+    /// `None` while untitled. The external-change notice compares fresh
+    /// stats against it.
+    pub disk_snapshot: Option<DiskSnapshot>,
+    /// Whether the backing file changed on disk since [`Self::disk_snapshot`]
+    /// was taken, i.e. another program wrote it. Sticky once noticed: only
+    /// reload,「保留我的版本」or an explicit save resolves it.
+    pub external_changed: bool,
     /// Monotonic edit counter versioning LSP updates and debounce timers.
     pub changed_version: u64,
     /// Version of the newest compile output delivered for this document.
@@ -530,6 +538,8 @@ impl WorkspaceView {
                 lsp_open: false,
                 dirty: false,
                 saved_digest: Some(digest(DEFAULT_DOC)),
+                disk_snapshot: None,
+                external_changed: false,
                 changed_version: 1,
                 compiled_version: 0,
                 stats: DocumentBuffer::from_str(DEFAULT_DOC).stats(),
@@ -616,6 +626,7 @@ impl WorkspaceView {
                     doc.lsp_uri = document_uri(Some(path.as_path()));
                     doc.stats = DocumentBuffer::from_str(&text).stats();
                     doc.saved_digest = Some(digest(&text));
+                    doc.disk_snapshot = DiskSnapshot::stat(&path);
                     doc.editor.update(cx, |ed, cx| {
                         ed.set_value(text.clone(), window, cx);
                     });
@@ -986,6 +997,12 @@ impl WorkspaceView {
                     {
                         this.sync_preview_to_cursor(cx);
                     }
+                    // A landed compile is the steady moment to re-stat the
+                    // disk: edits have settled, and the moment also follows
+                    // tab switches, pin changes and refresh commands. The UI
+                    // toolkit keeps window-activation notifications private,
+                    // so compile landings stand in for re-focus checks.
+                    this.refresh_external_changes(cx);
                     cx.notify();
                 })
                 .ok();
@@ -1426,6 +1443,13 @@ impl WorkspaceView {
         if doc.changed_version != version || !doc.dirty || !self.settings.auto_save {
             return;
         }
+        // An external change is pending: writing back would silently decide
+        // the conflict against the disk content. The status-bar note stays up
+        // until the user reloads, keeps their version or saves explicitly,
+        // and auto-save resumes from whichever choice was made.
+        if doc.external_changed {
+            return;
+        }
         let Some(path) = doc.file_path.clone() else {
             return;
         };
@@ -1451,6 +1475,7 @@ impl WorkspaceView {
                         let doc = &mut this.documents[ix];
                         doc.saved_digest = Some(digest(&text));
                         doc.dirty = false;
+                        doc.disk_snapshot = DiskSnapshot::stat(&path);
                         this.flash_auto_saved(cx);
                     }
                     Err(error) => {
@@ -2075,6 +2100,12 @@ impl WorkspaceView {
         self.documents.get(ix).map(|doc| doc.dirty)
     }
 
+    /// Whether document `ix` currently carries the external-change notice.
+    #[doc(hidden)]
+    pub fn external_changed_for_testing(&self, ix: usize) -> Option<bool> {
+        self.documents.get(ix).map(|doc| doc.external_changed)
+    }
+
     /// `(line_numbers, soft_wrap)` of document `ix`, exposed for UI
     /// verification that the view switches stay per tab.
     #[doc(hidden)]
@@ -2171,6 +2202,9 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.document_generation = self.document_generation.wrapping_add(1);
+        // Baseline for the external-change notice: what the file looked like
+        // when this text was read in (untitled loads have no baseline).
+        let disk_snapshot = path.as_deref().and_then(DiskSnapshot::stat);
         {
             // Replacing in place mints a fresh untitled identity so the
             // document never shares a URI or label with another tab.
@@ -2178,6 +2212,8 @@ impl WorkspaceView {
             let ordinal = self.untitled_count;
             let doc = self.active_doc_mut();
             doc.file_path = path;
+            doc.disk_snapshot = disk_snapshot;
+            doc.external_changed = false;
             doc.untitled_ordinal = if doc.file_path.is_none() {
                 Some(ordinal)
             } else {
@@ -2239,6 +2275,9 @@ impl WorkspaceView {
             (None, Some(n)) => untitled_uri(n),
             (None, None) => unreachable!("a tab is either path-backed or untitled"),
         };
+        // Baseline for the external-change notice: the state on disk at the
+        // moment the document was opened.
+        let disk_snapshot = path.as_deref().and_then(DiskSnapshot::stat);
         let doc = OpenDocument {
             id: self.next_document_id,
             editor: editor.clone(),
@@ -2250,6 +2289,8 @@ impl WorkspaceView {
             lsp_open: false,
             dirty: false,
             saved_digest: Some(digest(&text)),
+            disk_snapshot,
+            external_changed: false,
             changed_version: 1,
             compiled_version: 0,
             stats: DocumentBuffer::from_str(&text).stats(),
@@ -2503,7 +2544,9 @@ impl WorkspaceView {
                     let doc = &mut self.documents[ix];
                     doc.file_path = Some(path.clone());
                     doc.saved_digest = Some(digest(&text));
+                    doc.disk_snapshot = DiskSnapshot::stat(&path);
                     doc.dirty = false;
+                    doc.external_changed = false;
                 }
                 // A pinned entry follows its document through Save As: the
                 // pin names the document, not one particular path.
@@ -2531,6 +2574,133 @@ impl WorkspaceView {
     /// [`Self::save_document_to`] for the active document.
     fn write_active_document_to(&mut self, path: PathBuf, cx: &mut Context<Self>) -> bool {
         self.save_document_to(self.active, path, cx)
+    }
+
+    /// Re-stat every open document's file and mark the ones whose disk state
+    /// no longer matches the snapshot taken at open/save/reload time. Runs on
+    /// compile landings: the cheapest steady moment after every relevant
+    /// interaction (edits settle, tabs switch, pins change, refresh runs) --
+    /// the UI toolkit keeps window-activation notifications private, so
+    /// there is no public re-focus hook to hang this on. The cost is one
+    /// stat per open document per compile.
+    fn refresh_external_changes(&mut self, cx: &mut Context<Self>) {
+        let mut noticed = false;
+        for doc in &mut self.documents {
+            // Sticky once noticed: a later compile must not clear the flag,
+            // because the disk still differs from the buffer's baseline.
+            // Only reload, keep-my-version or an explicit save resolve it.
+            if doc.file_path.is_none() || doc.external_changed {
+                continue;
+            }
+            let path = doc.file_path.clone();
+            if path
+                .as_deref()
+                .is_some_and(|path| disk_differs(doc.disk_snapshot, path))
+            {
+                doc.external_changed = true;
+                noticed = true;
+            }
+        }
+        if noticed {
+            cx.notify();
+        }
+    }
+
+    /// The「重新加载」click on the external-change note. A clean document
+    /// reloads from disk right away; a dirty one confirms first, because
+    /// reloading discards the unsaved edits and must never happen silently.
+    pub(crate) fn handle_external_reload_click(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.modal_open() {
+            return;
+        }
+        let doc = self.active_doc();
+        if !doc.external_changed || doc.file_path.is_none() {
+            return;
+        }
+        if !doc.dirty {
+            self.reload_active_document_from_disk(window, cx);
+            return;
+        }
+        let prompt = window.prompt(
+            PromptLevel::Warning,
+            "文件已在磁盘上修改",
+            Some("重新加载会丢弃未保存的修改。"),
+            &[
+                PromptButton::ok("重新加载"),
+                PromptButton::cancel("取消"),
+                PromptButton::new("保留我的版本"),
+            ],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(choice) = prompt.await else {
+                return;
+            };
+            this.update_in(cx, |this, window, cx| match choice {
+                0 => this.reload_active_document_from_disk(window, cx),
+                2 => this.keep_active_document_version(window, cx),
+                _ => {
+                    this.focus_editor(window, cx);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Read the active document's file back into the editor through the
+    /// per-document replace path ([`Self::load_document`]), which recompiles,
+    /// re-syncs the language-server entry and re-applies diagnostics. The
+    /// replace path also re-takes the disk snapshot, so the note clears.
+    fn reload_active_document_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(path) = self.active_doc().file_path.clone() else {
+            return;
+        };
+        match std::fs::read_to_string(&path) {
+            Ok(text) => self.load_document(text, Some(path), window, cx),
+            Err(error) => {
+                self.show_command_notice(
+                    format!("无法重新加载 {}: {error}", path.display()),
+                    NoticeKind::Error,
+                    cx,
+                );
+            }
+        }
+    }
+
+    /// The「保留我的版本」answer: treat the disk content as already seen.
+    /// The buffer stays untouched and no recompile runs; the snapshot moves
+    /// to the file's current state so only later outside writes notify.
+    pub(crate) fn keep_active_document_version(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self.active_doc().file_path.clone() else {
+            return;
+        };
+        let doc = self.active_doc_mut();
+        doc.disk_snapshot = DiskSnapshot::stat(&path);
+        doc.external_changed = false;
+        // The auto-save timer the pending conflict suppressed is gone: arm
+        // a fresh one so an auto-saved document with unsaved changes still
+        // settles onto the disk. A newer edit replaces this timer with its
+        // own, and a clean document lets the due check decline.
+        let ix = self.active;
+        let version = self.documents[ix].changed_version;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(AUTO_SAVE_IDLE).await;
+            this.update(cx, |this, cx| this.auto_save_if_due(ix, version, cx))
+                .ok();
+        })
+        .detach();
+        self.focus_editor(window, cx);
+        cx.notify();
     }
 
     pub fn handle_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4344,6 +4514,45 @@ fn digest(text: &str) -> u64 {
     hasher.finish()
 }
 
+/// Disk state a document was last opened, saved or reloaded against:
+/// modification time plus size, all a stat can tell without reading the
+/// file back. A rewrite that preserves both values (same-size write inside
+/// one timestamp step) is indistinguishable at this cost; reloads of dirty
+/// documents additionally go through a confirmation, so nothing is ever
+/// silently overwritten.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DiskSnapshot {
+    mtime: Option<SystemTime>,
+    size: u64,
+}
+
+impl DiskSnapshot {
+    /// Snapshot `path`'s current disk state; `None` when the file cannot be
+    /// stated (missing or inaccessible).
+    pub(crate) fn stat(path: &Path) -> Option<Self> {
+        let metadata = std::fs::metadata(path).ok()?;
+        Some(Self {
+            mtime: metadata.modified().ok(),
+            size: metadata.len(),
+        })
+    }
+}
+
+/// Whether `current` describes a file state other than `baseline`. Either
+/// side missing (the file vanished, or there never was a baseline) never
+/// counts as a change: with nothing comparable, no note should fire.
+fn snapshot_differs(baseline: Option<DiskSnapshot>, current: Option<DiskSnapshot>) -> bool {
+    match (baseline, current) {
+        (Some(baseline), Some(current)) => baseline != current,
+        _ => false,
+    }
+}
+
+/// Whether `path`'s disk state now differs from `baseline`.
+fn disk_differs(baseline: Option<DiskSnapshot>, path: &Path) -> bool {
+    snapshot_differs(baseline, DiskSnapshot::stat(path))
+}
+
 /// URI used for the active editor document.
 fn document_uri(path: Option<&Path>) -> String {
     path.map(crate::providers::path_to_uri)
@@ -4489,6 +4698,62 @@ mod tests {
         assert_eq!(saved, digest("= 标题\n"), "same text, same digest");
         assert_ne!(saved, digest("= 标题"), "an edit changes the digest");
         assert_ne!(digest("ab"), digest("ba"));
+    }
+
+    #[test]
+    fn disk_snapshot_stats_the_file_and_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("doc.typ");
+        assert!(DiskSnapshot::stat(&path).is_none(), "missing file");
+        std::fs::write(&path, "v1").unwrap();
+        let baseline = DiskSnapshot::stat(&path).expect("stated file");
+        assert_eq!(baseline, DiskSnapshot::stat(&path).unwrap());
+    }
+
+    #[test]
+    fn snapshot_differs_only_between_two_known_states() {
+        let baseline = DiskSnapshot {
+            mtime: None,
+            size: 3,
+        };
+        let same = DiskSnapshot {
+            mtime: None,
+            size: 3,
+        };
+        let other = DiskSnapshot {
+            mtime: Some(std::time::UNIX_EPOCH),
+            size: 3,
+        };
+        let bigger = DiskSnapshot {
+            mtime: None,
+            size: 9,
+        };
+        assert!(!snapshot_differs(Some(baseline), Some(same)));
+        assert!(snapshot_differs(Some(baseline), Some(other)), "mtime moved");
+        assert!(snapshot_differs(Some(baseline), Some(bigger)), "size moved");
+        // A vanished file or a missing baseline is never a change: nothing
+        // comparable means nothing to report.
+        assert!(!snapshot_differs(Some(baseline), None));
+        assert!(!snapshot_differs(None, Some(same)));
+        assert!(!snapshot_differs(None, None));
+    }
+
+    #[test]
+    fn disk_differs_flags_a_rewritten_file_and_a_moved_away_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("doc.typ");
+        std::fs::write(&path, "v1").unwrap();
+        let baseline = DiskSnapshot::stat(&path).unwrap();
+        assert!(!disk_differs(Some(baseline), &path), "untouched file");
+
+        // Another program rewrites the file: either the size or the
+        // modification time moves past the snapshot.
+        std::fs::write(&path, "a much longer external edit").unwrap();
+        assert!(disk_differs(Some(baseline), &path), "rewritten file");
+
+        // The file disappearing is not reported as a content change.
+        std::fs::remove_file(&path).unwrap();
+        assert!(!disk_differs(Some(baseline), &path), "vanished file");
     }
 
     #[test]
