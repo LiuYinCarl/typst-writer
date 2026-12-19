@@ -29,7 +29,7 @@ use std::time::{Duration, Instant, SystemTime};
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Div, ElementId, Entity, EventEmitter,
+    AnyElement, App, AppContext as _, Context, Div, DragMoveEvent, ElementId, Entity, EventEmitter,
     Focusable as _, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, Pixels, PromptButton, PromptLevel, Render, Role, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, hsla,
@@ -89,6 +89,7 @@ use self::cursor_history::CursorHistory;
 use self::external_change::DiskSnapshot;
 #[cfg(test)]
 use self::external_change::{disk_differs, snapshot_differs};
+use self::tab_drag::{draggable_tab, drop_target_pane};
 
 /// Document shown for a new/empty workspace.
 pub const DEFAULT_DOC: &str = r#"#set page(width: 600pt, height: 848.5pt, margin: 2cm)
@@ -408,6 +409,9 @@ pub struct WorkspaceView {
     pub(crate) secondary_active: Option<usize>,
     /// Which group owns the keyboard and the entry-following surfaces.
     pub(crate) focused_pane: PaneFocus,
+    /// In-flight tab drag between the two groups, `None` while no gesture
+    /// is running. See [`tab_drag::TabDragMove`].
+    pub(crate) tab_drag: Option<tab_drag::TabDragMove>,
     /// How many untitled documents have been created; mints unique
     /// synthetic URIs and tab labels.
     untitled_count: usize,
@@ -612,6 +616,7 @@ impl WorkspaceView {
             split_open: false,
             secondary_active: None,
             focused_pane: PaneFocus::Primary,
+            tab_drag: None,
             untitled_count: 1,
             next_document_id: 1,
             cursor_status,
@@ -2518,13 +2523,17 @@ impl WorkspaceView {
             .child(footer);
 
         with_zoom_gestures(
-            v_flex()
-                .id("editor-pane")
-                .debug_selector(|| "editor-pane".into())
-                .size_full()
-                .relative()
-                .bg(theme.background)
-                .child(content),
+            drop_target_pane(
+                v_flex()
+                    .id("editor-pane")
+                    .debug_selector(|| "editor-pane".into())
+                    .size_full()
+                    .relative()
+                    .bg(theme.background)
+                    .child(content),
+                PaneFocus::Primary,
+                cx,
+            ),
             ZoomTarget::Editor,
             cx,
         )
@@ -2557,53 +2566,54 @@ impl WorkspaceView {
             // identifiable while other tabs are on screen.
             let pinned =
                 doc.file_path.is_some() && self.pinned_entry.as_deref() == doc.file_path.as_deref();
-            bar = bar.child(
-                Tab::new()
-                    .debug_selector(move || format!("doc-tab-{ix}"))
-                    .aria_label(format!("标签 {label}"))
-                    .label(label)
-                    .selected(ix == self.active)
-                    .when(pinned, |tab| {
-                        tab.prefix(
-                            div().id(("tab-pin", ix)).flex_none().mr_1().child(
-                                crate::assets::Lucide::Pin
-                                    .svg()
-                                    .flex_none()
-                                    .size(px(12.0))
-                                    .text_color(theme.muted_foreground),
-                            ),
-                        )
-                    })
-                    .when(dirty, |tab| {
-                        tab.prefix(
-                            div()
-                                .id(("tab-dirty", ix))
+            let tab = Tab::new()
+                .debug_selector(move || format!("doc-tab-{ix}"))
+                .aria_label(format!("标签 {label}"))
+                .label(label.clone())
+                .selected(ix == self.active)
+                .when(pinned, |tab| {
+                    tab.prefix(
+                        div().id(("tab-pin", ix)).flex_none().mr_1().child(
+                            crate::assets::Lucide::Pin
+                                .svg()
                                 .flex_none()
-                                .size(px(5.0))
-                                .mr_1()
-                                .rounded_full()
-                                .bg(theme.muted_foreground),
-                        )
-                    })
-                    .suffix(
-                        Button::new(("close-tab", ix))
-                            .ghost()
-                            .xsmall()
-                            .icon(crate::assets::Lucide::X)
-                            .tab_stop(false)
-                            .tooltip("关闭标签")
-                            .debug_selector(move || format!("close-tab-{ix}"))
-                            .on_click(move |_, window, cx| {
-                                // Closing must not also select the tab.
-                                cx.stop_propagation();
-                                if let Some(workspace) = workspace.upgrade() {
-                                    workspace.update(cx, |this, cx| {
-                                        this.request_close_document(id, window, cx)
-                                    });
-                                }
-                            }),
-                    ),
-            );
+                                .size(px(12.0))
+                                .text_color(theme.muted_foreground),
+                        ),
+                    )
+                })
+                .when(dirty, |tab| {
+                    tab.prefix(
+                        div()
+                            .id(("tab-dirty", ix))
+                            .flex_none()
+                            .size(px(5.0))
+                            .mr_1()
+                            .rounded_full()
+                            .bg(theme.muted_foreground),
+                    )
+                })
+                .suffix(
+                    Button::new(("close-tab", ix))
+                        .ghost()
+                        .xsmall()
+                        .icon(crate::assets::Lucide::X)
+                        .tab_stop(false)
+                        .tooltip("关闭标签")
+                        .debug_selector(move || format!("close-tab-{ix}"))
+                        .on_click(move |_, window, cx| {
+                            // Closing must not also select the tab.
+                            cx.stop_propagation();
+                            if let Some(workspace) = workspace.upgrade() {
+                                workspace.update(cx, |this, cx| {
+                                    this.request_close_document(id, window, cx)
+                                });
+                            }
+                        }),
+                );
+            // The tab lifts for a drag toward the other group; a plain
+            // click still selects it through the bar's own handler.
+            bar = bar.child(draggable_tab(tab, doc.id, label, PaneFocus::Primary, cx));
         }
         bar
     }
@@ -2856,6 +2866,13 @@ impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.drain_pending_open(window, cx);
         self.sync_window_title(window);
+        // A drag that ended outside both groups (or outside the window,
+        // whose release never reaches a pane) leaves its state behind once
+        // the framework has cleared the active drag: drop it here, so no
+        // later release over a pane can mistake itself for the drop.
+        if self.tab_drag.is_some() && !cx.has_active_drag() {
+            self.tab_drag = None;
+        }
 
         let editor_pane = self.render_editor_pane(window, cx).into_any_element();
         let preview_pane = self.render_preview_pane(window, cx).into_any_element();

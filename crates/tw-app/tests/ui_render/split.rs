@@ -1,6 +1,6 @@
 //! Split view: two document groups editing independently, focus driving the preview, and tab/close chains staying within their group.
 
-use gpui::{Modifiers, TestAppContext, point, px, size};
+use gpui::{Modifiers, MouseButton, TestAppContext, point, px, size};
 
 use super::*;
 
@@ -719,6 +719,154 @@ fn tab_drag_refuses_to_migrate_the_last_document(cx: &mut TestAppContext) {
             .as_ref()
             .is_some_and(|message| message.contains("无法迁移")),
         "the refusal surfaces a notice: {notice:?}"
+    );
+}
+
+/// The drag gesture end to end: pressing a tab and moving past the drag
+/// threshold lifts it (the workspace records the drag), moving over the
+/// other group claims the hover, and releasing there migrates the
+/// document; releasing over the group the document lives in cancels; a
+/// plain press-release without movement still selects the tab.
+#[gpui::test]
+fn tab_drag_gesture_moves_a_document_between_groups(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let alpha = dir.path().join("alpha.typ");
+    let beta = dir.path().join("beta.typ");
+    std::fs::write(&alpha, "= alpha\n").unwrap();
+    std::fs::write(&beta, "= beta\n").unwrap();
+
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1400.), px(800.)));
+    open_recent(vcx, alpha.clone());
+    open_recent(vcx, beta.clone());
+    // documents: 0 = demo, 1 = alpha, 2 = beta (active).
+    let beta_id = document_id(&view, vcx, 2);
+
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.set_split_view_for_testing(true, window, cx)
+        });
+    });
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+
+    // Press the beta tab left of its close button and move past the drag
+    // threshold: the drag lifts, with no group hovered yet.
+    let tab = vcx.debug_bounds("doc-tab-2").expect("beta tab bounds");
+    let grab = point(tab.origin.x + tab.size.width * 0.25, tab.center().y);
+    let secondary = vcx
+        .debug_bounds("editor-pane-secondary")
+        .expect("secondary pane bounds");
+    let target = point(
+        secondary.center().x,
+        secondary.origin.y + secondary.size.height * 0.4,
+    );
+    vcx.simulate_mouse_down(grab, MouseButton::Left, Modifiers::none());
+    let _ = draw(vcx);
+    vcx.simulate_mouse_move(
+        point(grab.x + px(6.0), grab.y),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.tab_drag_for_testing())),
+        Some((beta_id, false, None)),
+        "the drag lifted with no group hovered yet"
+    );
+
+    // Move over the secondary group: it claims the hover.
+    vcx.simulate_mouse_move(target, MouseButton::Left, Modifiers::none());
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.tab_drag_for_testing())),
+        Some((beta_id, false, Some(true))),
+        "the secondary group claims the hover"
+    );
+
+    // Release over the secondary group: beta migrates, the pointers swap,
+    // the focus follows the target group, and the drag state is cleared.
+    vcx.simulate_mouse_up(target, MouseButton::Left, Modifiers::none());
+    vcx.run_until_parked();
+    assert!(
+        vcx.update(|_, cx| view
+            .read_with(cx, |view, _| view.tab_drag_for_testing())
+            .is_none()),
+        "the release clears the drag state"
+    );
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.secondary_active_for_testing())),
+        Some(2),
+        "the drop migrates beta into the secondary group"
+    );
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.active_tab_for_testing())),
+        0,
+        "the primary group inherited the demo tab"
+    );
+    assert!(
+        vcx.update(
+            |_, cx| view.read_with(cx, |view, _| view.focused_pane_is_secondary_for_testing())
+        ),
+        "the focus follows the target group"
+    );
+
+    // Drag the beta tab in the secondary strip and drop it back over the
+    // group it already lives in: the migration cancels, nothing moves.
+    let own_tab = vcx
+        .debug_bounds("secondary-tab-2")
+        .expect("secondary beta tab bounds");
+    let own_grab = point(
+        own_tab.origin.x + own_tab.size.width * 0.25,
+        own_tab.center().y,
+    );
+    vcx.simulate_mouse_down(own_grab, MouseButton::Left, Modifiers::none());
+    let _ = draw(vcx);
+    // The lift itself lands on the same move that starts the drag, so the
+    // hover claim only follows on a further move.
+    vcx.simulate_mouse_move(
+        point(own_grab.x + px(6.0), own_grab.y),
+        MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    vcx.simulate_mouse_move(target, MouseButton::Left, Modifiers::none());
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.tab_drag_for_testing())),
+        Some((beta_id, true, Some(true))),
+        "the secondary drag is in flight over its own group"
+    );
+    vcx.simulate_mouse_up(target, MouseButton::Left, Modifiers::none());
+    vcx.run_until_parked();
+    assert!(
+        vcx.update(|_, cx| view
+            .read_with(cx, |view, _| view.tab_drag_for_testing())
+            .is_none()),
+        "the same-group release clears the drag state"
+    );
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.secondary_active_for_testing())),
+        Some(2),
+        "the same-group drop moved nothing"
+    );
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.active_tab_for_testing())),
+        0
+    );
+
+    // A plain press-release without movement still selects the tab.
+    let alpha_tab = vcx.debug_bounds("doc-tab-1").expect("alpha tab bounds");
+    vcx.simulate_click(alpha_tab.center(), Modifiers::none());
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.active_tab_for_testing())),
+        1,
+        "clicking a tab still selects it after drags"
     );
 }
 
