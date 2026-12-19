@@ -12,8 +12,6 @@ use std::ops::Range;
 
 use ropey::Rope;
 
-use crate::coords;
-
 /// Error returned by [`TextBuffer`] editing operations.
 ///
 /// All variants carry the offending offsets so callers can report precise
