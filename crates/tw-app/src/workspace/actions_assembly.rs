@@ -55,6 +55,12 @@ impl WorkspaceView {
             .on_action(
                 cx.listener(|this, _: &ToggleSplit, window, cx| this.toggle_split(window, cx)),
             )
+            .on_action(
+                cx.listener(|this, _: &SplitHorizontal, _, cx| this.set_split_direction(false, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &SplitVertical, _, cx| this.set_split_direction(true, cx)),
+            )
             .on_action(cx.listener(|this, _: &Quit, window, cx| {
                 this.guard_unsaved_changes(PendingFileAction::Quit, window, cx);
             }))

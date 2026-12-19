@@ -30,6 +30,7 @@ impl WorkspaceView {
         self.split_open = open;
         if open {
             self.secondary_active = (0..self.documents.len()).find(|&ix| ix != self.active);
+            self.sync_secondary_cursor(cx);
         } else {
             let secondary_held_focus = self.focused_pane == PaneFocus::Secondary;
             self.secondary_active = None;
@@ -40,6 +41,21 @@ impl WorkspaceView {
                 self.refocus_entry(window, cx);
             }
         }
+        self.refresh_app_menus(cx);
+        cx.notify();
+    }
+
+    /// Switch the shape of the two split groups: `true` stacks them
+    /// vertically (the primary group on top), `false` puts them side by
+    /// side. The tree keeps anchoring the left edge either way, and the
+    /// preview keeps its own side setting. Persisted like the preview side;
+    /// rebuilding the menus reports the choice on the direction submenu.
+    pub(crate) fn set_split_direction(&mut self, vertical: bool, cx: &mut Context<Self>) {
+        if self.settings.split_vertical == vertical {
+            return;
+        }
+        self.settings.split_vertical = vertical;
+        self.save_settings();
         self.refresh_app_menus(cx);
         cx.notify();
     }
@@ -137,15 +153,34 @@ impl WorkspaceView {
         }
         self.lsp_sync_document_uri(ix, &text, cx);
         self.apply_doc_diagnostics(ix, &text, cx);
+        self.sync_secondary_cursor(cx);
         self.focus_editor(window, cx);
         cx.notify();
     }
 
+    /// Point the secondary footer's cursor label at the document the
+    /// secondary group currently shows. Every path that moves the group's
+    /// pointer lands here: opening the split, a tab switch inside the group,
+    /// a primary switch that swaps the two pointers, and a close that shifts
+    /// the indices. With the group on its empty placeholder the label keeps
+    /// observing its last editor -- the footer is not rendered with a label
+    /// then.
+    pub(crate) fn sync_secondary_cursor(&mut self, cx: &mut Context<Self>) {
+        let Some(ix) = self
+            .secondary_active
+            .filter(|&ix| ix < self.documents.len())
+        else {
+            return;
+        };
+        let editor = self.documents[ix].editor.clone();
+        self.secondary_cursor_status
+            .update(cx, |status, cx| status.set_editor(editor, cx));
+    }
+
     /// The right editor group: its own tab strip over the shared document
     /// pool, the editor of the document its pointer names (or a hint while
-    /// it has none of its own), and the close button that collapses the
-    /// group. No footer: the status bar and the left footer already carry
-    /// the global state.
+    /// it has none of its own), the footer with its own cursor label, and
+    /// the close button that collapses the group.
     pub(crate) fn render_secondary_editor_pane(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
         let theme = cx.theme().clone();
         let editor_zoom = self.settings.editor_zoom;
@@ -171,13 +206,28 @@ impl WorkspaceView {
                 .into_any_element(),
         };
 
-        v_flex()
+        // The footer mirrors the left group's, but reports this group's own
+        // document's caret. On the empty placeholder there is no document to
+        // report a caret for, so the label is left out entirely instead of
+        // showing a stale or synthetic position; the footer strip itself
+        // stays so the group's height does not jump when a tab moves in.
+        // The editor zoom stays a global setting: the left footer's stepper
+        // (and the view menu) drive it for both groups, so this footer
+        // carries no stepper of its own.
+        let footer = pane_footer(cx)
+            .debug_selector(|| "editor-footer-secondary".into())
+            .when_some(
+                self.secondary_active
+                    .filter(|&ix| ix < self.documents.len()),
+                |footer, _| footer.child(self.secondary_cursor_status.clone()),
+            )
+            .child(div().flex_1());
+
+        let pane = v_flex()
             .id("editor-pane-secondary")
             .debug_selector(|| "editor-pane-secondary".into())
             .size_full()
             .bg(theme.background)
-            .border_l_1()
-            .border_color(theme.border)
             // Focus follows the press, exactly as in the left group.
             .on_mouse_down(
                 MouseButton::Left,
@@ -187,6 +237,16 @@ impl WorkspaceView {
             )
             .child(self.render_secondary_tab_strip(cx))
             .child(content)
+            .child(footer);
+        // The group separator follows the split direction: a vertical rule
+        // between side-by-side groups, a horizontal one above the stacked
+        // group.
+        let pane = if self.settings.split_vertical {
+            pane.border_t_1()
+        } else {
+            pane.border_l_1()
+        };
+        pane.border_color(theme.border)
     }
 
     /// The secondary group's tab strip: every open document, the group's

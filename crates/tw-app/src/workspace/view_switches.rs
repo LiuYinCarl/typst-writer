@@ -24,7 +24,12 @@ impl WorkspaceView {
             line_numbers: self.focus_doc().line_numbers,
             soft_wrap: self.focus_doc().soft_wrap,
         };
-        cx.set_menus(crate::app_menus(&self.settings, view, self.split_open));
+        cx.set_menus(crate::app_menus(
+            &self.settings,
+            view,
+            self.split_open,
+            self.settings.split_vertical,
+        ));
     }
 
     /// Toggle live preview and persist the choice. Re-enabling compiles the

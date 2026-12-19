@@ -61,11 +61,11 @@ use crate::{
     HeadingPromote, InlineMath, InsertHorizontalRule, InsertImage, InsertLink, InsertOutline,
     InsertTable, New, NewFromTemplate, Open, OpenRecent, OpenTypstDocs, OrderedList,
     PinPreviewEntry, PinTreeRoot, Quit, RefreshPreview, Replace, RevealInFinder, Save, SaveAs,
-    SetThemeDark, SetThemeLight, SetThemeSystem, TextColor, ToggleAutoSave, ToggleBold,
-    ToggleDiagnostics, ToggleHighlight, ToggleItalic, ToggleLineNumbers, ToggleLivePreview,
-    TogglePreviewSide, ToggleScrollSync, ToggleSoftWrap, ToggleSplit, ToggleStrike, ToggleSymbols,
-    ToggleTree, ToggleUnderline, UnpinPreviewEntry, UnpinTreeRoot, ViewSwitches, ZoomIn, ZoomOut,
-    ZoomReset,
+    SetThemeDark, SetThemeLight, SetThemeSystem, SplitHorizontal, SplitVertical, TextColor,
+    ToggleAutoSave, ToggleBold, ToggleDiagnostics, ToggleHighlight, ToggleItalic,
+    ToggleLineNumbers, ToggleLivePreview, TogglePreviewSide, ToggleScrollSync, ToggleSoftWrap,
+    ToggleSplit, ToggleStrike, ToggleSymbols, ToggleTree, ToggleUnderline, UnpinPreviewEntry,
+    UnpinTreeRoot, ViewSwitches, ZoomIn, ZoomOut, ZoomReset,
 };
 use tw_markup::outline::OutlineEntry;
 
@@ -325,19 +325,23 @@ pub(crate) fn tab_label(doc: &OpenDocument) -> String {
     }
 }
 
-/// Line and column of the editor caret, shown in the editor footer. A view
+/// Line and column of the editor caret, shown in an editor footer. A view
 /// of its own, so moving the caret redraws this label and not the workspace.
+/// Each editor group carries its own instance bound to its own document.
 pub struct CursorStatus {
+    /// Debug selector distinguishing the groups' labels in tests.
+    selector: &'static str,
     editor: Entity<EditorState>,
     _subscription: Subscription,
 }
 
 impl CursorStatus {
-    fn new(editor: Entity<EditorState>, cx: &mut Context<Self>) -> Self {
+    fn new(editor: Entity<EditorState>, selector: &'static str, cx: &mut Context<Self>) -> Self {
         // The editor reports every caret move, so observing it keeps the
         // label current without the workspace re-rendering.
         let subscription = cx.observe(&editor, |_, _, cx| cx.notify());
         Self {
+            selector,
             editor,
             _subscription: subscription,
         }
@@ -350,13 +354,21 @@ impl CursorStatus {
         self.editor = editor;
         cx.notify();
     }
+
+    /// The label as currently rendered, exposed for UI verification.
+    #[doc(hidden)]
+    pub fn label_for_testing(&self, cx: &App) -> String {
+        let position = self.editor.read(cx).cursor_position();
+        cursor_label(position.line, position.character)
+    }
 }
 
 impl Render for CursorStatus {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let position = self.editor.read(cx).cursor_position();
+        let selector = self.selector;
         div()
-            .debug_selector(|| "cursor-status".into())
+            .debug_selector(move || selector.into())
             .child(SharedString::from(cursor_label(
                 position.line,
                 position.character,
@@ -379,10 +391,11 @@ pub struct WorkspaceView {
     pub(crate) documents: Vec<OpenDocument>,
     /// Index into [`Self::documents`] of the tab on screen.
     pub(crate) active: usize,
-    /// Whether the editor is split into two horizontal groups. The
+    /// Whether the editor is split into two groups. The
     /// secondary group is window-session state like the pin: it names
     /// documents of one editing session, and restoring it across launches
-    /// would point at tabs that no longer exist.
+    /// would point at tabs that no longer exist. The groups' arrangement
+    /// follows the persisted `split_vertical` setting.
     pub(crate) split_open: bool,
     /// Index into [`Self::documents`] of the tab the secondary (right)
     /// group shows; `None` while the split is closed or while the group
@@ -400,6 +413,11 @@ pub struct WorkspaceView {
     /// Last id handed out by [`Self::open_document_tab`].
     next_document_id: u64,
     pub(crate) cursor_status: Entity<CursorStatus>,
+    /// The secondary group's own cursor label: it observes the document the
+    /// right group shows, independent of [`Self::cursor_status`], which
+    /// follows the left group. The global status bar keeps reporting the
+    /// focused group's document.
+    pub(crate) secondary_cursor_status: Entity<CursorStatus>,
     pub(crate) symbol_query: Entity<InputState>,
     pub(crate) engine: Arc<Engine>,
     pub(crate) lsp: Option<crate::providers::ConnectedLsp>,
@@ -535,7 +553,13 @@ impl WorkspaceView {
             cx,
         );
         let symbol_query = cx.new(|cx| InputState::new(window, cx).placeholder("搜索符号"));
-        let cursor_status = cx.new(|cx| CursorStatus::new(editor.clone(), cx));
+        let cursor_status = cx.new(|cx| CursorStatus::new(editor.clone(), "cursor-status", cx));
+        // The secondary label starts on the initial document like the
+        // primary one; it is only rendered once the split opened onto a
+        // document, and every path that moves the group's pointer re-binds
+        // it (see `sync_secondary_cursor`).
+        let secondary_cursor_status =
+            cx.new(|cx| CursorStatus::new(editor.clone(), "cursor-status-secondary", cx));
         let tree_state = cx.new(|cx| gpui_component::tree::TreeState::new(cx));
 
         let engine = Arc::new(Engine::new(Default::default()).expect("engine init"));
@@ -590,6 +614,7 @@ impl WorkspaceView {
             untitled_count: 1,
             next_document_id: 1,
             cursor_status,
+            secondary_cursor_status,
             symbol_query,
             engine,
             lsp: None,
@@ -1628,6 +1653,13 @@ impl WorkspaceView {
         self.split_open
     }
 
+    /// Whether the split groups stack vertically, exposed for UI
+    /// verification.
+    #[doc(hidden)]
+    pub fn split_vertical_for_testing(&self) -> bool {
+        self.settings.split_vertical
+    }
+
     /// The secondary group's document index, exposed for UI verification.
     #[doc(hidden)]
     pub fn secondary_active_for_testing(&self) -> Option<usize> {
@@ -1639,6 +1671,13 @@ impl WorkspaceView {
     #[doc(hidden)]
     pub fn focused_pane_is_secondary_for_testing(&self) -> bool {
         self.focused_pane == PaneFocus::Secondary
+    }
+
+    /// The secondary group's footer cursor label, exposed for UI
+    /// verification that it tracks the document the right group shows.
+    #[doc(hidden)]
+    pub fn secondary_cursor_label_for_testing(&self, cx: &App) -> String {
+        self.secondary_cursor_status.read(cx).label_for_testing(cx)
     }
 
     /// Test hooks that drive the split through the very paths the UI
@@ -2348,35 +2387,54 @@ impl WorkspaceView {
     ) -> gpui::AnyElement {
         let pane = self.render_primary_editor_pane(window, cx);
         let tree = self.render_tree_panel(window, cx);
+        let vertical = self.settings.split_vertical;
 
         // The tree is a real column beside the pane, not a layer over it:
         // an overlay would hide the gutter and the starts of every line.
         // Opening it pushes the editor aside with the same slide motion.
-        // The secondary group sits to the right of the left group, so the
-        // tree keeps anchoring the far edge.
-        let row = |column: Option<AnyElement>, extra: Option<AnyElement>| {
+        // The secondary group sits beside the left group, so the tree keeps
+        // anchoring the far edge.
+        //
+        // Only the pair of group containers follows the split direction:
+        // side by side horizontally, stacked vertically with the left group
+        // on top, while the tree stays put. The main axis decides which
+        // dimension `flex_1` distributes -- width in a row, height in a
+        // column.
+        let row = |column: Option<AnyElement>, extra: Option<Stateful<Div>>| {
             let mut row = h_flex().size_full();
             if let Some(column) = column {
                 row = row.child(column);
             }
-            row = row.child(pane.flex_1().min_w_0());
-            if let Some(extra) = extra {
-                row = row.child(extra);
+            match extra {
+                Some(secondary) if vertical => {
+                    row = row.child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .child(pane.flex_1().min_h_0())
+                            .child(secondary.flex_1().min_h_0())
+                            .into_any_element(),
+                    );
+                }
+                _ => {
+                    row = row.child(pane.flex_1().min_w_0());
+                    if let Some(extra) = extra {
+                        row = row.child(extra.flex_1().min_w_0());
+                    }
+                }
             }
             row.into_any_element()
         };
         match (tree, self.split_open) {
             (Some(column), true) => {
                 let secondary = self.render_secondary_editor_pane(cx);
-                row(
-                    Some(column),
-                    Some(secondary.flex_1().min_w_0().into_any_element()),
-                )
+                row(Some(column), Some(secondary))
             }
             (Some(column), false) => row(Some(column), None),
             (None, true) => {
                 let secondary = self.render_secondary_editor_pane(cx);
-                row(None, Some(secondary.flex_1().min_w_0().into_any_element()))
+                row(None, Some(secondary))
             }
             (None, false) => row(None, None),
         }
