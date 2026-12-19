@@ -1792,6 +1792,44 @@ fn preview_follows_the_cursor_and_respects_the_toggle(cx: &mut TestAppContext) {
     );
 }
 
+#[gpui::test]
+fn preview_follow_retries_when_compile_finishes_after_the_cursor_timer(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    let _ = draw(vcx);
+
+    let mut text = String::from("#set page(width: 400pt, height: 300pt, margin: 10pt)\n");
+    for page in 1..=100 {
+        text.push_str(&format!("= Page {page}\n\nPage {page} body content.\n"));
+        if page < 100 {
+            text.push_str("\n#pagebreak()\n\n");
+        }
+    }
+    let last_page_text = text.rfind("Page 100 body content").unwrap();
+
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.load_document(text, None, window, cx);
+            view.editor_entity().update(cx, |editor, cx| {
+                editor.set_selections(vec![(last_page_text..last_page_text, false)], cx);
+            });
+        });
+    });
+
+    // Let the cursor-follow timer fire before the large compile has finished.
+    vcx.executor().advance_clock(Duration::from_millis(250));
+    vcx.run_until_parked();
+    assert_eq!(preview_scroll_y(&view, vcx), 0.0);
+
+    wait_for_version(&view, vcx, 1);
+    let _ = draw(vcx);
+    let after = preview_scroll_y(&view, vcx);
+    assert!(
+        after < -100.0,
+        "a compile that lands after the cursor timer must still trigger follow: {after}"
+    );
+}
+
 /// End-to-end proof for PNG export, without a window: a real engine compile
 /// renders page bitmaps, `export::png_bytes` encodes them, and the files
 /// written to a temp directory carry the PNG signature, decode to the exact

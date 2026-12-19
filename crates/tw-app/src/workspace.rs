@@ -584,6 +584,10 @@ impl WorkspaceView {
                         let text = this.editor_text(cx);
                         this.apply_editor_diagnostics(&text, cx);
                     }
+                    let cursor = this.editor.read(cx).cursor();
+                    if this.settings.scroll_sync && this.synced_cursor_byte != Some(cursor) {
+                        this.sync_preview_to_cursor(cx);
+                    }
                     cx.notify();
                 })
                 .ok();
