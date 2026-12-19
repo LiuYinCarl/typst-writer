@@ -60,8 +60,7 @@ pub struct LspTextEdit {
 ///
 /// The wire form is delta-encoded quintuples
 /// `[deltaLine, deltaStartChar, length, tokenType, tokenModifiers]`; this is
-/// the decoded counterpart where `line`/`start_char` are absolute and the
-/// modifier bitset is dropped (nothing in typst-writer styles modifiers yet).
+/// the decoded counterpart where `line`/`start_char` are absolute.
 /// `token_type` indexes the server's
 /// `capabilities.semanticTokensProvider.legend.tokenTypes` array, which
 /// [`semantic_token_legend`] extracts from an `initialize` result.
@@ -76,6 +75,12 @@ pub struct SemanticToken {
     pub length: u32,
     /// Index into the server legend's `tokenTypes` array.
     pub token_type: u32,
+    /// Modifier bitmask: bit i is set when the token carries the modifier
+    /// named at index i of the server legend's `tokenModifiers` array
+    /// (tinymist 0.15: `strong, emph, math, readonly, static,
+    /// defaultLibrary`). Bit meaning is server-defined; this crate only
+    /// decodes and carries the bits, it never interprets them.
+    pub token_modifiers: u32,
 }
 
 /// Number of integers per token in the LSP semantic token wire encoding.
@@ -109,6 +114,7 @@ pub fn decode_semantic_tokens(data: &[u32]) -> Vec<SemanticToken> {
             start_char: character,
             length: chunk[2],
             token_type: chunk[3],
+            token_modifiers: chunk[4],
         });
     }
     out
@@ -292,22 +298,51 @@ mod tests {
                     line: 0,
                     start_char: 2,
                     length: 7,
-                    token_type: 2
+                    token_type: 2,
+                    token_modifiers: 0
                 },
                 SemanticToken {
                     line: 2,
                     start_char: 4,
                     length: 5,
-                    token_type: 1
+                    token_type: 1,
+                    token_modifiers: 0
                 },
                 SemanticToken {
                     line: 2,
                     start_char: 10,
                     length: 3,
-                    token_type: 0
+                    token_type: 0,
+                    token_modifiers: 0
                 },
             ]
         );
+    }
+
+    #[test]
+    fn decode_semantic_tokens_preserves_the_modifier_bitmask() {
+        // tinymist 0.15 legend order: bit 0 strong, bit 1 emph, bit 2 math,
+        // bit 3 readonly, bit 4 static, bit 5 defaultLibrary. The first
+        // token carries strong+emph (nested emphasis), the second only the
+        // high defaultLibrary bit, the third none.
+        let data = [
+            0, 0, 4, 21, 3, // strong + emph
+            0, 6, 5, 6, 32, // defaultLibrary alone
+            1, 0, 2, 12, 0, // no modifiers
+        ];
+        let decoded = decode_semantic_tokens(&data);
+        assert_eq!(decoded[0].token_modifiers, 0b000011);
+        assert_eq!(decoded[1].token_modifiers, 1 << 5);
+        assert_eq!(decoded[2].token_modifiers, 0);
+    }
+
+    #[test]
+    fn decode_semantic_tokens_carries_a_full_bitmask() {
+        // Every bit set must survive untouched; the modifier field is
+        // opaque pass-through, so even bits past tinymist's current legend
+        // (a forward-compatible server) round-trip verbatim.
+        let data = [0, 0, 1, 0, u32::MAX];
+        assert_eq!(decode_semantic_tokens(&data)[0].token_modifiers, u32::MAX);
     }
 
     #[test]
@@ -350,7 +385,8 @@ mod tests {
                 line: 1,
                 start_char: 0,
                 length: 3,
-                token_type: 2
+                token_type: 2,
+                token_modifiers: 0
             }
         );
     }

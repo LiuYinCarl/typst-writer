@@ -1130,7 +1130,9 @@ mod tests {
         reply(
             &mock,
             messages[0]["id"].clone(),
-            json!({ "resultId": "1", "data": [0, 0, 1, 16, 0, 1, 0, 3, 2, 0] }),
+            // The last quintuple element is the modifier bitmask; the second
+            // token carries strong+emph (0b11) and must pass through as-is.
+            json!({ "resultId": "1", "data": [0, 0, 1, 16, 0, 1, 0, 3, 2, 3] }),
         );
         let tokens = tokens.join().unwrap().unwrap().expect("tokens");
         assert_eq!(
@@ -1140,13 +1142,15 @@ mod tests {
                     line: 0,
                     start_char: 0,
                     length: 1,
-                    token_type: 16
+                    token_type: 16,
+                    token_modifiers: 0
                 },
                 SemanticToken {
                     line: 1,
                     start_char: 0,
                     length: 3,
-                    token_type: 2
+                    token_type: 2,
+                    token_modifiers: 3
                 },
             ]
         );
