@@ -2,8 +2,11 @@
 //! panes each with a footer, the diagnostics panel and the status bar.
 
 use std::collections::HashMap;
+use std::fs::OpenOptions;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -845,17 +848,37 @@ impl WorkspaceView {
             return;
         };
         let text = self.editor_text(cx);
-        match std::fs::write(&path, &text) {
-            Ok(()) => {
-                self.saved_digest = Some(digest(&text));
-                self.dirty = false;
-                self.flash_auto_saved(cx);
-            }
-            Err(error) => {
-                self.compile_status = CompileStatus::Failed(format!("自动保存失败：{error}"));
-            }
-        }
-        cx.notify();
+        let write_text = text.clone();
+        let write_path = path.clone();
+        let generation = self.document_generation;
+        let task =
+            cx.background_spawn(async move { write_document_atomic(&write_path, &write_text) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                // A newer edit, document switch or Save As owns the state now.
+                if this.changed_version != version
+                    || this.document_generation != generation
+                    || this.file_path.as_deref() != Some(path.as_path())
+                {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        this.saved_digest = Some(digest(&text));
+                        this.dirty = false;
+                        this.flash_auto_saved(cx);
+                    }
+                    Err(error) => {
+                        this.compile_status =
+                            CompileStatus::Failed(format!("自动保存失败：{error}"));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Show the「已自动保存」note in the status bar, then clear it once it
@@ -1463,7 +1486,7 @@ impl WorkspaceView {
         let path = absolute_path(path);
         let text = self.editor_text(cx);
         let path_changed = self.file_path.as_deref() != Some(path.as_path());
-        match std::fs::write(&path, &text) {
+        match write_document_atomic(&path, &text) {
             Ok(()) => {
                 self.file_path = Some(path.clone());
                 self.saved_digest = Some(digest(&text));
@@ -2901,6 +2924,43 @@ fn open_typst_docs() {
     }
 }
 
+static DOCUMENT_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Replace a document atomically: write and sync a sibling temp file, then
+/// rename it over the destination. If any step fails, the original file is
+/// left untouched and the temp file is cleaned up.
+pub(crate) fn write_document_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "document.typ".to_string());
+    let sequence = DOCUMENT_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp = path.with_file_name(format!(
+        ".{file_name}.{}.{}.tmp",
+        std::process::id(),
+        sequence
+    ));
+    let result = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
 /// Stable-in-process digest of the document text, to tell "edited back to
 /// the saved state" from "edited".
 fn digest(text: &str) -> u64 {
@@ -2983,6 +3043,36 @@ mod tests {
         assert_eq!(saved, digest("= 标题\n"), "same text, same digest");
         assert_ne!(saved, digest("= 标题"), "an edit changes the digest");
         assert_ne!(digest("ab"), digest("ba"));
+    }
+
+    #[test]
+    fn atomic_document_write_replaces_content_without_leaving_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("doc.typ");
+        std::fs::write(&path, "old").unwrap();
+
+        write_document_atomic(&path, "new content").unwrap();
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new content");
+        let entries: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(entries.len(), 1, "temp file must be renamed/cleaned up");
+    }
+
+    #[test]
+    fn atomic_document_write_failure_preserves_existing_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("keep"), "original").unwrap();
+
+        assert!(write_document_atomic(&target, "replacement").is_err());
+
+        assert_eq!(
+            std::fs::read_to_string(target.join("keep")).unwrap(),
+            "original"
+        );
+        let entries: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(entries.len(), 1, "failed write must remove its temp file");
     }
 
     #[test]
