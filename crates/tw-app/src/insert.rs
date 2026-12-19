@@ -64,6 +64,28 @@ pub fn insert_snippet(text: &str, range: Range<usize>, snippet: &str) -> EditPla
     }
 }
 
+/// Insert literal text without interpreting `|` or any other character as
+/// metadata. External content such as URLs, link labels and file names must
+/// use this entry point so their bytes are preserved verbatim.
+///
+/// The caret collapses at the end of the inserted text. Invalid ranges yield
+/// a no-op plan.
+pub fn insert_literal(text: &str, range: Range<usize>, literal: &str) -> EditPlan {
+    if !is_valid_range(text, range.clone()) {
+        return EditPlan {
+            replaced: range.start..range.start,
+            replacement: String::new(),
+            selection: range,
+        };
+    }
+    let anchor = range.start + literal.len();
+    EditPlan {
+        replaced: range,
+        replacement: literal.to_string(),
+        selection: anchor..anchor,
+    }
+}
+
 /// Wrap the selection between `prefix` and `suffix`, keeping the wrapped
 /// text selected.
 ///
@@ -289,6 +311,17 @@ mod tests {
         assert_eq!(plan.replacement, "abc");
         assert_eq!(plan.selection, 1..1);
         assert_eq!(applied("", &plan), "abc");
+    }
+
+    #[test]
+    fn literal_insertion_preserves_pipes_in_external_content() {
+        let link = insert_literal("", 0..0, "#link(\"https://x\")[a|b]");
+        assert_eq!(link.replacement, "#link(\"https://x\")[a|b]");
+        assert_eq!(link.selection, 23..23);
+
+        let image = insert_literal("x", 0..1, "#image(\"assets/a|b.png\")");
+        assert_eq!(applied("x", &image), "#image(\"assets/a|b.png\")");
+        assert_eq!(image.selection, 24..24);
     }
 
     #[test]

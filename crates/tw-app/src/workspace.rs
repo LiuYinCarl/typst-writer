@@ -1141,7 +1141,7 @@ impl WorkspaceView {
         if range.is_empty() {
             let snippet = crate::link_dialog::link_snippet(&url, &text);
             self.apply_format(
-                |t, r| crate::insert::insert_snippet(t, r, &snippet),
+                |t, r| crate::insert::insert_literal(t, r, &snippet),
                 window,
                 cx,
             );
@@ -1174,7 +1174,7 @@ impl WorkspaceView {
                             this.table_dialog = None;
                             let snippet = crate::insert::table_skeleton(rows, cols);
                             this.apply_format(
-                                |t, r| crate::insert::insert_snippet(t, r, &snippet),
+                                |t, r| crate::insert::insert_literal(t, r, &snippet),
                                 window,
                                 cx,
                             );
@@ -1243,7 +1243,7 @@ impl WorkspaceView {
                     let reference = crate::insert::asset_reference(&destination);
                     let snippet = crate::insert::image_snippet(&reference);
                     this.apply_format(
-                        |t, r| crate::insert::insert_snippet(t, r, &snippet),
+                        |t, r| crate::insert::insert_literal(t, r, &snippet),
                         window,
                         cx,
                     );
