@@ -294,9 +294,6 @@ pub struct WorkspaceView {
     pub(crate) outline_entries: Vec<OutlineEntry>,
     /// Where the cursor came from, for the back/forward commands.
     cursor_history: CursorHistory,
-    /// Thumbnails rendered off-thread, applied to the picker on the next
-    /// frame (window access is not available from the background task).
-    pending_thumbnails: Option<HashMap<&'static str, Arc<gpui::RenderImage>>>,
     /// Whether the text differs from what was last loaded or saved.
     pub(crate) dirty: bool,
     saved_digest: Option<u64>,
@@ -414,7 +411,6 @@ impl WorkspaceView {
             outline_open: false,
             outline_entries: Vec::new(),
             cursor_history: CursorHistory::default(),
-            pending_thumbnails: None,
             dirty: false,
             saved_digest: Some(digest(DEFAULT_DOC)),
             window_title: String::new(),
@@ -1605,8 +1601,8 @@ impl WorkspaceView {
         });
     }
 
-    /// Open the「新建自模板」picker and start prefetching its thumbnails in
-    /// the background; the picker is rebuilt with them once they are ready.
+    /// Open the「新建自模板」picker and prefetch its thumbnails off the UI
+    /// thread; the existing picker is updated in place once they are ready.
     fn open_template_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let workspace = cx.entity().downgrade();
         self.template_picker = Some(build_template_picker(workspace.clone(), HashMap::new(), cx));
@@ -1619,16 +1615,24 @@ impl WorkspaceView {
             .clone();
         window.focus(&handle, cx);
 
-        cx.spawn(async move |this, cx| {
+        let task = cx.background_spawn(async move {
             let mut thumbnails = HashMap::new();
             for meta in crate::templates::all() {
                 if let Some(image) = crate::templates::render_thumbnail(meta.id) {
                     thumbnails.insert(meta.id, image);
                 }
             }
+            thumbnails
+        });
+        cx.spawn(async move |this, cx| {
+            let thumbnails = task.await;
             this.update(cx, |this, cx| {
-                // Applied on the next frame, where the window is available.
-                this.pending_thumbnails = Some(thumbnails);
+                if let Some(picker) = this.template_picker.as_ref() {
+                    picker.update(cx, |picker, cx| {
+                        picker.set_thumbnails(thumbnails);
+                        cx.notify();
+                    });
+                }
                 cx.notify();
             })
             .ok();
@@ -1657,22 +1661,6 @@ impl WorkspaceView {
     fn drain_pending_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(path) = self.pending_open.take() {
             self.open_path(path, window, cx);
-        }
-        if let (Some(thumbnails), Some(_)) = (
-            self.pending_thumbnails.take(),
-            self.template_picker.as_ref(),
-        ) {
-            let workspace = cx.entity().downgrade();
-            self.template_picker = Some(build_template_picker(workspace, thumbnails, cx));
-            let handle = self
-                .template_picker
-                .as_ref()
-                .expect("picker just built")
-                .read(cx)
-                .focus_handle(cx)
-                .clone();
-            window.focus(&handle, cx);
-            cx.notify();
         }
         if let Some(path) = self.pending_save_as.take() {
             self.write_to_path(path, window, cx);

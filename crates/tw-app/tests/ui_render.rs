@@ -946,6 +946,58 @@ fn template_picker_opens_from_the_menu_action_and_picks(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+fn template_picker_preserves_selection_after_thumbnails_arrive(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    let _ = draw(vcx);
+
+    vcx.dispatch_action(tw_app::NewFromTemplate);
+    let _ = draw(vcx);
+    // Move away from the first template before the background thumbnails land.
+    vcx.simulate_keystrokes("down");
+    vcx.simulate_keystrokes("down");
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+
+    let expected = tw_app::templates::content(tw_app::templates::all()[2].id);
+    let text = vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)));
+    assert_eq!(
+        text, expected,
+        "thumbnail updates must not reset the selected template"
+    );
+}
+
+#[gpui::test]
+fn template_picker_keyboard_navigation_keeps_selection_visible(cx: &mut TestAppContext) {
+    let (_, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(800.), px(520.)));
+    let _ = draw(vcx);
+
+    vcx.dispatch_action(tw_app::NewFromTemplate);
+    let _ = draw(vcx);
+    for _ in 0..6 {
+        vcx.simulate_keystrokes("down");
+    }
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+
+    let list = vcx
+        .debug_bounds("template-dialog-list")
+        .expect("template list bounds");
+    let row = vcx
+        .debug_bounds("template-row-slides")
+        .expect("selected template row bounds");
+    let epsilon = px(0.5);
+    assert!(
+        row.origin.y >= list.origin.y - epsilon
+            && row.origin.y + row.size.height <= list.origin.y + list.size.height + epsilon,
+        "selected row must be scrolled into view: list={list:?}, row={row:?}"
+    );
+}
+
+#[gpui::test]
 fn text_color_opens_the_palette_overlay_and_closes(cx: &mut TestAppContext) {
     let (view, vcx) = setup(cx);
     vcx.simulate_resize(size(px(1200.), px(800.)));

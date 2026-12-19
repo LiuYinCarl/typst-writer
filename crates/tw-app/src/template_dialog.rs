@@ -84,6 +84,7 @@ type CancelCallback = dyn Fn(&mut Window, &mut App);
 /// the dimmed backdrop for free.
 pub struct TemplatePicker {
     focus: gpui::FocusHandle,
+    scroll_handle: gpui::ScrollHandle,
     selected: usize,
     mounted: bool,
     /// Pre-rendered first-page previews keyed by template id. Rows without an
@@ -102,6 +103,7 @@ impl TemplatePicker {
     ) -> Self {
         Self {
             focus: cx.focus_handle(),
+            scroll_handle: gpui::ScrollHandle::new(),
             selected: 0,
             mounted: false,
             thumbnails: HashMap::new(),
@@ -117,6 +119,12 @@ impl TemplatePicker {
     ) -> Self {
         self.thumbnails = thumbnails;
         self
+    }
+
+    /// Replace the thumbnail map in place, preserving keyboard selection,
+    /// scroll offset and focus while the background render finishes.
+    pub fn set_thumbnails(&mut self, thumbnails: HashMap<&'static str, Arc<gpui::RenderImage>>) {
+        self.thumbnails = thumbnails;
     }
 
     /// Attach a callback fired when the dialog should close without picking.
@@ -149,10 +157,12 @@ impl TemplatePicker {
         match classify_key(&event.keystroke.key) {
             DialogKey::Down => {
                 self.selected = move_selection(self.selected, 1, templates::all().len());
+                self.scroll_handle.scroll_to_item(self.selected);
                 cx.notify();
             }
             DialogKey::Up => {
                 self.selected = move_selection(self.selected, -1, templates::all().len());
+                self.scroll_handle.scroll_to_item(self.selected);
                 cx.notify();
             }
             DialogKey::Confirm => {
@@ -203,6 +213,7 @@ impl TemplatePicker {
 
         div()
             .id(ElementId::Name(format!("template-row-{}", meta.id).into()))
+            .debug_selector(move || format!("template-row-{}", meta.id))
             .w_full()
             .flex()
             .flex_none()
@@ -320,9 +331,11 @@ impl Render for TemplatePicker {
                         // The scrollable grid of templates.
                         div()
                             .id("template-dialog-list")
+                            .debug_selector(|| "template-dialog-list".into())
                             .flex_1()
                             .min_h_0()
                             .overflow_y_scroll()
+                            .track_scroll(&self.scroll_handle)
                             .px(px(10.0))
                             .pb(px(4.0))
                             .children(rows),
