@@ -15,8 +15,8 @@ use futures::channel::mpsc;
 use gpui::{
     AnyElement, App, AppContext as _, Context, Div, ElementId, Entity, EventEmitter,
     Focusable as _, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, Pixels, PromptButton, PromptLevel, Render, Role, SharedString,
-    Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, hsla,
+    ParentElement as _, Pixels, PromptButton, PromptLevel, Render, Role, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, hsla,
     prelude::FluentBuilder as _, px,
 };
 use gpui_base::motion::{Presence, Transition};
@@ -2227,7 +2227,11 @@ impl WorkspaceView {
     }
 
     #[doc(hidden)]
-    pub fn focus_secondary_pane_for_testing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn focus_secondary_pane_for_testing(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.set_focused_pane(PaneFocus::Secondary, window, cx);
     }
 
@@ -2314,6 +2318,16 @@ impl WorkspaceView {
     pub fn active_document_stats_for_testing(&self) -> (usize, usize, usize) {
         let stats = &self.focus_doc().stats;
         (stats.chars, stats.words, stats.lines)
+    }
+
+    /// `(chars, words, lines)` of document `ix`, exposed for UI
+    /// verification that the status bar follows the focused group.
+    #[doc(hidden)]
+    pub fn document_stats_for_testing(&self, ix: usize) -> Option<(usize, usize, usize)> {
+        self.documents.get(ix).map(|doc| {
+            let stats = &doc.stats;
+            (stats.chars, stats.words, stats.lines)
+        })
     }
 
     #[doc(hidden)]
@@ -3516,7 +3530,10 @@ impl WorkspaceView {
     /// compile entry onto it. The left group's editor, cursor label and
     /// follow state stay untouched.
     fn activate_secondary_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(ix) = self.secondary_active.filter(|&ix| ix < self.documents.len()) else {
+        let Some(ix) = self
+            .secondary_active
+            .filter(|&ix| ix < self.documents.len())
+        else {
             return;
         };
         self.focused_pane = PaneFocus::Secondary;
@@ -3828,7 +3845,10 @@ impl WorkspaceView {
         match (tree, self.split_open) {
             (Some(column), true) => {
                 let secondary = self.render_secondary_editor_pane(cx);
-                row(Some(column), Some(secondary.flex_1().min_w_0().into_any_element()))
+                row(
+                    Some(column),
+                    Some(secondary.flex_1().min_w_0().into_any_element()),
+                )
             }
             (Some(column), false) => row(Some(column), None),
             (None, true) => {
@@ -3904,16 +3924,15 @@ impl WorkspaceView {
     fn render_secondary_editor_pane(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
         let theme = cx.theme().clone();
         let editor_zoom = self.settings.editor_zoom;
-        let content = match self.secondary_active.filter(|&ix| ix < self.documents.len()) {
+        let content = match self
+            .secondary_active
+            .filter(|&ix| ix < self.documents.len())
+        {
             Some(ix) => {
                 let editor = Editor::new(&self.documents[ix].editor)
                     .size_full()
                     .text_size(theme.mono_font_size * editor_zoom);
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .child(editor)
-                    .into_any_element()
+                div().flex_1().min_h_0().child(editor).into_any_element()
             }
             None => div()
                 .flex_1()
@@ -3958,9 +3977,7 @@ impl WorkspaceView {
             .selected_index(selected.unwrap_or(self.active))
             .on_click(move |ix, window, cx| {
                 if let Some(workspace) = workspace.upgrade() {
-                    workspace.update(cx, |this, cx| {
-                        this.switch_secondary_tab(*ix, window, cx)
-                    });
+                    workspace.update(cx, |this, cx| this.switch_secondary_tab(*ix, window, cx));
                 }
             });
         for (ix, doc) in self.documents.iter().enumerate() {
@@ -3980,13 +3997,17 @@ impl WorkspaceView {
                     .selected(selected == Some(ix))
                     .when(pinned, |tab| {
                         tab.prefix(
-                            div().id(("secondary-tab-pin", ix)).flex_none().mr_1().child(
-                                crate::assets::Lucide::Pin
-                                    .svg()
-                                    .flex_none()
-                                    .size(px(12.0))
-                                    .text_color(theme.muted_foreground),
-                            ),
+                            div()
+                                .id(("secondary-tab-pin", ix))
+                                .flex_none()
+                                .mr_1()
+                                .child(
+                                    crate::assets::Lucide::Pin
+                                        .svg()
+                                        .flex_none()
+                                        .size(px(12.0))
+                                        .text_color(theme.muted_foreground),
+                                ),
                         )
                     })
                     .when(dirty, |tab| {
@@ -4034,9 +4055,9 @@ impl WorkspaceView {
                     .debug_selector(|| "close-secondary-pane".to_string())
                     .icon(crate::assets::Lucide::X)
                     .tooltip("收起分屏")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.set_split_open(false, window, cx)
-                    })),
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.set_split_open(false, window, cx)),
+                    ),
             )
     }
 

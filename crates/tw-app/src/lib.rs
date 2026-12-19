@@ -683,8 +683,11 @@ mod tests {
                 acc
             });
 
-        let menu_actions =
-            menu_action_ids(&app_menus(&Settings::default(), ViewSwitches::default(), false));
+        let menu_actions = menu_action_ids(&app_menus(
+            &Settings::default(),
+            ViewSwitches::default(),
+            false,
+        ));
 
         for (id, keys) in &shortcuts {
             assert!(
