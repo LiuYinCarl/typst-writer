@@ -6,7 +6,20 @@ use super::*;
 
 impl WorkspaceView {
     pub(crate) fn spawn_lsp(&mut self, cx: &mut Context<Self>) {
-        let config = tw_lsp::ClientConfig::default();
+        // The server logs its own progress on stderr. Routing it to a file
+        // keeps the terminal that launched the app readable; `TW_LSP_STDERR
+        // =inherit` restores the terminal feed, `=off` discards it.
+        let stderr = match std::env::var("TW_LSP_STDERR").as_deref() {
+            Ok("inherit") => tw_lsp::LspStderr::Inherit,
+            Ok("off") => tw_lsp::LspStderr::Null,
+            _ => crate::bridge::app_data_dir()
+                .map(|dir| tw_lsp::LspStderr::File(dir.join("logs").join("lsp-stderr.log")))
+                .unwrap_or(tw_lsp::LspStderr::Null),
+        };
+        let config = tw_lsp::ClientConfig {
+            stderr,
+            ..tw_lsp::ClientConfig::default()
+        };
         let spawned = tw_lsp::spawn(config);
         let (client, events) = match spawned {
             Ok(pair) => pair,

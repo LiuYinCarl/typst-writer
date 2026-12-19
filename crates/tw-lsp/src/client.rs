@@ -2,6 +2,8 @@
 //! automatic answers for server-to-client requests.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -47,8 +49,47 @@ pub struct ClientConfig {
     /// resolved as dotted paths into this value (e.g. `{"a": {"b": 1}}` for
     /// section `"a.b"`); missing paths answer `null`.
     pub configuration: Option<Value>,
+    /// Where the server's own logs (its stderr) go. The default inherits the
+    /// host's stderr so standalone users keep server output on their
+    /// terminal; graphical hosts pass a file to keep theirs clean.
+    pub stderr: LspStderr,
     /// Per-request timeout; defaults to 5 seconds.
     pub request_timeout: Duration,
+}
+
+/// Destination for the server process's stderr (its log channel).
+#[derive(Debug, Clone, Default)]
+pub enum LspStderr {
+    /// Inherit the host's stderr.
+    #[default]
+    Inherit,
+    /// Discard the server's stderr.
+    Null,
+    /// Append the server's stderr to a file; the parent directory is created
+    /// if needed, and an unwritable path degrades to [`LspStderr::Null`].
+    File(PathBuf),
+}
+
+impl LspStderr {
+    /// Materialize the destination as spawn-ready stdio.
+    pub(crate) fn to_stdio(&self) -> Stdio {
+        match self {
+            LspStderr::Inherit => Stdio::inherit(),
+            LspStderr::Null => Stdio::null(),
+            LspStderr::File(path) => {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(path)
+                    .map(Stdio::from)
+                    .unwrap_or(Stdio::null())
+            }
+        }
+    }
 }
 
 impl Default for ClientConfig {
@@ -57,6 +98,7 @@ impl Default for ClientConfig {
             server_command: ServerCommand::default(),
             initialization_options: None,
             configuration: None,
+            stderr: LspStderr::default(),
             request_timeout: Duration::from_secs(5),
         }
     }
@@ -164,7 +206,8 @@ enum WriterCommand {
 /// the `Exited` event.
 pub fn spawn(config: ClientConfig) -> Result<(ClientHandle, Receiver<LspEvent>), LspError> {
     let command = &config.server_command;
-    let transport = StdioTransport::spawn(&command.program, &command.args)?;
+    let stderr = config.stderr.to_stdio();
+    let transport = StdioTransport::spawn(&command.program, &command.args, stderr)?;
     Ok(start(config, Arc::new(transport)))
 }
 
