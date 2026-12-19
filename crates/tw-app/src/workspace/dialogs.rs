@@ -3,6 +3,7 @@
 //! the「新建自模板」picker and the「文字颜色」palette. The overlay
 //! constructors themselves live in `pickers.rs`.
 
+use super::pickers::{build_color_palette, build_template_picker};
 use super::*;
 
 impl WorkspaceView {
