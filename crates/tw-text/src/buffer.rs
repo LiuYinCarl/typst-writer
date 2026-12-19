@@ -12,8 +12,6 @@ use std::ops::Range;
 
 use ropey::Rope;
 
-use crate::coords;
-
 /// Error returned by [`TextBuffer`] editing operations.
 ///
 /// All variants carry the offending offsets so callers can report precise
@@ -106,21 +104,6 @@ impl TextBuffer {
         } else {
             1 + self.rope.bytes().filter(|&b| b == b'\n').count()
         }
-    }
-
-    /// Content of `line` without its trailing `'\n'`.
-    ///
-    /// Matching the LSP line model, a `'\r'` before the `'\n'` remains part
-    /// of the line content. Line indices beyond the last line return `None`.
-    pub fn line_str(&self, line: usize) -> Option<String> {
-        let text = self.to_string();
-        let starts = coords::line_starts(&text);
-        let start = *starts.get(line)?;
-        let end = match starts.get(line + 1) {
-            Some(&next_start) => next_start - 1, // position of the '\n'
-            None => text.len(),
-        };
-        Some(text[start..end].to_owned())
     }
 
     /// Inserts `text` at byte offset `byte`.
@@ -338,27 +321,15 @@ mod tests {
     }
 
     #[test]
-    fn line_count_and_line_str() {
+    fn line_count_follows_the_lsp_convention() {
         assert_eq!(TextBuffer::from_str("").line_count(), 1);
         assert_eq!(TextBuffer::from_str("a").line_count(), 1);
         assert_eq!(TextBuffer::from_str("a\nb").line_count(), 2);
         // Trailing newline starts an empty final line (LSP convention).
         assert_eq!(TextBuffer::from_str("a\n").line_count(), 2);
-
-        let buf = TextBuffer::from_str("你\nline2\n");
-        assert_eq!(buf.line_str(0).unwrap(), "你");
-        assert_eq!(buf.line_str(1).unwrap(), "line2");
-        assert_eq!(buf.line_str(2).unwrap(), "");
-        assert_eq!(buf.line_str(3), None);
-    }
-
-    #[test]
-    fn line_str_keeps_cr() {
-        // LSP semantics: \r stays part of the line content.
-        let buf = TextBuffer::from_str("a\r\nb");
-        assert_eq!(buf.line_count(), 2);
-        assert_eq!(buf.line_str(0).unwrap(), "a\r");
-        assert_eq!(buf.line_str(1).unwrap(), "b");
+        // A `\r` before the `\n` stays part of the line content: only `\n`
+        // splits lines.
+        assert_eq!(TextBuffer::from_str("a\r\nb").line_count(), 2);
     }
 
     proptest! {

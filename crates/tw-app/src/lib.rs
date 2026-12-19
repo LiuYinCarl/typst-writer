@@ -338,25 +338,33 @@ pub fn app_menus(settings: &Settings, view: ViewSwitches, split_open: bool) -> V
         Menu {
             name: "文件".into(),
             disabled: false,
-            items: vec![
-                MenuItem::action("新建", New),
-                MenuItem::action("新建自模板…", NewFromTemplate),
-                MenuItem::action("打开…", Open),
-                MenuItem::submenu(recent_files_menu(&settings.recent_files)),
-                MenuItem::action("关闭标签", Close),
-                MenuItem::separator(),
-                MenuItem::action("存储", Save),
-                MenuItem::action("存储为…", SaveAs),
-                MenuItem::action("自动保存", ToggleAutoSave).checked(settings.auto_save),
-                MenuItem::action(reveal_label, RevealInFinder),
-                MenuItem::separator(),
-                MenuItem::action("设为预览入口", PinPreviewEntry),
-                MenuItem::action("取消固定预览入口", UnpinPreviewEntry),
-                MenuItem::separator(),
-                MenuItem::action("导出 PDF…", ExportPdf),
-                MenuItem::action("导出 PNG…", ExportPng),
-                MenuItem::action("导出 HTML…", ExportHtml),
-            ],
+            items: {
+                let mut items = vec![
+                    MenuItem::action("新建", New),
+                    MenuItem::action("新建自模板…", NewFromTemplate),
+                    MenuItem::action("打开…", Open),
+                    MenuItem::submenu(recent_files_menu(&settings.recent_files)),
+                    MenuItem::action("关闭标签", Close),
+                    MenuItem::separator(),
+                    MenuItem::action("存储", Save),
+                    MenuItem::action("存储为…", SaveAs),
+                    MenuItem::action("自动保存", ToggleAutoSave).checked(settings.auto_save),
+                    MenuItem::action(reveal_label, RevealInFinder),
+                    MenuItem::separator(),
+                    MenuItem::action("设为预览入口", PinPreviewEntry),
+                    MenuItem::action("取消固定预览入口", UnpinPreviewEntry),
+                    MenuItem::separator(),
+                    MenuItem::action("导出 PDF…", ExportPdf),
+                    MenuItem::action("导出 PNG…", ExportPng),
+                ];
+                // The HTML probe is a compile-time constant: upstream typst
+                // cannot target HTML yet, so the always-failing item stays
+                // hidden until `html_export_supported` flips.
+                if crate::export::html_export_supported() {
+                    items.push(MenuItem::action("导出 HTML…", ExportHtml));
+                }
+                items
+            },
         },
         Menu {
             name: "编辑".into(),
@@ -751,7 +759,6 @@ mod tests {
             "取消固定预览入口",
             "导出 PDF…",
             "导出 PNG…",
-            "导出 HTML…",
             "撤销",
             "重做",
             "剪切",

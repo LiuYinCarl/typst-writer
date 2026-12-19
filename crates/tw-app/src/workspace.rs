@@ -1,5 +1,18 @@
 //! The main workspace: a unified title bar, a split of editor and preview
 //! panes each with a footer, the diagnostics panel and the status bar.
+//!
+//! [`WorkspaceView`] is the hub every feature module plugs into. Its core
+//! state (the [`OpenDocument`] pool, the active/secondary pane pointers and
+//! the engine/language-server pipelines) lives in this file; the panel and
+//! overlay modules extend the same type from their own files with
+//! `impl WorkspaceView` blocks — `preview.rs` (preview rendering and the
+//! cursor/scroll follow), `tree_panel.rs` (directory tree), `title_bar.rs`,
+//! `status_bar.rs`, `diagnostics_panel.rs` and `symbols_panel.rs`. Editing
+//! commands operate on the focused pane's document; preview and diagnostics
+//! follow the compile entry, which a pin can point away from the active tab.
+//!
+//! The pure text transforms these handlers apply live in `format.rs`,
+//! `insert.rs` and `outline.rs`, which deliberately touch no GPUI types.
 
 use std::collections::HashMap;
 use std::fs::OpenOptions;
@@ -27,7 +40,7 @@ use gpui_component::{
     ActiveTheme, Selectable as _, Sizable as _, WindowExt as _, h_flex, h_resizable,
     resizable_panel, v_flex,
 };
-use tw_editor_core::DocumentBuffer;
+use tw_editor_core::DocStats;
 use tw_symbols::SymbolCatalog;
 use tw_typst_engine::{Engine, EngineError, EngineEvent, Severity};
 
@@ -89,7 +102,10 @@ fn main() {
 )"#;
 
 /// How long typing waits before triggering a compile / LSP sync.
-const COMPILE_DEBOUNCE: Duration = Duration::from_millis(150);
+///
+/// `pub(crate)` so the preview module can assert the debounce ordering its
+/// follow logic depends on; see `preview::tests::debounce_ordering_holds`.
+pub(crate) const COMPILE_DEBOUNCE: Duration = Duration::from_millis(150);
 
 /// How long the document must stay idle after an edit before auto-save
 /// writes it back. Every keystroke restarts the wait.
@@ -581,7 +597,7 @@ impl WorkspaceView {
                 external_changed: false,
                 changed_version: 1,
                 compiled_version: 0,
-                stats: DocumentBuffer::from_str(DEFAULT_DOC).stats(),
+                stats: DocStats::of_str(DEFAULT_DOC),
                 engine_diagnostics: Vec::new(),
                 lsp_diagnostics: Vec::new(),
                 last_output: None,
@@ -671,7 +687,7 @@ impl WorkspaceView {
                     let doc = &mut this.documents[0];
                     doc.file_path = Some(path.clone());
                     doc.lsp_uri = document_uri(Some(path.as_path()));
-                    doc.stats = DocumentBuffer::from_str(&text).stats();
+                    doc.stats = DocStats::of_str(&text);
                     doc.saved_digest = Some(digest(&text));
                     doc.disk_snapshot = DiskSnapshot::stat(&path);
                     doc.line_numbers = line_numbers;
@@ -1480,7 +1496,7 @@ impl WorkspaceView {
         let text = self.documents[ix].editor_text(cx);
         {
             let doc = &mut self.documents[ix];
-            doc.stats = DocumentBuffer::from_str(&text).stats();
+            doc.stats = DocStats::of_str(&text);
             doc.dirty = Some(digest(&text)) != doc.saved_digest;
             doc.changed_version += 1;
         }
@@ -2445,7 +2461,7 @@ impl WorkspaceView {
             doc.editor.update(cx, |ed, cx| {
                 ed.set_value(text.clone(), window, cx);
             });
-            doc.stats = DocumentBuffer::from_str(&text).stats();
+            doc.stats = DocStats::of_str(&text);
             doc.saved_digest = Some(digest(&text));
             doc.dirty = false;
             doc.engine_diagnostics.clear();
@@ -2528,7 +2544,7 @@ impl WorkspaceView {
             external_changed: false,
             changed_version: 1,
             compiled_version: 0,
-            stats: DocumentBuffer::from_str(&text).stats(),
+            stats: DocStats::of_str(&text),
             engine_diagnostics: Vec::new(),
             lsp_diagnostics: Vec::new(),
             last_output: None,
