@@ -325,19 +325,23 @@ pub(crate) fn tab_label(doc: &OpenDocument) -> String {
     }
 }
 
-/// Line and column of the editor caret, shown in the editor footer. A view
+/// Line and column of the editor caret, shown in an editor footer. A view
 /// of its own, so moving the caret redraws this label and not the workspace.
+/// Each editor group carries its own instance bound to its own document.
 pub struct CursorStatus {
+    /// Debug selector distinguishing the groups' labels in tests.
+    selector: &'static str,
     editor: Entity<EditorState>,
     _subscription: Subscription,
 }
 
 impl CursorStatus {
-    fn new(editor: Entity<EditorState>, cx: &mut Context<Self>) -> Self {
+    fn new(editor: Entity<EditorState>, selector: &'static str, cx: &mut Context<Self>) -> Self {
         // The editor reports every caret move, so observing it keeps the
         // label current without the workspace re-rendering.
         let subscription = cx.observe(&editor, |_, _, cx| cx.notify());
         Self {
+            selector,
             editor,
             _subscription: subscription,
         }
@@ -350,13 +354,21 @@ impl CursorStatus {
         self.editor = editor;
         cx.notify();
     }
+
+    /// The label as currently rendered, exposed for UI verification.
+    #[doc(hidden)]
+    pub fn label_for_testing(&self, cx: &App) -> String {
+        let position = self.editor.read(cx).cursor_position();
+        cursor_label(position.line, position.character)
+    }
 }
 
 impl Render for CursorStatus {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let position = self.editor.read(cx).cursor_position();
+        let selector = self.selector;
         div()
-            .debug_selector(|| "cursor-status".into())
+            .debug_selector(move || selector.into())
             .child(SharedString::from(cursor_label(
                 position.line,
                 position.character,
@@ -400,6 +412,11 @@ pub struct WorkspaceView {
     /// Last id handed out by [`Self::open_document_tab`].
     next_document_id: u64,
     pub(crate) cursor_status: Entity<CursorStatus>,
+    /// The secondary group's own cursor label: it observes the document the
+    /// right group shows, independent of [`Self::cursor_status`], which
+    /// follows the left group. The global status bar keeps reporting the
+    /// focused group's document.
+    pub(crate) secondary_cursor_status: Entity<CursorStatus>,
     pub(crate) symbol_query: Entity<InputState>,
     pub(crate) engine: Arc<Engine>,
     pub(crate) lsp: Option<crate::providers::ConnectedLsp>,
@@ -535,7 +552,13 @@ impl WorkspaceView {
             cx,
         );
         let symbol_query = cx.new(|cx| InputState::new(window, cx).placeholder("搜索符号"));
-        let cursor_status = cx.new(|cx| CursorStatus::new(editor.clone(), cx));
+        let cursor_status = cx.new(|cx| CursorStatus::new(editor.clone(), "cursor-status", cx));
+        // The secondary label starts on the initial document like the
+        // primary one; it is only rendered once the split opened onto a
+        // document, and every path that moves the group's pointer re-binds
+        // it (see `sync_secondary_cursor`).
+        let secondary_cursor_status =
+            cx.new(|cx| CursorStatus::new(editor.clone(), "cursor-status-secondary", cx));
         let tree_state = cx.new(|cx| gpui_component::tree::TreeState::new(cx));
 
         let engine = Arc::new(Engine::new(Default::default()).expect("engine init"));
@@ -590,6 +613,7 @@ impl WorkspaceView {
             untitled_count: 1,
             next_document_id: 1,
             cursor_status,
+            secondary_cursor_status,
             symbol_query,
             engine,
             lsp: None,
@@ -1639,6 +1663,13 @@ impl WorkspaceView {
     #[doc(hidden)]
     pub fn focused_pane_is_secondary_for_testing(&self) -> bool {
         self.focused_pane == PaneFocus::Secondary
+    }
+
+    /// The secondary group's footer cursor label, exposed for UI
+    /// verification that it tracks the document the right group shows.
+    #[doc(hidden)]
+    pub fn secondary_cursor_label_for_testing(&self, cx: &App) -> String {
+        self.secondary_cursor_status.read(cx).label_for_testing(cx)
     }
 
     /// Test hooks that drive the split through the very paths the UI

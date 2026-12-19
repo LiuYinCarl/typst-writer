@@ -196,6 +196,9 @@ impl WorkspaceView {
         }
         if self.secondary_active == Some(ix) {
             self.secondary_active = Some(self.active);
+            // The right group just inherited the previous left document;
+            // its footer's cursor label follows along.
+            self.sync_secondary_cursor(cx);
         }
         self.active = ix;
         // A tab brought forward receives the attention: the entry surfaces
@@ -275,6 +278,9 @@ impl WorkspaceView {
         if self.secondary_active == Some(self.active) {
             self.secondary_active = None;
         }
+        // The removal shifts the indices, so the right group may name
+        // another document now; its footer's cursor label follows.
+        self.sync_secondary_cursor(cx);
         if closed_pin {
             // The pinned tab is gone; recompile from disk so the preview
             // keeps showing the pinned document, now via the workspace

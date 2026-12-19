@@ -134,6 +134,137 @@ fn split_view_shows_two_documents_and_edits_independently(cx: &mut TestAppContex
     assert!(vcx.update(|_, cx| view.read_with(cx, |view, _| view.split_open_for_testing())));
 }
 
+/// The right group carries its own footer like the left one: it hugs the
+/// group's bottom edge and shows a cursor label bound to the right group's
+/// own document, so a tab switch inside the group moves the label with it.
+#[gpui::test]
+fn secondary_group_footer_tracks_its_own_document(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let alpha = dir.path().join("alpha.typ");
+    let beta = dir.path().join("beta.typ");
+    // "= alpha\n第一行\n" is 17 bytes, so line 3 starts at byte 18.
+    std::fs::write(&alpha, "= alpha\n第一行\n第二行\n").unwrap();
+    std::fs::write(&beta, "= beta\n").unwrap();
+
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1400.), px(800.)));
+    open_recent(vcx, alpha.clone());
+    open_recent(vcx, beta.clone());
+    // documents: 0 = demo, 1 = alpha, 2 = beta (active).
+
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.set_split_view_for_testing(true, window, cx)
+        });
+    });
+    let _ = draw(vcx);
+
+    // The footer sits at the right group's bottom edge, and the label is
+    // rendered inside the strip.
+    let pane = vcx
+        .debug_bounds("editor-pane-secondary")
+        .expect("secondary pane bounds");
+    let footer = vcx
+        .debug_bounds("editor-footer-secondary")
+        .expect("secondary footer bounds");
+    assert!(
+        (footer.bottom() - pane.bottom()).abs() < px(4.0),
+        "the right footer must reach the pane's bottom edge: pane {pane:?}, footer {footer:?}"
+    );
+    let label = vcx
+        .debug_bounds("cursor-status-secondary")
+        .expect("secondary cursor label bounds");
+    assert!(
+        label.origin.y >= footer.origin.y && label.bottom() <= footer.bottom(),
+        "the label lives inside the footer: footer {footer:?}, label {label:?}"
+    );
+
+    // Move the right group onto alpha through its own tab strip: the label
+    // re-binds to the newly shown document (caret at its start).
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.switch_secondary_tab_for_testing(1, window, cx)
+        });
+    });
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    let label_text = vcx
+        .update(|_, cx| view.read_with(cx, |view, cx| view.secondary_cursor_label_for_testing(cx)));
+    assert_eq!(
+        label_text, "行 1，列 1",
+        "the label follows the group's tab switch"
+    );
+
+    // Park the right group's caret on alpha's third line: the label moves
+    // with it. ("= alpha\n第一行\n" is 17 bytes; line 3 starts at 18.)
+    vcx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            let editor = view.document_editor_for_testing(1).expect("alpha document");
+            editor.update(cx, |ed, cx| ed.set_selections(vec![(18..18, false)], cx));
+        });
+    });
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    let label_text = vcx
+        .update(|_, cx| view.read_with(cx, |view, cx| view.secondary_cursor_label_for_testing(cx)));
+    assert_eq!(
+        label_text, "行 3，列 1",
+        "the label tracks the group's caret"
+    );
+
+    // Moving the right group back onto the demo tab re-binds the label to
+    // that document's own caret (untouched at its start).
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.switch_secondary_tab_for_testing(0, window, cx)
+        });
+    });
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    let label_text = vcx
+        .update(|_, cx| view.read_with(cx, |view, cx| view.secondary_cursor_label_for_testing(cx)));
+    assert_eq!(
+        label_text, "行 1，列 1",
+        "switching tabs back re-binds the label to the other document"
+    );
+}
+
+/// With the right group on its empty placeholder (a single open document
+/// leaves it nothing of its own to show), the footer strip stays so the
+/// group's height does not jump when a tab moves in, but it carries no
+/// cursor label: there is no document to report a caret for.
+#[gpui::test]
+fn secondary_placeholder_footer_stays_without_a_cursor_label(cx: &mut TestAppContext) {
+    let (_view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1400.), px(800.)));
+    let _ = draw(vcx);
+
+    vcx.dispatch_action(tw_app::ToggleSplit);
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+
+    assert!(
+        vcx.update(|_, cx| {
+            _view.read_with(cx, |view, _| view.secondary_active_for_testing().is_none())
+        }),
+        "a single document leaves the right group on its placeholder"
+    );
+    let pane = vcx
+        .debug_bounds("editor-pane-secondary")
+        .expect("secondary pane bounds");
+    let footer = vcx
+        .debug_bounds("editor-footer-secondary")
+        .expect("secondary footer bounds");
+    assert!(
+        (footer.bottom() - pane.bottom()).abs() < px(4.0),
+        "the placeholder footer hugs the pane's bottom edge: pane {pane:?}, footer {footer:?}"
+    );
+    assert!(
+        vcx.debug_bounds("cursor-status-secondary").is_none(),
+        "the placeholder footer shows no cursor label"
+    );
+}
+
 /// Focus drives the entry-following surfaces: clicking into the secondary
 /// group moves the preview and the status bar onto its document, and a
 /// pinned entry outranks the focus -- the preview stays on the pinned
