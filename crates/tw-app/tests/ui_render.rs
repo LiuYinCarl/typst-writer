@@ -1616,14 +1616,20 @@ fn auto_save_skips_untitled_documents(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn unsaved_changes_guard_new_and_quit(cx: &mut TestAppContext) {
+fn unsaved_changes_guard_close_and_quit(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let doc = dir.path().join("doc.typ");
     std::fs::write(&doc, "= original\n").unwrap();
 
     let (view, vcx) = setup(cx);
     vcx.simulate_resize(size(px(1200.), px(800.)));
+    // The workspace starts with one demo tab; opening goes to a second one.
     open_recent(vcx, doc.clone());
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.document_count_for_testing())),
+        2,
+        "opening a file adds a tab"
+    );
     vcx.update(|window, cx| {
         view.update(cx, |view, cx| {
             view.editor_entity()
@@ -1633,28 +1639,67 @@ fn unsaved_changes_guard_new_and_quit(cx: &mut TestAppContext) {
     vcx.run_until_parked();
     let dirty_text = vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)));
 
+    // New and Open open their own tab and cannot lose the active edits, so
+    // they must not ask.
     vcx.dispatch_action(tw_app::New);
-    assert!(vcx.has_pending_prompt(), "dirty New must ask first");
-    vcx.simulate_prompt_answer("取消");
+    vcx.run_until_parked();
+    assert!(
+        !vcx.has_pending_prompt(),
+        "a new tab cannot lose the active document: no prompt"
+    );
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, cx| view.document_text_for_testing(2, cx))),
+        Some(String::new()),
+        "New lands in a fresh empty tab"
+    );
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| view.switch_to_tab_for_testing(1, window, cx));
+    });
     vcx.run_until_parked();
     assert_eq!(
         vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx))),
         dirty_text,
-        "cancel must keep the current document"
+        "switching back restores the dirty document untouched"
     );
-    assert!(editor_focused(&view, vcx));
 
-    vcx.dispatch_action(tw_app::New);
-    assert!(vcx.has_pending_prompt());
-    vcx.simulate_prompt_answer("不存储");
+    // Closing the dirty tab asks; cancel keeps it open.
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.request_close_document_for_testing(1, window, cx)
+        });
+    });
     vcx.run_until_parked();
-    assert!(
-        vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)))
-            .is_empty(),
-        "discard should continue to the new document"
+    assert!(vcx.has_pending_prompt(), "dirty close must ask first");
+    vcx.simulate_prompt_answer("取消");
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.document_count_for_testing())),
+        3,
+        "cancel keeps the tab open"
     );
     assert_eq!(std::fs::read_to_string(&doc).unwrap(), "= original\n");
 
+    // Discarding closes without writing.
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.request_close_document_for_testing(1, window, cx)
+        });
+    });
+    assert!(vcx.has_pending_prompt());
+    vcx.simulate_prompt_answer("不存储");
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.document_count_for_testing())),
+        2,
+        "discard closes the tab"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&doc).unwrap(),
+        "= original\n",
+        "discard must not write the file"
+    );
+
+    // Saving through the close prompt writes the file, then closes.
     open_recent(vcx, doc.clone());
     vcx.update(|window, cx| {
         view.update(cx, |view, cx| {
@@ -1664,17 +1709,22 @@ fn unsaved_changes_guard_new_and_quit(cx: &mut TestAppContext) {
     });
     vcx.run_until_parked();
     let text_to_save = vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)));
-    vcx.dispatch_action(tw_app::New);
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.request_close_document_for_testing(2, window, cx)
+        });
+    });
     assert!(vcx.has_pending_prompt());
     vcx.simulate_prompt_answer("存储");
     vcx.run_until_parked();
     assert_eq!(std::fs::read_to_string(&doc).unwrap(), text_to_save);
-    assert!(
-        vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)))
-            .is_empty(),
-        "save should continue to the new document after writing"
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.document_count_for_testing())),
+        2,
+        "save closes the tab after writing"
     );
 
+    // A dirty quit asks; cancelling keeps the app and the document open.
     open_recent(vcx, doc.clone());
     vcx.update(|window, cx| {
         view.update(cx, |view, cx| {

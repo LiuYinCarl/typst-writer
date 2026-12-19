@@ -19,10 +19,12 @@ use gpui::{
     Styled as _, Subscription, Window, div, hsla, prelude::FluentBuilder as _, px,
 };
 use gpui_base::motion::{Presence, Transition};
-use gpui_component::button::ButtonVariants as _;
+use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Editor, EditorState, InputEvent, InputState};
+use gpui_component::tab::{Tab, TabBar};
 use gpui_component::{
-    ActiveTheme, Sizable as _, WindowExt as _, h_flex, h_resizable, resizable_panel, v_flex,
+    ActiveTheme, Selectable as _, Sizable as _, WindowExt as _, h_flex, h_resizable,
+    resizable_panel, v_flex,
 };
 use tw_editor_core::DocumentBuffer;
 use tw_symbols::SymbolCatalog;
@@ -39,14 +41,14 @@ use crate::settings::{self, PreviewSide, Settings};
 use crate::title_bar::document_title;
 use crate::{
     About, AlignCenter, AlignLeft, AlignRight, BlockMath, Blockquote, BulletList, ClearFormatting,
-    ClearRecentFiles, CodeBlock, CursorBack, CursorForward, ExportHtml, ExportPdf, ExportPng, Find,
-    GotoLine, GotoOutline, Heading1, Heading2, Heading3, HeadingDemote, HeadingPromote, InlineMath,
-    InsertHorizontalRule, InsertImage, InsertLink, InsertOutline, InsertTable, New,
-    NewFromTemplate, Open, OpenRecent, OpenTypstDocs, OrderedList, Quit, RefreshPreview, Replace,
-    RevealInFinder, Save, SaveAs, SetThemeDark, SetThemeLight, SetThemeSystem, TextColor,
-    ToggleAutoSave, ToggleBold, ToggleDiagnostics, ToggleHighlight, ToggleItalic,
-    ToggleLineNumbers, ToggleLivePreview, TogglePreviewSide, ToggleScrollSync, ToggleSoftWrap,
-    ToggleStrike, ToggleSymbols, ToggleUnderline, ZoomIn, ZoomOut, ZoomReset,
+    ClearRecentFiles, Close, CodeBlock, CursorBack, CursorForward, ExportHtml, ExportPdf,
+    ExportPng, Find, GotoLine, GotoOutline, Heading1, Heading2, Heading3, HeadingDemote,
+    HeadingPromote, InlineMath, InsertHorizontalRule, InsertImage, InsertLink, InsertOutline,
+    InsertTable, New, NewFromTemplate, Open, OpenRecent, OpenTypstDocs, OrderedList, Quit,
+    RefreshPreview, Replace, RevealInFinder, Save, SaveAs, SetThemeDark, SetThemeLight,
+    SetThemeSystem, TextColor, ToggleAutoSave, ToggleBold, ToggleDiagnostics, ToggleHighlight,
+    ToggleItalic, ToggleLineNumbers, ToggleLivePreview, TogglePreviewSide, ToggleScrollSync,
+    ToggleSoftWrap, ToggleStrike, ToggleSymbols, ToggleUnderline, ZoomIn, ZoomOut, ZoomReset,
 };
 
 /// Document shown for a new/empty workspace.
@@ -162,12 +164,14 @@ impl ZoomTarget {
 }
 
 /// A file or app action waiting behind the unsaved-changes confirmation.
+/// Opening and creating no longer queue here: they land in a fresh tab and
+/// cannot lose the active document's edits, so only closing and quitting --
+/// the paths that actually discard state -- go through the guard.
 #[derive(Clone, Debug)]
 enum PendingFileAction {
-    New,
-    NewFromTemplate,
-    Open,
-    OpenRecent(PathBuf),
+    /// Close the tab with this id, identified because the document list can
+    /// not shift while the confirmation prompt is up.
+    CloseDocument(u64),
     Quit,
 }
 
@@ -235,10 +239,16 @@ impl CursorHistory {
 /// Everything the editor, preview and status surfaces show belongs to the
 /// active entry of the workspace's document list.
 pub(crate) struct OpenDocument {
+    /// Stable identity across list mutations, so async confirmations can
+    /// name a tab without holding an index.
+    pub id: u64,
     /// Editor state: the rope buffer and undo history of this document.
     pub editor: Entity<EditorState>,
     /// Absolute path of the backing file; `None` while untitled.
     pub file_path: Option<PathBuf>,
+    /// Ordinal among untitled documents, for the tab label; `None` once the
+    /// document has a path.
+    pub untitled_ordinal: Option<usize>,
     /// URI the language server knows this document by. Untitled documents
     /// get a synthetic per-tab URI so the server can tell them apart.
     pub lsp_uri: String,
@@ -281,6 +291,19 @@ fn untitled_uri(n: usize) -> String {
     format!("file:///untitled-{n}.typ")
 }
 
+/// Tab label of one document: the file name, or a numbered placeholder
+/// while untitled.
+pub(crate) fn tab_label(doc: &OpenDocument) -> String {
+    match doc.file_path.as_deref() {
+        Some(path) => document_title(Some(path)),
+        None => format!(
+            "{}-{}",
+            crate::title_bar::UNTITLED_NAME.trim_end_matches(".typ"),
+            doc.untitled_ordinal.unwrap_or(0)
+        ),
+    }
+}
+
 /// Line and column of the editor caret, shown in the editor footer. A view
 /// of its own, so moving the caret redraws this label and not the workspace.
 pub struct CursorStatus {
@@ -297,6 +320,14 @@ impl CursorStatus {
             editor,
             _subscription: subscription,
         }
+    }
+
+    /// Follow a different editor: the label observes the document that is
+    /// currently on screen.
+    fn set_editor(&mut self, editor: Entity<EditorState>, cx: &mut Context<Self>) {
+        self._subscription = cx.observe(&editor, |_, _, cx| cx.notify());
+        self.editor = editor;
+        cx.notify();
     }
 }
 
@@ -330,6 +361,8 @@ pub struct WorkspaceView {
     /// How many untitled documents have been created; mints unique
     /// synthetic URIs and tab labels.
     untitled_count: usize,
+    /// Last id handed out by [`Self::open_document_tab`].
+    next_document_id: u64,
     pub(crate) cursor_status: Entity<CursorStatus>,
     pub(crate) symbol_query: Entity<InputState>,
     pub(crate) engine: Arc<Engine>,
@@ -432,8 +465,10 @@ impl WorkspaceView {
 
         let mut this = Self {
             documents: vec![OpenDocument {
+                id: 1,
                 editor,
                 file_path: None,
+                untitled_ordinal: Some(1),
                 lsp_uri: untitled_uri(1),
                 lsp_open: false,
                 dirty: false,
@@ -452,6 +487,7 @@ impl WorkspaceView {
             }],
             active: 0,
             untitled_count: 1,
+            next_document_id: 1,
             cursor_status,
             symbol_query,
             engine,
@@ -888,6 +924,21 @@ impl WorkspaceView {
         if ix == self.active {
             self.install_lsp_providers(lsp.client.clone(), uri, cx);
         }
+    }
+
+    /// Tell the language server a document tab is gone, keeping
+    /// `didOpen`/`didClose` balanced.
+    fn lsp_close_document(&mut self, ix: usize) {
+        let Some(doc) = self.documents.get(ix) else {
+            return;
+        };
+        if !doc.lsp_open {
+            return;
+        }
+        if let Some(lsp) = self.lsp.as_ref() {
+            lsp.client.did_close(&doc.lsp_uri);
+        }
+        self.documents[ix].lsp_open = false;
     }
 
     pub fn editor_text(&self, cx: &App) -> String {
@@ -1618,6 +1669,68 @@ impl WorkspaceView {
         self.document_generation
     }
 
+    /// Test hooks for the tab model: open, switch and close follow the very
+    /// paths the UI drives, so tests exercise the real state transitions.
+    #[doc(hidden)]
+    pub fn open_document_tab_for_testing(
+        &mut self,
+        text: String,
+        path: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_document_tab(text, path, window, cx);
+    }
+
+    #[doc(hidden)]
+    pub fn switch_to_tab_for_testing(
+        &mut self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.switch_to_tab(ix, window, cx);
+    }
+
+    #[doc(hidden)]
+    pub fn request_close_document_for_testing(
+        &mut self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(doc) = self.documents.get(ix) else {
+            return;
+        };
+        let id = doc.id;
+        self.request_close_document(id, window, cx);
+    }
+
+    #[doc(hidden)]
+    pub fn document_count_for_testing(&self) -> usize {
+        self.documents.len()
+    }
+
+    #[doc(hidden)]
+    pub fn active_tab_for_testing(&self) -> usize {
+        self.active
+    }
+
+    #[doc(hidden)]
+    pub fn tab_labels_for_testing(&self) -> Vec<String> {
+        self.documents.iter().map(tab_label).collect()
+    }
+
+    #[doc(hidden)]
+    pub fn document_text_for_testing(&self, ix: usize, cx: &App) -> Option<String> {
+        self.documents.get(ix).map(|doc| doc.editor_text(cx))
+    }
+
+    #[doc(hidden)]
+    pub fn document_dirty_for_testing(&self, ix: usize) -> Option<bool> {
+        self.documents.get(ix).map(|doc| doc.dirty)
+    }
+
     #[doc(hidden)]
     pub fn finish_image_insert_for_testing(
         &mut self,
@@ -1664,11 +1777,19 @@ impl WorkspaceView {
         self.document_generation = self.document_generation.wrapping_add(1);
         let root_dir = document_root(path.as_deref());
         {
-            let untitled = untitled_uri(self.untitled_count);
+            // Replacing in place mints a fresh untitled identity so the
+            // document never shares a URI or label with another tab.
+            self.untitled_count += 1;
+            let ordinal = self.untitled_count;
             let doc = self.active_doc_mut();
             doc.file_path = path;
+            doc.untitled_ordinal = if doc.file_path.is_none() {
+                Some(ordinal)
+            } else {
+                None
+            };
             if doc.file_path.is_none() {
-                doc.lsp_uri = untitled;
+                doc.lsp_uri = untitled_uri(ordinal);
             }
             doc.editor.update(cx, |ed, cx| {
                 ed.set_value(text.clone(), window, cx);
@@ -1702,8 +1823,200 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// Open `text` as a new tab and make it active, backed by `path` when
+    /// the document exists on disk. The「新建」「打开」「打开最近」and
+    /// template commands all land here, so they can never lose the
+    /// previous tab's buffer, undo history or unsaved state.
+    fn open_document_tab(
+        &mut self,
+        text: String,
+        path: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.document_generation = self.document_generation.wrapping_add(1);
+        let editor = Self::create_editor_state(&self.settings, &text, window, cx);
+        let ordinal = path.is_none().then(|| {
+            self.untitled_count += 1;
+            self.untitled_count
+        });
+        self.next_document_id += 1;
+        let lsp_uri = match (&path, ordinal) {
+            (Some(p), _) => document_uri(Some(p)),
+            (None, Some(n)) => untitled_uri(n),
+            (None, None) => unreachable!("a tab is either path-backed or untitled"),
+        };
+        let doc = OpenDocument {
+            id: self.next_document_id,
+            editor: editor.clone(),
+            file_path: path,
+            untitled_ordinal: ordinal,
+            lsp_uri,
+            lsp_open: false,
+            dirty: false,
+            saved_digest: Some(digest(&text)),
+            changed_version: 1,
+            compiled_version: 0,
+            stats: DocumentBuffer::from_str(&text).stats(),
+            engine_diagnostics: Vec::new(),
+            lsp_diagnostics: Vec::new(),
+            last_output: None,
+            compile_status: CompileStatus::Compiling,
+            pages: Vec::new(),
+            page_sizes: Vec::new(),
+            outline_entries: crate::outline::outline(&text),
+            cursor_history: CursorHistory::default(),
+        };
+        self.documents.push(doc);
+        let ix = self.documents.len() - 1;
+        self.active = ix;
+        self.subscribe_document(ix, cx);
+        self.activate_document(window, cx);
+    }
+
+    /// Point every document-scoped surface at the active tab: the engine
+    /// root and compile queue, the language-server entry and editor
+    /// providers, the preview follow state and the cursor label. Called
+    /// after a tab switch or a freshly opened tab.
+    fn activate_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ix = self.active;
+        let text = self.documents[ix].editor_text(cx);
+        {
+            let doc = &mut self.documents[ix];
+            doc.compile_status = CompileStatus::Compiling;
+            let root = document_root(doc.file_path.as_deref());
+            self.engine.set_root_dir(root);
+        }
+        self.submit_engine(text.clone());
+        // Balanced per document: a switch never closes another tab's
+        // server entry, so cross-file imports keep resolving.
+        self.lsp_sync_document_uri(ix, &text, cx);
+        // The follow state belongs to whatever was on screen before; the
+        // viewport returns to the top and the next caret move or compile
+        // re-establishes the follow.
+        self.page_bounds.lock().unwrap().clear();
+        self.preview_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
+        self.synced_cursor_byte = None;
+        self.cursor_status.update(cx, |status, cx| {
+            let editor = self.documents[ix].editor.clone();
+            status.set_editor(editor, cx);
+        });
+        self.apply_editor_diagnostics(&text, cx);
+        self.focus_editor(window, cx);
+        cx.notify();
+    }
+
+    /// Switch the visible tab. The previous tab keeps its buffer, undo
+    /// history, dirty mark and pipeline artifacts untouched.
+    fn switch_to_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if ix >= self.documents.len() || ix == self.active {
+            return;
+        }
+        self.active = ix;
+        self.document_generation = self.document_generation.wrapping_add(1);
+        self.activate_document(window, cx);
+    }
+
+    /// Close the tab with the given id. A dirty tab first asks whether to
+    /// store its changes; the language-server entry is closed with it so
+    /// `didOpen`/`didClose` stay balanced. Closing the last tab leaves a
+    /// fresh empty document, like other editors do.
+    fn request_close_document(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.guard_unsaved_changes(PendingFileAction::CloseDocument(id), window, cx);
+    }
+
+    /// Remove a document from the tab list once any confirmation is
+    /// settled. `ix` must be re-resolved from the id by the caller.
+    fn close_document_at(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.lsp_close_document(ix);
+        self.documents.remove(ix);
+        if self.documents.is_empty() {
+            // The workspace never shows zero tabs: a fresh empty document
+            // takes the closed one's place.
+            self.open_document_tab(String::new(), None, window, cx);
+            return;
+        }
+        self.document_generation = self.document_generation.wrapping_add(1);
+        if ix < self.active {
+            // The closed tab sat before the active one: the visible
+            // document itself shifted one slot left.
+            self.active -= 1;
+            return;
+        }
+        if ix == self.active || self.active >= self.documents.len() {
+            // The visible tab is gone: its neighbour takes the screen.
+            if self.active >= self.documents.len() {
+                self.active = self.documents.len() - 1;
+            }
+            self.activate_document(window, cx);
+            return;
+        }
+        // A background tab behind the active one closed: nothing moves.
+        self.focus_editor(window, cx);
+        cx.notify();
+    }
+
+    /// Save document `ix` (through Save As when untitled), then close it.
+    fn save_then_close(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.documents[ix].id;
+        if let Some(path) = self.documents[ix].file_path.clone() {
+            if self.save_document_to(ix, path, cx) {
+                self.close_confirmed(id, window, cx);
+            }
+            return;
+        }
+        let task = cx.prompt_for_new_path(Path::new(""), None);
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(path))) = task.await else {
+                this.update_in(cx, |this, window, cx| {
+                    this.focus_editor(window, cx);
+                    cx.notify();
+                })
+                .ok();
+                return;
+            };
+            this.update_in(cx, |this, window, cx| {
+                let Some(ix) = this.document_index(id) else {
+                    return;
+                };
+                if this.save_document_to(ix, path, cx) {
+                    this.close_confirmed(id, window, cx);
+                } else {
+                    this.focus_editor(window, cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Close a confirmed document by id, resolved against the live list.
+    fn close_confirmed(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = self.document_index(id) else {
+            return;
+        };
+        self.close_document_at(ix, window, cx);
+    }
+
+    /// Index of the document with the given id, if still open.
+    fn document_index(&self, id: u64) -> Option<usize> {
+        self.documents.iter().position(|doc| doc.id == id)
+    }
+
     fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let path = absolute_path(path);
+        // An already-open document reuses its tab instead of duplicating.
+        if let Some(ix) = self
+            .documents
+            .iter()
+            .position(|doc| doc.file_path.as_deref() == Some(path.as_path()))
+        {
+            self.switch_to_tab(ix, window, cx);
+            self.record_recent_file(&path, cx);
+            return;
+        }
         let Ok(text) = std::fs::read_to_string(&path) else {
             self.show_command_notice(
                 format!("无法读取 {}", path.display()),
@@ -1712,7 +2025,7 @@ impl WorkspaceView {
             );
             return;
         };
-        self.load_document(text, Some(path.clone()), window, cx);
+        self.open_document_tab(text, Some(path.clone()), window, cx);
         self.record_recent_file(&path, cx);
     }
 
@@ -1864,6 +2177,10 @@ impl WorkspaceView {
     /// Ask before replacing or closing a dirty document. Clean documents run
     /// the queued action immediately; dirty ones require save, discard or
     /// cancel so edits are never silently lost.
+    /// Ask before an action that discards a dirty document (closing a tab,
+    /// quitting). Clean documents run the queued action immediately; dirty
+    /// ones require save, discard or cancel so edits are never silently
+    /// lost.
     fn guard_unsaved_changes(
         &mut self,
         action: PendingFileAction,
@@ -1873,7 +2190,13 @@ impl WorkspaceView {
         if self.modal_open() && !matches!(action, PendingFileAction::Quit) {
             return;
         }
-        if !self.active_doc().dirty {
+        let dirty = match &action {
+            PendingFileAction::CloseDocument(id) => self
+                .document_index(*id)
+                .is_some_and(|ix| self.documents[ix].dirty),
+            PendingFileAction::Quit => self.documents.iter().any(|doc| doc.dirty),
+        };
+        if !dirty {
             self.perform_pending_file_action(action, window, cx);
             return;
         }
@@ -1905,39 +2228,100 @@ impl WorkspaceView {
         .detach();
     }
 
+    /// The confirmation's 存储 answer: save the document(s) the queued
+    /// action is about to discard, then run it. Untitled documents go
+    /// through Save As one prompt at a time; cancelling any prompt aborts
+    /// the whole chain so nothing is closed half-saved.
     fn save_then_perform(
         &mut self,
         action: PendingFileAction,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(path) = self.active_doc().file_path.clone() {
-            if self.write_active_document_to(path, cx) {
-                self.perform_pending_file_action(action, window, cx);
-            } else {
-                cx.notify();
+        match action {
+            PendingFileAction::CloseDocument(id) => {
+                let Some(ix) = self.document_index(id) else {
+                    return;
+                };
+                self.save_then_close(ix, window, cx);
             }
+            PendingFileAction::Quit => self.save_all_then_quit(window, cx),
+        }
+    }
+
+    /// Save every dirty document -- files written back in place, untitled
+    /// ones prompted for a destination in turn -- and then quit. A cancelled
+    /// prompt or a failed write keeps the app open.
+    fn save_all_then_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dirty: Vec<u64> = self
+            .documents
+            .iter()
+            .filter(|doc| doc.dirty)
+            .map(|doc| doc.id)
+            .collect();
+        if dirty.is_empty() {
+            self.perform_pending_file_action(PendingFileAction::Quit, window, cx);
             return;
         }
-        let task = cx.prompt_for_new_path(Path::new(""), None);
+        let mut queue = dirty.into_iter();
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(path))) = task.await else {
-                this.update_in(cx, |this, window, cx| {
-                    this.focus_editor(window, cx);
-                    cx.notify();
-                })
-                .ok();
-                return;
-            };
-            this.update_in(cx, |this, window, cx| {
-                if this.write_active_document_to(path, cx) {
-                    this.perform_pending_file_action(action, window, cx);
-                } else {
-                    this.focus_editor(window, cx);
-                    cx.notify();
+            loop {
+                let Some(id) = queue.next() else {
+                    // Every dirty document is written; quitting is safe now.
+                    this.update_in(cx, |this, window, cx| {
+                        this.perform_pending_file_action(PendingFileAction::Quit, window, cx);
+                    })
+                    .ok();
+                    return;
+                };
+                let destination = this
+                    .update(cx, |this, _| {
+                        this.document_index(id)
+                            .and_then(|ix| this.documents[ix].file_path.clone())
+                    })
+                    .ok()
+                    .flatten();
+                match destination {
+                    Some(path) => {
+                        let saved = this
+                            .update(cx, |this, cx| {
+                                this.document_index(id)
+                                    .is_some_and(|ix| this.save_document_to(ix, path, cx))
+                            })
+                            .unwrap_or(false);
+                        if !saved {
+                            // A failed write must not lose the document: stay.
+                            return;
+                        }
+                    }
+                    None => {
+                        // Untitled: ask for a destination. Cancelling the prompt
+                        // aborts the whole quit so nothing is dropped silently.
+                        let Ok(task) = this
+                            .update_in(cx, |_, _, cx| cx.prompt_for_new_path(Path::new(""), None))
+                        else {
+                            return;
+                        };
+                        let Ok(Ok(Some(path))) = task.await else {
+                            this.update_in(cx, |this, window, cx| {
+                                this.focus_editor(window, cx);
+                                cx.notify();
+                            })
+                            .ok();
+                            return;
+                        };
+                        let saved = this
+                            .update(cx, |this, cx| {
+                                this.document_index(id)
+                                    .is_some_and(|ix| this.save_document_to(ix, path, cx))
+                            })
+                            .unwrap_or(false);
+                        if !saved {
+                            return;
+                        }
+                    }
                 }
-            })
-            .ok();
+            }
         })
         .detach();
     }
@@ -1949,10 +2333,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         match action {
-            PendingFileAction::New => self.load_document(String::new(), None, window, cx),
-            PendingFileAction::NewFromTemplate => self.open_template_picker(window, cx),
-            PendingFileAction::Open => self.handle_open(cx),
-            PendingFileAction::OpenRecent(path) => self.open_recent(path, window, cx),
+            PendingFileAction::CloseDocument(id) => self.close_confirmed(id, window, cx),
             PendingFileAction::Quit => {
                 self.save_settings();
                 cx.quit();
@@ -2503,6 +2884,7 @@ impl WorkspaceView {
             .text_size(theme.mono_font_size * editor_zoom);
         let symbols = self.render_symbols_panel(window, cx);
         let outline = self.render_outline_panel(window, cx);
+        let tab_strip = self.render_tab_strip(cx);
 
         let footer = pane_footer(cx)
             .debug_selector(|| "editor-footer".into())
@@ -2523,6 +2905,7 @@ impl WorkspaceView {
                 .size_full()
                 .relative()
                 .bg(theme.background)
+                .child(tab_strip)
                 .child(div().flex_1().min_h_0().child(editor))
                 .child(footer),
             ZoomTarget::Editor,
@@ -2530,6 +2913,66 @@ impl WorkspaceView {
         )
         .children(symbols)
         .children(outline)
+    }
+
+    /// The document tab strip at the top of the editor pane: one tab per
+    /// open document, the active one highlighted, each with an unsaved dot
+    /// and a close button. Clicking a tab moves the whole document context
+    /// (editor, preview, diagnostics, language server) at once.
+    fn render_tab_strip(&self, cx: &Context<Self>) -> TabBar {
+        let theme = cx.theme().clone();
+        let workspace = cx.entity().downgrade();
+        let mut bar = TabBar::new("doc-tabs")
+            .small()
+            .selected_index(self.active)
+            .on_click(move |ix, window, cx| {
+                if let Some(workspace) = workspace.upgrade() {
+                    workspace.update(cx, |this, cx| this.switch_to_tab(*ix, window, cx));
+                }
+            });
+        for (ix, doc) in self.documents.iter().enumerate() {
+            let workspace = cx.entity().downgrade();
+            let id = doc.id;
+            let label: SharedString = tab_label(doc).into();
+            let dirty = doc.dirty;
+            bar = bar.child(
+                Tab::new()
+                    .debug_selector(move || format!("doc-tab-{ix}"))
+                    .aria_label(format!("标签 {label}"))
+                    .label(label)
+                    .selected(ix == self.active)
+                    .when(dirty, |tab| {
+                        tab.prefix(
+                            div()
+                                .id(("tab-dirty", ix))
+                                .flex_none()
+                                .size(px(5.0))
+                                .mr_1()
+                                .rounded_full()
+                                .bg(theme.muted_foreground),
+                        )
+                    })
+                    .suffix(
+                        Button::new(("close-tab", ix))
+                            .ghost()
+                            .xsmall()
+                            .icon(crate::assets::Lucide::X)
+                            .tab_stop(false)
+                            .tooltip("关闭标签")
+                            .debug_selector(move || format!("close-tab-{ix}"))
+                            .on_click(move |_, window, cx| {
+                                // Closing must not also select the tab.
+                                cx.stop_propagation();
+                                if let Some(workspace) = workspace.upgrade() {
+                                    workspace.update(cx, |this, cx| {
+                                        this.request_close_document(id, window, cx)
+                                    });
+                                }
+                            }),
+                    ),
+            );
+        }
+        bar
     }
 
     /// The outline sidebar as a layer over the editor pane, or `None` while
@@ -2761,7 +3204,7 @@ impl WorkspaceView {
 }
 
 /// Build the「新建自模板」picker wired back into the workspace: picking a
-/// template loads it as the current document; cancelling just closes.
+/// template opens it in a new tab; cancelling just closes.
 fn build_template_picker(
     workspace: gpui::WeakEntity<WorkspaceView>,
     thumbnails: HashMap<&'static str, Arc<gpui::RenderImage>>,
@@ -2775,7 +3218,7 @@ fn build_template_picker(
                 workspace.update(cx, |this, cx| {
                     this.template_picker = None;
                     let content = crate::templates::content(id).to_string();
-                    this.load_document(content, None, window, cx);
+                    this.open_document_tab(content, None, window, cx);
                 });
             }
         })
@@ -2913,18 +3356,32 @@ impl Render for WorkspaceView {
             .key_context("Workspace")
             .size_full()
             .text_color(theme.foreground)
+            // New and open land in their own tab, so they cannot discard
+            // the current document and need no confirmation.
             .on_action(cx.listener(|this, _: &New, window, cx| {
-                this.guard_unsaved_changes(PendingFileAction::New, window, cx);
+                if this.modal_open() {
+                    return;
+                }
+                this.open_document_tab(String::new(), None, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &Open, window, cx| {
-                this.guard_unsaved_changes(PendingFileAction::Open, window, cx);
+            .on_action(cx.listener(|this, _: &Open, _, cx| {
+                if this.modal_open() {
+                    return;
+                }
+                this.handle_open(cx);
             }))
             .on_action(cx.listener(|this, action: &OpenRecent, window, cx| {
-                this.guard_unsaved_changes(
-                    PendingFileAction::OpenRecent(action.path.clone()),
-                    window,
-                    cx,
-                );
+                if this.modal_open() {
+                    return;
+                }
+                this.open_recent(action.path.clone(), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Close, window, cx| {
+                if this.modal_open() {
+                    return;
+                }
+                let id = this.active_doc().id;
+                this.request_close_document(id, window, cx);
             }))
             .on_action(cx.listener(|this, _: &Quit, window, cx| {
                 this.guard_unsaved_changes(PendingFileAction::Quit, window, cx);
@@ -3065,7 +3522,10 @@ impl Render for WorkspaceView {
             }))
             // Wired to the format primitives module and overlay pickers.
             .on_action(cx.listener(|this, _: &NewFromTemplate, window, cx| {
-                this.guard_unsaved_changes(PendingFileAction::NewFromTemplate, window, cx);
+                if this.modal_open() {
+                    return;
+                }
+                this.open_template_picker(window, cx);
             }))
             .on_action(
                 cx.listener(|this, _: &TextColor, window, cx| this.open_color_palette(window, cx)),
