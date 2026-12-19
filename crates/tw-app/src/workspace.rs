@@ -92,6 +92,8 @@ const AUTO_SAVE_IDLE: Duration = Duration::from_secs(3);
 
 /// How long the「已自动保存」note stays up in the status bar.
 const AUTO_SAVE_NOTE: Duration = Duration::from_millis(1500);
+/// How long a non-compile command notice remains visible.
+const COMMAND_NOTICE_DURATION: Duration = Duration::from_secs(4);
 
 /// Compile status shown in the status bar and the preview footer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,6 +101,19 @@ pub enum CompileStatus {
     Compiling,
     Ok(u64),
     Failed(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NoticeKind {
+    Info,
+    Error,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CommandNotice {
+    pub kind: NoticeKind,
+    pub message: String,
+    pub until: Instant,
 }
 
 /// Error and warning counts behind the diagnostics toolbar badge.
@@ -287,6 +302,8 @@ pub struct WorkspaceView {
     pub(crate) selected_category: Option<tw_symbols::Category>,
     pub(crate) inserted_symbol: Option<InsertedSymbol>,
     inserted_symbol_generation: u64,
+    pub(crate) command_notice: Option<CommandNotice>,
+    command_notice_generation: u64,
     /// Until-instant while the「已自动保存」note is showing in the status
     /// bar, cleared by its own timer.
     pub(crate) auto_saved_note_until: Option<Instant>,
@@ -418,6 +435,8 @@ impl WorkspaceView {
             selected_category: None,
             inserted_symbol: None,
             inserted_symbol_generation: 0,
+            command_notice: None,
+            command_notice_generation: 0,
             auto_saved_note_until: None,
             template_picker: None,
             color_palette: None,
@@ -466,8 +485,11 @@ impl WorkspaceView {
                     this.submit_engine(text);
                 }
                 Err(e) => {
-                    this.compile_status =
-                        CompileStatus::Failed(format!("无法读取 {}: {e}", path.display()));
+                    this.show_command_notice(
+                        format!("无法读取 {}: {e}", path.display()),
+                        NoticeKind::Error,
+                        cx,
+                    );
                 }
             }
         }
@@ -780,6 +802,49 @@ impl WorkspaceView {
             || self.table_dialog.is_some()
     }
 
+    pub(crate) fn show_command_notice(
+        &mut self,
+        message: impl Into<String>,
+        kind: NoticeKind,
+        cx: &mut Context<Self>,
+    ) {
+        self.command_notice_generation += 1;
+        let generation = self.command_notice_generation;
+        self.command_notice = Some(CommandNotice {
+            kind,
+            message: message.into(),
+            until: cx.background_executor().now() + COMMAND_NOTICE_DURATION,
+        });
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(COMMAND_NOTICE_DURATION)
+                .await;
+            this.update(cx, |this, cx| {
+                if this.command_notice_generation == generation {
+                    this.command_notice = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    #[doc(hidden)]
+    pub fn command_notice_for_testing(&self, cx: &App) -> Option<(bool, String)> {
+        let now = cx.background_executor().now();
+        self.command_notice
+            .as_ref()
+            .filter(|notice| notice.until > now)
+            .map(|notice| (notice.kind == NoticeKind::Error, notice.message.clone()))
+    }
+
+    #[doc(hidden)]
+    pub fn compile_status_for_testing(&self) -> CompileStatus {
+        self.compile_status.clone()
+    }
+
     /// Error and warning counts for whichever diagnostics source is live.
     pub(crate) fn diagnostic_counts(&self) -> DiagnosticCounts {
         let mut counts = DiagnosticCounts::default();
@@ -891,11 +956,13 @@ impl WorkspaceView {
                         this.flash_auto_saved(cx);
                     }
                     Err(error) => {
-                        this.compile_status =
-                            CompileStatus::Failed(format!("自动保存失败：{error}"));
+                        this.show_command_notice(
+                            format!("自动保存失败：{error}"),
+                            NoticeKind::Error,
+                            cx,
+                        );
                     }
                 }
-                cx.notify();
             })
             .ok();
         })
@@ -1293,8 +1360,7 @@ impl WorkspaceView {
             return;
         }
         let Some(document) = self.file_path.clone() else {
-            self.compile_status = CompileStatus::Failed("请先保存文档后再插入图像".to_string());
-            cx.notify();
+            self.show_command_notice("请先保存文档后再插入图像", NoticeKind::Error, cx);
             return;
         };
         let generation = self.document_generation;
@@ -1313,9 +1379,11 @@ impl WorkspaceView {
             };
             if !crate::insert::is_supported_image(&image) {
                 this.update(cx, |this, cx| {
-                    this.compile_status =
-                        CompileStatus::Failed("仅支持插入 PNG、JPG、SVG 图像".to_string());
-                    cx.notify();
+                    this.show_command_notice(
+                        "仅支持插入 PNG、JPG、SVG 图像",
+                        NoticeKind::Error,
+                        cx,
+                    );
                 })
                 .ok();
                 return;
@@ -1352,9 +1420,11 @@ impl WorkspaceView {
                 }
                 Err(error) => {
                     if this.document_matches(generation, &document) {
-                        this.compile_status =
-                            CompileStatus::Failed(format!("复制图像失败：{error}"));
-                        cx.notify();
+                        this.show_command_notice(
+                            format!("复制图像失败：{error}"),
+                            NoticeKind::Error,
+                            cx,
+                        );
                     } else {
                         this.cancel_stale_image_insert(cx);
                     }
@@ -1370,8 +1440,7 @@ impl WorkspaceView {
     }
 
     fn cancel_stale_image_insert(&mut self, cx: &mut Context<Self>) {
-        self.compile_status = CompileStatus::Failed("文档已切换，已取消插入图像".to_string());
-        cx.notify();
+        self.show_command_notice("文档已切换，已取消插入图像", NoticeKind::Error, cx);
     }
 
     fn finish_image_insert(
@@ -1472,8 +1541,11 @@ impl WorkspaceView {
     fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let path = absolute_path(path);
         let Ok(text) = std::fs::read_to_string(&path) else {
-            self.compile_status = CompileStatus::Failed(format!("无法读取 {}", path.display()));
-            cx.notify();
+            self.show_command_notice(
+                format!("无法读取 {}", path.display()),
+                NoticeKind::Error,
+                cx,
+            );
             return;
         };
         self.load_document(text, Some(path.clone()), window, cx);
@@ -1551,7 +1623,7 @@ impl WorkspaceView {
                 true
             }
             Err(e) => {
-                self.compile_status = CompileStatus::Failed(format!("保存失败：{e}"));
+                self.show_command_notice(format!("保存失败：{e}"), NoticeKind::Error, cx);
                 false
             }
         }
@@ -1726,17 +1798,14 @@ impl WorkspaceView {
             let result = task.await;
             this.update(cx, |this, cx| match result {
                 Ok(bytes) => {
-                    this.compile_status = CompileStatus::Ok(0);
                     this.pending_pdf = Some(bytes);
                     cx.notify();
                 }
                 Err(EngineError::Timeout) => {
-                    this.compile_status = CompileStatus::Failed("导出超时".to_string());
-                    cx.notify();
+                    this.show_command_notice("导出超时", NoticeKind::Error, cx);
                 }
                 Err(e) => {
-                    this.compile_status = CompileStatus::Failed(format!("导出失败：{e}"));
-                    cx.notify();
+                    this.show_command_notice(format!("导出失败：{e}"), NoticeKind::Error, cx);
                 }
             })
             .ok();
@@ -1805,20 +1874,16 @@ impl WorkspaceView {
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
-            this.update_in(cx, |this, window, cx| match result {
+            this.update_in(cx, |this, _window, cx| match result {
                 Ok(count) => {
-                    this.compile_status = CompileStatus::Ok(0);
-                    cx.notify();
-                    window.push_notification(
-                        gpui_component::notification::Notification::info(format!(
-                            "已导出 {count} 页 PNG"
-                        )),
+                    this.show_command_notice(
+                        format!("已导出 {count} 页 PNG"),
+                        NoticeKind::Info,
                         cx,
                     );
                 }
                 Err(e) => {
-                    this.compile_status = CompileStatus::Failed(format!("PNG 导出失败：{e}"));
-                    cx.notify();
+                    this.show_command_notice(format!("PNG 导出失败：{e}"), NoticeKind::Error, cx);
                 }
             })
             .ok();
@@ -1844,8 +1909,7 @@ impl WorkspaceView {
             return;
         }
         if !export::html_export_supported() {
-            self.compile_status = CompileStatus::Failed("HTML 导出暂未支持".to_string());
-            cx.notify();
+            self.show_command_notice("HTML 导出暂未支持", NoticeKind::Error, cx);
         }
     }
 
@@ -1961,12 +2025,17 @@ impl WorkspaceView {
                 let mut pdf_path = path;
                 pdf_path.set_extension("pdf");
                 let result = std::fs::write(&pdf_path, bytes);
-                this.update(cx, |this, cx| {
-                    this.compile_status = match result {
-                        Ok(()) => CompileStatus::Ok(0),
-                        Err(e) => CompileStatus::Failed(format!("PDF 写入失败：{e}")),
-                    };
-                    cx.notify();
+                this.update(cx, |this, cx| match result {
+                    Ok(()) => {
+                        this.show_command_notice("已导出 PDF", NoticeKind::Info, cx);
+                    }
+                    Err(e) => {
+                        this.show_command_notice(
+                            format!("PDF 写入失败：{e}"),
+                            NoticeKind::Error,
+                            cx,
+                        );
+                    }
                 })
                 .ok();
             })

@@ -1454,6 +1454,43 @@ fn live_preview_pause_skips_compiles_until_refresh(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn command_errors_use_a_notice_without_changing_compile_status(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    wait_for_bounds(vcx, "page-0");
+    wait_for_version(&view, vcx, 1);
+    let compile_before =
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.compile_status_for_testing()));
+    assert!(matches!(
+        compile_before,
+        tw_app::workspace::CompileStatus::Ok(_)
+    ));
+
+    vcx.dispatch_action(tw_app::ExportHtml);
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.compile_status_for_testing())),
+        compile_before,
+        "an export error must not overwrite compile status"
+    );
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, cx| view.command_notice_for_testing(cx))),
+        Some((true, "HTML 导出暂未支持".to_string()))
+    );
+    assert!(vcx.debug_bounds("command-notice").is_some());
+
+    vcx.executor().advance_clock(Duration::from_secs(5));
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    assert!(
+        vcx.update(|_, cx| view.read_with(cx, |view, cx| view.command_notice_for_testing(cx)))
+            .is_none()
+    );
+    assert!(vcx.debug_bounds("command-notice").is_none());
+}
+
+#[gpui::test]
 fn auto_save_writes_back_the_open_document(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let doc = dir.path().join("doc.typ");
