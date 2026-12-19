@@ -67,6 +67,17 @@ use crate::{
     ZoomReset,
 };
 
+mod external_change;
+mod lsp;
+mod pins;
+mod save;
+mod split;
+mod view_switches;
+
+use self::external_change::DiskSnapshot;
+#[cfg(test)]
+use self::external_change::{disk_differs, snapshot_differs};
+
 /// Document shown for a new/empty workspace.
 pub const DEFAULT_DOC: &str = r#"#set page(width: 600pt, height: 848.5pt, margin: 2cm)
 = 你好，typst-writer
@@ -719,16 +730,6 @@ impl WorkspaceView {
         this
     }
 
-    /// The view switches a tab for `path` starts out with: the remembered
-    /// override of the document's path when one exists, the global defaults
-    /// otherwise (and always for an untitled document).
-    fn seed_view_switches(&self, path: Option<&Path>) -> (bool, bool) {
-        match path.and_then(|path| self.settings.view_override(path)) {
-            Some((line_numbers, soft_wrap)) => (line_numbers, soft_wrap),
-            None => (self.settings.line_numbers, self.settings.soft_wrap),
-        }
-    }
-
     /// A fresh editor state for a document, seeded with the view switches
     /// the caller resolved for it: those switches only decide how a new tab
     /// starts out, the tabs keep their own state afterwards.
@@ -805,15 +806,6 @@ impl WorkspaceView {
         }
     }
 
-    /// Index of the open tab showing the pinned file, if the pinned file is
-    /// open at all.
-    pub(crate) fn pinned_doc_index(&self) -> Option<usize> {
-        let pinned = self.pinned_entry.as_deref()?;
-        self.documents
-            .iter()
-            .position(|doc| doc.file_path.as_deref() == Some(pinned))
-    }
-
     /// Whether the preview entry coincides with the focused group's
     /// document. Only then do the editor caret and the compiled output
     /// share one byte space, so the cursor-follow, the reverse scroll sync
@@ -868,58 +860,6 @@ impl WorkspaceView {
             None if self.pinned_entry.is_some() => &self.pinned_engine_diagnostics,
             None => &self.focus_doc().engine_diagnostics,
         }
-    }
-
-    /// The「设为预览入口」command: pin the active document as the preview
-    /// compile entry. Untitled documents have no path to pin and report a
-    /// hint instead. Pinning compiles the pinned file right away, so the
-    /// preview switches to it even while live preview is paused.
-    fn pin_preview_entry(&mut self, cx: &mut Context<Self>) {
-        if self.modal_open() {
-            return;
-        }
-        let Some(path) = self.focus_doc().file_path.clone() else {
-            self.show_command_notice(
-                "未存储的文档无法设为预览入口，请先存储",
-                NoticeKind::Error,
-                cx,
-            );
-            return;
-        };
-        if self.pinned_entry.as_deref() == Some(path.as_path()) {
-            return;
-        }
-        self.pinned_entry = Some(path);
-        self.clear_pinned_slots();
-        self.reset_preview_follow();
-        self.submit_entry(cx);
-        cx.notify();
-    }
-
-    /// The「取消固定预览入口」command: back to the active document as the
-    /// entry, recompiling it immediately.
-    fn unpin_preview_entry(&mut self, cx: &mut Context<Self>) {
-        if self.modal_open() {
-            return;
-        }
-        if self.pinned_entry.take().is_none() {
-            return;
-        }
-        self.clear_pinned_slots();
-        self.reset_preview_follow();
-        self.focus_doc_mut().compile_status = CompileStatus::Compiling;
-        self.submit_entry(cx);
-        cx.notify();
-    }
-
-    /// Reset the workspace-level slots of a closed pinned entry. Stale
-    /// output must never survive a pin change.
-    fn clear_pinned_slots(&mut self) {
-        self.pinned_pages.clear();
-        self.pinned_page_sizes.clear();
-        self.pinned_last_output = None;
-        self.pinned_status = CompileStatus::Compiling;
-        self.pinned_engine_diagnostics.clear();
     }
 
     /// Reset the preview follow state for a newly targeted compile entry:
@@ -1135,195 +1075,6 @@ impl WorkspaceView {
             }
         })
         .detach();
-    }
-
-    fn spawn_lsp(&mut self, cx: &mut Context<Self>) {
-        let config = tw_lsp::ClientConfig::default();
-        let spawned = tw_lsp::spawn(config);
-        let (client, events) = match spawned {
-            Ok(pair) => pair,
-            Err(_) => return,
-        };
-        let uri = self.active_doc().lsp_uri.clone();
-        let root_path = self
-            .active_doc()
-            .file_path
-            .as_deref()
-            .and_then(Path::parent)
-            .filter(|path| !path.as_os_str().is_empty())
-            .and_then(Path::to_str);
-        if let Err(error) = client.initialize(root_path) {
-            log::warn!("tw-app: tinymist initialize failed: {error}");
-            return;
-        }
-        let text = self.editor_text(cx);
-        client.did_open(&uri, &text);
-        self.active_doc_mut().lsp_open = true;
-
-        // Wire the tinymist-backed providers into the editor (completion,
-        // hover, go-to-definition).
-        let ix = self.active;
-        self.install_lsp_providers(ix, client.clone(), uri.clone(), cx);
-
-        self.lsp = Some(crate::providers::ConnectedLsp { client });
-        self.lsp_bridge_ready = true;
-
-        // Pump tinymist notifications into the UI.
-        let (tx, rx) = mpsc::unbounded::<tw_lsp::LspEvent>();
-        std::thread::spawn(move || {
-            while let Ok(event) = events.recv() {
-                if tx.unbounded_send(event).is_err() {
-                    break;
-                }
-            }
-        });
-        cx.spawn(async move |this, cx| {
-            let mut rx = rx;
-            while let Some(event) = rx.next().await {
-                this.update(cx, |this, cx| this.on_lsp_event(event, cx))
-                    .ok();
-            }
-        })
-        .detach();
-    }
-
-    fn on_lsp_event(&mut self, event: tw_lsp::LspEvent, cx: &mut Context<Self>) {
-        match event {
-            tw_lsp::LspEvent::PublishDiagnostics {
-                uri,
-                version,
-                diagnostics,
-            } => {
-                // Tinymist keeps an entry per open document, so results are
-                // routed to their own document, not blindly to the active
-                // one; only the active document repaints the editor
-                // squiggles.
-                let Some(ix) = self.documents.iter().position(|doc| doc.lsp_uri == uri) else {
-                    return;
-                };
-                // Ignore diagnostics left over from an older edit version.
-                // Tinymist reports batching latency, so results can arrive
-                // after the editor has moved on.
-                if version.is_some_and(|version| {
-                    version < 0 || Some(version as u64) != Some(self.documents[ix].changed_version)
-                }) {
-                    return;
-                }
-                self.documents[ix].lsp_diagnostics = diagnostics
-                    .iter()
-                    .map(|d| DiagEntry {
-                        severity: d.severity.unwrap_or(2),
-                        message: d.message.clone(),
-                        range: lsp_range(d.range),
-                        line_label: d
-                            .range
-                            .start
-                            .line
-                            .checked_add(1)
-                            .map(|l| l.to_string())
-                            .unwrap_or_default(),
-                        file: None,
-                    })
-                    .collect();
-                // Every group's editor paints its own document's results,
-                // so both visible tabs stay current.
-                if self.doc_on_screen(ix) && self.lsp_bridge_ready {
-                    let text = self.documents[ix].editor_text(cx);
-                    self.apply_doc_diagnostics(ix, &text, cx);
-                }
-                cx.notify();
-            }
-            tw_lsp::LspEvent::ServerMessage { .. } => {}
-            tw_lsp::LspEvent::Exited(_) => {
-                self.lsp = None;
-                self.lsp_bridge_ready = false;
-                for doc in &mut self.documents {
-                    doc.lsp_open = false;
-                    doc.lsp_diagnostics.clear();
-                }
-                self.clear_lsp_providers(cx);
-                let ix = self.focus_doc_index();
-                let text = self.documents[ix].editor_text(cx);
-                self.apply_doc_diagnostics(ix, &text, cx);
-                cx.notify();
-            }
-        }
-    }
-
-    fn install_lsp_providers(
-        &self,
-        ix: usize,
-        client: tw_lsp::ClientHandle,
-        uri: String,
-        cx: &mut Context<Self>,
-    ) {
-        let bridge = std::rc::Rc::new(crate::providers::LspBridge { client, uri });
-        self.documents[ix].editor.update(cx, |ed, cx| {
-            let lsp = ed.lsp_mut();
-            lsp.completion_provider = Some(bridge.clone());
-            lsp.hover_provider = Some(bridge.clone());
-            lsp.definition_provider = Some(bridge.clone());
-            lsp.semantic_tokens_provider = Some(bridge.clone());
-            ed.refresh(cx);
-        });
-    }
-
-    fn clear_lsp_providers(&self, cx: &mut Context<Self>) {
-        for doc in &self.documents {
-            doc.editor.update(cx, |ed, cx| {
-                let lsp = ed.lsp_mut();
-                lsp.completion_provider = None;
-                lsp.hover_provider = None;
-                lsp.definition_provider = None;
-                lsp.semantic_tokens_provider = None;
-                ed.refresh(cx);
-            });
-        }
-    }
-
-    /// Make sure the language server has an open entry for document `ix`
-    /// under its current URI, closing a stale entry first when the path
-    /// changed. `didOpen`/`didClose` stay balanced per document: switching
-    /// tabs never closes an entry, so cross-file imports keep resolving.
-    fn lsp_sync_document_uri(&mut self, ix: usize, text: &str, cx: &mut Context<Self>) {
-        let uri = match self.documents[ix].file_path.as_deref() {
-            Some(path) => document_uri(Some(path)),
-            None => self.documents[ix].lsp_uri.clone(),
-        };
-        let Some(lsp) = self.lsp.as_ref() else {
-            self.documents[ix].lsp_uri = uri;
-            return;
-        };
-        let old_uri = self.documents[ix].lsp_uri.clone();
-        if self.documents[ix].lsp_open && old_uri != uri {
-            lsp.client.did_close(&old_uri);
-            self.documents[ix].lsp_open = false;
-        }
-        self.documents[ix].lsp_uri = uri.clone();
-        if !self.documents[ix].lsp_open {
-            lsp.client.did_open(&uri, text);
-            self.documents[ix].lsp_open = true;
-        }
-        // Every group showing the document wires its own providers: the
-        // bridge is per editor and speaks this document's URI.
-        if self.doc_on_screen(ix) {
-            self.install_lsp_providers(ix, lsp.client.clone(), uri, cx);
-        }
-    }
-
-    /// Tell the language server a document tab is gone, keeping
-    /// `didOpen`/`didClose` balanced.
-    fn lsp_close_document(&mut self, ix: usize) {
-        let Some(doc) = self.documents.get(ix) else {
-            return;
-        };
-        if !doc.lsp_open {
-            return;
-        }
-        if let Some(lsp) = self.lsp.as_ref() {
-            lsp.client.did_close(&doc.lsp_uri);
-        }
-        self.documents[ix].lsp_open = false;
     }
 
     /// The focused document's current text.
@@ -1576,82 +1327,6 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// Auto-save timer fired: write the document back to its file when it
-    /// still carries unsaved changes and auto-save is enabled. Untitled
-    /// documents have no destination and are never written. The write is
-    /// deliberately silent: the input path already keeps the engine and the
-    /// language server current, so no document reset or recompile follows.
-    fn auto_save_if_due(&mut self, ix: usize, version: u64, cx: &mut Context<Self>) {
-        let Some(doc) = self.documents.get(ix) else {
-            return;
-        };
-        if doc.changed_version != version || !doc.dirty || !self.settings.auto_save {
-            return;
-        }
-        // An external change is pending: writing back would silently decide
-        // the conflict against the disk content. The status-bar note stays up
-        // until the user reloads, keeps their version or saves explicitly,
-        // and auto-save resumes from whichever choice was made.
-        if doc.external_changed {
-            return;
-        }
-        let Some(path) = doc.file_path.clone() else {
-            return;
-        };
-        let text = doc.editor_text(cx);
-        let write_text = text.clone();
-        let write_path = path.clone();
-        let generation = self.document_generation;
-        let task =
-            cx.background_spawn(async move { write_document_atomic(&write_path, &write_text) });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            this.update(cx, |this, cx| {
-                // A newer edit, document switch or Save As owns the state now.
-                let unchanged = this.documents.get(ix).is_some_and(|doc| {
-                    doc.changed_version == version
-                        && doc.file_path.as_deref() == Some(path.as_path())
-                });
-                if !unchanged || this.document_generation != generation {
-                    return;
-                }
-                match result {
-                    Ok(()) => {
-                        let doc = &mut this.documents[ix];
-                        doc.saved_digest = Some(digest(&text));
-                        doc.dirty = false;
-                        doc.disk_snapshot = DiskSnapshot::stat(&path);
-                        this.flash_auto_saved(cx);
-                    }
-                    Err(error) => {
-                        this.show_command_notice(
-                            format!("自动保存失败：{error}"),
-                            NoticeKind::Error,
-                            cx,
-                        );
-                    }
-                }
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    /// Show the「已自动保存」note in the status bar, then clear it once it
-    /// has been on screen long enough to read.
-    fn flash_auto_saved(&mut self, cx: &mut Context<Self>) {
-        self.auto_saved_note_until = Some(cx.background_executor().now() + AUTO_SAVE_NOTE);
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(AUTO_SAVE_NOTE).await;
-            this.update(cx, |this, cx| {
-                this.auto_saved_note_until = None;
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
     /// Paint document `ix`'s diagnostics onto its own editor: language
     /// server results while the bridge is live, otherwise the entry's
     /// engine diagnostics -- and those only while the entry's compiled
@@ -1711,12 +1386,6 @@ impl WorkspaceView {
         });
     }
 
-    /// [`Self::apply_doc_diagnostics`] for the left group's document.
-    fn apply_editor_diagnostics(&mut self, text: &str, cx: &mut Context<Self>) {
-        let ix = self.active;
-        self.apply_doc_diagnostics(ix, text, cx);
-    }
-
     pub fn save_settings(&mut self) {
         self.settings_save_generation = self.settings_save_generation.wrapping_add(1);
         if let Some(path) = self.settings_path.clone() {
@@ -1745,18 +1414,6 @@ impl WorkspaceView {
         self.settings.push_recent_file(path);
         self.save_settings();
         self.refresh_app_menus(cx);
-    }
-
-    /// Rebuild the app menus from the current settings: the「打开最近」
-    /// submenu, the auto-save checkmark and the view switches. The view
-    /// checkmarks report the active tab, not the settings.
-    /// `Context` derefs to `App`, which owns the platform menu bar.
-    fn refresh_app_menus(&mut self, cx: &mut Context<Self>) {
-        let view = ViewSwitches {
-            line_numbers: self.focus_doc().line_numbers,
-            soft_wrap: self.focus_doc().soft_wrap,
-        };
-        cx.set_menus(crate::app_menus(&self.settings, view, self.split_open));
     }
 
     /// Recent document list, exposed for UI verification.
@@ -2701,41 +2358,6 @@ impl WorkspaceView {
         }
     }
 
-    /// Save document `ix` (through Save As when untitled), then close it.
-    fn save_then_close(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let id = self.documents[ix].id;
-        if let Some(path) = self.documents[ix].file_path.clone() {
-            if self.save_document_to(ix, path, cx) {
-                self.close_confirmed(id, window, cx);
-            }
-            return;
-        }
-        let task = cx.prompt_for_new_path(Path::new(""), None);
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(path))) = task.await else {
-                this.update_in(cx, |this, window, cx| {
-                    this.focus_editor(window, cx);
-                    cx.notify();
-                })
-                .ok();
-                return;
-            };
-            this.update_in(cx, |this, window, cx| {
-                let Some(ix) = this.document_index(id) else {
-                    return;
-                };
-                if this.save_document_to(ix, path, cx) {
-                    this.close_confirmed(id, window, cx);
-                } else {
-                    this.focus_editor(window, cx);
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
     /// Close a confirmed document by id, resolved against the live list.
     fn close_confirmed(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ix) = self.document_index(id) else {
@@ -2815,217 +2437,6 @@ impl WorkspaceView {
                 path.display()
             );
         }
-    }
-
-    /// Write document `ix` to `path` and update its save state. A path
-    /// change (Save As, or the first save of an untitled document) moves the
-    /// engine root and the language-server entry for that document; the
-    /// compile pipeline is only re-kicked while the document is on screen.
-    fn save_document_to(&mut self, ix: usize, path: PathBuf, cx: &mut Context<Self>) -> bool {
-        let path = absolute_path(path);
-        let text = self.documents[ix].editor_text(cx);
-        let old_path = self.documents[ix].file_path.clone();
-        let path_changed = old_path.as_deref() != Some(path.as_path());
-        match write_document_atomic(&path, &text) {
-            Ok(()) => {
-                {
-                    let doc = &mut self.documents[ix];
-                    doc.file_path = Some(path.clone());
-                    doc.saved_digest = Some(digest(&text));
-                    doc.disk_snapshot = DiskSnapshot::stat(&path);
-                    doc.dirty = false;
-                    doc.external_changed = false;
-                }
-                // A pinned entry follows its document through Save As: the
-                // pin names the document, not one particular path.
-                if self.pinned_entry.as_deref() == old_path.as_deref() {
-                    self.pinned_entry = Some(path.clone());
-                }
-                self.record_recent_file(&path, cx);
-                if path_changed {
-                    self.documents[ix].compile_status = CompileStatus::Compiling;
-                    if ix == self.focus_doc_index() {
-                        self.submit_entry(cx);
-                        self.apply_doc_diagnostics(ix, &text, cx);
-                    }
-                    self.lsp_sync_document_uri(ix, &text, cx);
-                }
-                true
-            }
-            Err(e) => {
-                self.show_command_notice(format!("保存失败：{e}"), NoticeKind::Error, cx);
-                false
-            }
-        }
-    }
-
-    /// [`Self::save_document_to`] for the focused document.
-    fn write_active_document_to(&mut self, path: PathBuf, cx: &mut Context<Self>) -> bool {
-        let ix = self.focus_doc_index();
-        self.save_document_to(ix, path, cx)
-    }
-
-    /// Re-stat every open document's file and mark the ones whose disk state
-    /// no longer matches the snapshot taken at open/save/reload time. Runs on
-    /// compile landings: the cheapest steady moment after every relevant
-    /// interaction (edits settle, tabs switch, pins change, refresh runs) --
-    /// the UI toolkit keeps window-activation notifications private, so
-    /// there is no public re-focus hook to hang this on. The cost is one
-    /// stat per open document per compile.
-    fn refresh_external_changes(&mut self, cx: &mut Context<Self>) {
-        let mut noticed = false;
-        for doc in &mut self.documents {
-            // Sticky once noticed: a later compile must not clear the flag,
-            // because the disk still differs from the buffer's baseline.
-            // Only reload, keep-my-version or an explicit save resolve it.
-            if doc.file_path.is_none() || doc.external_changed {
-                continue;
-            }
-            let path = doc.file_path.clone();
-            if path
-                .as_deref()
-                .is_some_and(|path| disk_differs(doc.disk_snapshot, path))
-            {
-                doc.external_changed = true;
-                noticed = true;
-            }
-        }
-        if noticed {
-            cx.notify();
-        }
-    }
-
-    /// The「重新加载」click on the external-change note. A clean document
-    /// reloads from disk right away; a dirty one confirms first, because
-    /// reloading discards the unsaved edits and must never happen silently.
-    pub(crate) fn handle_external_reload_click(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.modal_open() {
-            return;
-        }
-        let doc = self.focus_doc();
-        if !doc.external_changed || doc.file_path.is_none() {
-            return;
-        }
-        if !doc.dirty {
-            self.reload_active_document_from_disk(window, cx);
-            return;
-        }
-        let prompt = window.prompt(
-            PromptLevel::Warning,
-            "文件已在磁盘上修改",
-            Some("重新加载会丢弃未保存的修改。"),
-            &[
-                PromptButton::ok("重新加载"),
-                PromptButton::cancel("取消"),
-                PromptButton::new("保留我的版本"),
-            ],
-            cx,
-        );
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(choice) = prompt.await else {
-                return;
-            };
-            this.update_in(cx, |this, window, cx| match choice {
-                0 => this.reload_active_document_from_disk(window, cx),
-                2 => this.keep_active_document_version(window, cx),
-                _ => {
-                    this.focus_editor(window, cx);
-                    cx.notify();
-                }
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    /// Read the focused document's file back into the editor through the
-    /// per-document replace path ([`Self::load_document_at`]), which
-    /// recompiles, re-syncs the language-server entry and re-applies
-    /// diagnostics. The replace path also re-takes the disk snapshot, so the
-    /// note clears.
-    fn reload_active_document_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(path) = self.focus_doc().file_path.clone() else {
-            return;
-        };
-        match std::fs::read_to_string(&path) {
-            Ok(text) => {
-                let ix = self.focus_doc_index();
-                self.load_document_at(ix, text, Some(path), window, cx);
-            }
-            Err(error) => {
-                self.show_command_notice(
-                    format!("无法重新加载 {}: {error}", path.display()),
-                    NoticeKind::Error,
-                    cx,
-                );
-            }
-        }
-    }
-
-    /// The「保留我的版本」answer: treat the disk content as already seen.
-    /// The buffer stays untouched and no recompile runs; the snapshot moves
-    /// to the file's current state so only later outside writes notify.
-    pub(crate) fn keep_active_document_version(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(path) = self.focus_doc().file_path.clone() else {
-            return;
-        };
-        let ix = self.focus_doc_index();
-        let doc = &mut self.documents[ix];
-        doc.disk_snapshot = DiskSnapshot::stat(&path);
-        doc.external_changed = false;
-        // The auto-save timer the pending conflict suppressed is gone: arm
-        // a fresh one so an auto-saved document with unsaved changes still
-        // settles onto the disk. A newer edit replaces this timer with its
-        // own, and a clean document lets the due check decline.
-        let version = self.documents[ix].changed_version;
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(AUTO_SAVE_IDLE).await;
-            this.update(cx, |this, cx| this.auto_save_if_due(ix, version, cx))
-                .ok();
-        })
-        .detach();
-        self.focus_editor(window, cx);
-        cx.notify();
-    }
-
-    pub fn handle_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.modal_open() {
-            return;
-        }
-        match self.focus_doc().file_path.clone() {
-            Some(path) => {
-                let _ = self.write_active_document_to(path, cx);
-                cx.notify();
-            }
-            None => self.handle_save_as(window, cx),
-        }
-    }
-
-    pub fn handle_save_as(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.modal_open() {
-            return;
-        }
-        let task = cx.prompt_for_new_path(std::path::Path::new(""), None);
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(path))) = task.await else {
-                return;
-            };
-            let _ = window;
-            this.update(cx, |this, cx| {
-                this.pending_save_as = Some(path);
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
     }
 
     pub fn handle_open(&mut self, cx: &mut Context<Self>) {
@@ -3532,124 +2943,6 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// The「分屏」command: show or collapse the secondary editor group.
-    pub(crate) fn toggle_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.modal_open() {
-            return;
-        }
-        self.set_split_open(!self.split_open, window, cx);
-    }
-
-    /// Show or collapse the secondary group. Opening points it at a
-    /// document the left group is not showing, if one is open -- one editor
-    /// state must never be mounted twice in the same window, so with a
-    /// single document the group starts on its empty placeholder until
-    /// another tab is chosen there. Collapsing keeps the left group's
-    /// context untouched and hands the entry-following surfaces back to it.
-    fn set_split_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.split_open == open {
-            return;
-        }
-        self.split_open = open;
-        if open {
-            self.secondary_active = (0..self.documents.len()).find(|&ix| ix != self.active);
-        } else {
-            let secondary_held_focus = self.focused_pane == PaneFocus::Secondary;
-            self.secondary_active = None;
-            self.focused_pane = PaneFocus::Primary;
-            if secondary_held_focus {
-                // The entry surfaces were following the secondary group's
-                // document; move them back onto the left group's.
-                self.refocus_entry(window, cx);
-            }
-        }
-        self.refresh_app_menus(cx);
-        cx.notify();
-    }
-
-    /// Make `pane` the focused group and point the entry-following surfaces
-    /// at its document. The split closed, there is only the primary group.
-    fn set_focused_pane(&mut self, pane: PaneFocus, window: &mut Window, cx: &mut Context<Self>) {
-        if pane == PaneFocus::Secondary && !self.split_open {
-            return;
-        }
-        if self.focused_pane == pane {
-            return;
-        }
-        self.focused_pane = pane;
-        self.refocus_entry(window, cx);
-    }
-
-    /// Point the entry-following surfaces at the focused group's document:
-    /// recompile (the entry follows the focus while nothing is pinned),
-    /// reset the follow state, balance the language-server entry and
-    /// repaint squiggles. The focus click itself already moved the caret
-    /// surface; this moves everything that reads the entry.
-    fn refocus_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let ix = self.focus_doc_index();
-        let text = self.documents[ix].editor_text(cx);
-        if self.pinned_entry.is_none() {
-            self.documents[ix].compile_status = CompileStatus::Compiling;
-            self.submit_entry(cx);
-            self.reset_preview_follow();
-        }
-        self.lsp_sync_document_uri(ix, &text, cx);
-        self.apply_doc_diagnostics(ix, &text, cx);
-        self.focus_editor(window, cx);
-        cx.notify();
-    }
-
-    /// Switch the secondary group's tab. The right group never renders the
-    /// document the left group is showing (one editor state must not be
-    /// mounted twice), so a click on that one tab is a no-op. Clicking any
-    /// other tab focuses the right group.
-    fn switch_secondary_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.split_open || ix >= self.documents.len() || ix == self.active {
-            return;
-        }
-        if self.secondary_active != Some(ix) {
-            self.secondary_active = Some(ix);
-            self.activate_secondary_document(window, cx);
-            return;
-        }
-        // Already shown: the click only asks for focus.
-        self.set_focused_pane(PaneFocus::Secondary, window, cx);
-    }
-
-    /// Point the secondary group's surfaces at its document: re-apply the
-    /// per-tab view switches, and -- while nothing is pinned -- move the
-    /// compile entry onto it. The left group's editor, cursor label and
-    /// follow state stay untouched.
-    fn activate_secondary_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(ix) = self
-            .secondary_active
-            .filter(|&ix| ix < self.documents.len())
-        else {
-            return;
-        };
-        self.focused_pane = PaneFocus::Secondary;
-        let text = self.documents[ix].editor_text(cx);
-        // Per-tab view switches ride with the tab, exactly as they do when
-        // a tab comes forward in the left group.
-        let (line_numbers, soft_wrap) = {
-            let doc = &self.documents[ix];
-            (doc.line_numbers, doc.soft_wrap)
-        };
-        self.documents[ix].editor.update(cx, |editor, cx| {
-            editor.set_line_number(line_numbers, window, cx);
-            editor.set_soft_wrap(soft_wrap, window, cx);
-        });
-        if self.pinned_entry.is_none() {
-            self.documents[ix].compile_status = CompileStatus::Compiling;
-            self.submit_entry(cx);
-            self.reset_preview_follow();
-        }
-        self.lsp_sync_document_uri(ix, &text, cx);
-        self.apply_doc_diagnostics(ix, &text, cx);
-        self.focus_editor(window, cx);
-        cx.notify();
-    }
-
     /// Show or hide the symbol panel over the source editor.
     pub fn set_symbols_visible(
         &mut self,
@@ -3762,22 +3055,6 @@ impl WorkspaceView {
         self.settings.live_preview
     }
 
-    /// Toggle live preview and persist the choice. Re-enabling compiles the
-    /// preview entry once so the preview catches up instead of waiting for
-    /// the next keystroke;「重新编译」keeps working either way.
-    pub(crate) fn toggle_live_preview(&mut self, cx: &mut Context<Self>) {
-        if self.modal_open() {
-            return;
-        }
-        self.settings.live_preview = !self.settings.live_preview;
-        if self.settings.live_preview {
-            self.submit_entry(cx);
-        }
-        self.save_settings();
-        self.refresh_app_menus(cx);
-        cx.notify();
-    }
-
     /// Whether the preview follows the cursor, exposed for UI verification.
     pub fn scroll_sync_enabled(&self) -> bool {
         self.settings.scroll_sync
@@ -3801,83 +3078,16 @@ impl WorkspaceView {
         )
     }
 
-    /// Toggle preview-follows-cursor and persist the choice. Re-enabling
-    /// follows the caret once right away, so the preview catches up instead
-    /// of waiting for the next cursor move.
-    pub(crate) fn toggle_scroll_sync(&mut self, cx: &mut Context<Self>) {
-        self.settings.scroll_sync = !self.settings.scroll_sync;
-        // A toggle kills any pending reverse sync: while sync is off the
-        // wheel listener does not schedule one, and re-enabling follows the
-        // caret instead of a burst that was already in flight.
-        self.reverse_scroll_version += 1;
-        if self.settings.scroll_sync {
-            self.synced_cursor_byte = None;
-            self.scheduled_cursor_byte = None;
-            self.sync_preview_to_cursor(cx);
-        }
-        self.save_settings();
-        self.refresh_app_menus(cx);
-        cx.notify();
-    }
-
     /// Whether the focused tab shows the line-number gutter, exposed for UI
     /// verification.
     pub fn line_numbers_enabled(&self) -> bool {
         self.focus_doc().line_numbers
     }
 
-    /// Toggle the line-number gutter of the focused tab and apply it to its
-    /// editor. View switches are per tab; a stored document also writes its
-    /// switches to the per-path memory, so reopening it seeds from them.
-    pub(crate) fn toggle_line_numbers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let shown = {
-            let doc = self.focus_doc_mut();
-            doc.line_numbers = !doc.line_numbers;
-            doc.line_numbers
-        };
-        self.focus_doc().editor.update(cx, |editor, cx| {
-            editor.set_line_number(shown, window, cx);
-        });
-        self.record_view_override(cx);
-        self.refresh_app_menus(cx);
-        cx.notify();
-    }
-
     /// Whether long lines wrap at the pane width in the focused tab,
     /// exposed for UI verification.
     pub fn soft_wrap_enabled(&self) -> bool {
         self.focus_doc().soft_wrap
-    }
-
-    /// Toggle soft wrap in the focused tab and apply it to its editor. The
-    /// state setter re-lays the text out and keeps the viewport sane across
-    /// the change; other tabs keep their own wrap state, and a stored
-    /// document writes its switches to the per-path memory.
-    pub(crate) fn toggle_soft_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let wrap = {
-            let doc = self.focus_doc_mut();
-            doc.soft_wrap = !doc.soft_wrap;
-            doc.soft_wrap
-        };
-        self.focus_doc().editor.update(cx, |editor, cx| {
-            editor.set_soft_wrap(wrap, window, cx);
-        });
-        self.record_view_override(cx);
-        self.refresh_app_menus(cx);
-        cx.notify();
-    }
-
-    /// Remember the active document's view switches under its path and
-    /// persist them through the throttled settings save. An untitled
-    /// document has no path to remember under.
-    fn record_view_override(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = self.active_doc().file_path.clone() else {
-            return;
-        };
-        let doc = self.active_doc();
-        self.settings
-            .push_view_override(&path, doc.line_numbers, doc.soft_wrap);
-        self.schedule_settings_save(cx);
     }
 
     /// Whether auto-save is enabled, exposed for UI verification.
@@ -4021,151 +3231,6 @@ impl WorkspaceView {
         )
         .children(symbols)
         .children(outline)
-    }
-
-    /// The right editor group: its own tab strip over the shared document
-    /// pool, the editor of the document its pointer names (or a hint while
-    /// it has none of its own), and the close button that collapses the
-    /// group. No footer: the status bar and the left footer already carry
-    /// the global state.
-    fn render_secondary_editor_pane(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
-        let theme = cx.theme().clone();
-        let editor_zoom = self.settings.editor_zoom;
-        let content = match self
-            .secondary_active
-            .filter(|&ix| ix < self.documents.len())
-        {
-            Some(ix) => {
-                let editor = Editor::new(&self.documents[ix].editor)
-                    .size_full()
-                    .text_size(theme.mono_font_size * editor_zoom);
-                div().flex_1().min_h_0().child(editor).into_any_element()
-            }
-            None => div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(SMALL_TEXT))
-                .text_color(theme.muted_foreground)
-                .child("在此组选择一个其他标签即可并排查看")
-                .into_any_element(),
-        };
-
-        v_flex()
-            .id("editor-pane-secondary")
-            .debug_selector(|| "editor-pane-secondary".into())
-            .size_full()
-            .bg(theme.background)
-            .border_l_1()
-            .border_color(theme.border)
-            // Focus follows the press, exactly as in the left group.
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _: &gpui::MouseDownEvent, window, cx| {
-                    this.set_focused_pane(PaneFocus::Secondary, window, cx)
-                }),
-            )
-            .child(self.render_secondary_tab_strip(cx))
-            .child(content)
-    }
-
-    /// The secondary group's tab strip: every open document, the group's
-    /// own tab highlighted, each tab closable, plus the button that
-    /// collapses the whole group. Clicking the left group's tab is a no-op,
-    /// since one editor state must not be mounted twice.
-    fn render_secondary_tab_strip(&self, cx: &Context<Self>) -> Div {
-        let theme = cx.theme().clone();
-        let workspace = cx.entity().downgrade();
-        let selected = self.secondary_active;
-        let mut bar = TabBar::new("doc-tabs-secondary")
-            .small()
-            .selected_index(selected.unwrap_or(self.active))
-            .on_click(move |ix, window, cx| {
-                if let Some(workspace) = workspace.upgrade() {
-                    workspace.update(cx, |this, cx| this.switch_secondary_tab(*ix, window, cx));
-                }
-            });
-        for (ix, doc) in self.documents.iter().enumerate() {
-            let workspace = cx.entity().downgrade();
-            let id = doc.id;
-            let label: SharedString = tab_label(doc).into();
-            let dirty = doc.dirty;
-            // The pinned entry's tab carries the pin mark so the entry stays
-            // identifiable while other tabs are on screen.
-            let pinned =
-                doc.file_path.is_some() && self.pinned_entry.as_deref() == doc.file_path.as_deref();
-            bar = bar.child(
-                Tab::new()
-                    .debug_selector(move || format!("secondary-tab-{ix}"))
-                    .aria_label(format!("分屏标签 {label}"))
-                    .label(label)
-                    .selected(selected == Some(ix))
-                    .when(pinned, |tab| {
-                        tab.prefix(
-                            div()
-                                .id(("secondary-tab-pin", ix))
-                                .flex_none()
-                                .mr_1()
-                                .child(
-                                    crate::assets::Lucide::Pin
-                                        .svg()
-                                        .flex_none()
-                                        .size(px(12.0))
-                                        .text_color(theme.muted_foreground),
-                                ),
-                        )
-                    })
-                    .when(dirty, |tab| {
-                        tab.prefix(
-                            div()
-                                .id(("secondary-tab-dirty", ix))
-                                .flex_none()
-                                .size(px(5.0))
-                                .mr_1()
-                                .rounded_full()
-                                .bg(theme.muted_foreground),
-                        )
-                    })
-                    .suffix(
-                        Button::new(("secondary-close-tab", ix))
-                            .ghost()
-                            .xsmall()
-                            .icon(crate::assets::Lucide::X)
-                            .tab_stop(false)
-                            .tooltip("关闭标签")
-                            .debug_selector(move || format!("secondary-close-tab-{ix}"))
-                            .on_click(move |_, window, cx| {
-                                // Closing must not also select the tab.
-                                cx.stop_propagation();
-                                if let Some(workspace) = workspace.upgrade() {
-                                    workspace.update(cx, |this, cx| {
-                                        this.request_close_document(id, window, cx)
-                                    });
-                                }
-                            }),
-                    ),
-            );
-        }
-        h_flex()
-            .flex_none()
-            .min_w_0()
-            // Same surface the tab strip itself paints, so the strip and the
-            // collapse button read as one bar.
-            .bg(theme.tokens.tab_bar)
-            .child(bar.flex_1().min_w_0())
-            .child(
-                Button::new("close-secondary-pane")
-                    .ghost()
-                    .xsmall()
-                    .debug_selector(|| "close-secondary-pane".to_string())
-                    .icon(crate::assets::Lucide::X)
-                    .tooltip("收起分屏")
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.set_split_open(false, window, cx)),
-                    ),
-            )
     }
 
     /// The document tab strip at the top of the editor pane: one tab per
@@ -5163,45 +4228,6 @@ fn digest(text: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
     text.hash(&mut hasher);
     hasher.finish()
-}
-
-/// Disk state a document was last opened, saved or reloaded against:
-/// modification time plus size, all a stat can tell without reading the
-/// file back. A rewrite that preserves both values (same-size write inside
-/// one timestamp step) is indistinguishable at this cost; reloads of dirty
-/// documents additionally go through a confirmation, so nothing is ever
-/// silently overwritten.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct DiskSnapshot {
-    mtime: Option<SystemTime>,
-    size: u64,
-}
-
-impl DiskSnapshot {
-    /// Snapshot `path`'s current disk state; `None` when the file cannot be
-    /// stated (missing or inaccessible).
-    pub(crate) fn stat(path: &Path) -> Option<Self> {
-        let metadata = std::fs::metadata(path).ok()?;
-        Some(Self {
-            mtime: metadata.modified().ok(),
-            size: metadata.len(),
-        })
-    }
-}
-
-/// Whether `current` describes a file state other than `baseline`. Either
-/// side missing (the file vanished, or there never was a baseline) never
-/// counts as a change: with nothing comparable, no note should fire.
-fn snapshot_differs(baseline: Option<DiskSnapshot>, current: Option<DiskSnapshot>) -> bool {
-    match (baseline, current) {
-        (Some(baseline), Some(current)) => baseline != current,
-        _ => false,
-    }
-}
-
-/// Whether `path`'s disk state now differs from `baseline`.
-fn disk_differs(baseline: Option<DiskSnapshot>, path: &Path) -> bool {
-    snapshot_differs(baseline, DiskSnapshot::stat(path))
 }
 
 /// URI used for the active editor document.
