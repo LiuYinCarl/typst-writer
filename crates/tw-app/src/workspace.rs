@@ -13,10 +13,11 @@ use std::time::{Duration, Instant, SystemTime};
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
-    AnyElement, App, AppContext as _, Context, ElementId, Entity, EventEmitter, Focusable as _,
-    FontWeight, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels,
-    PromptButton, PromptLevel, Render, Role, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window, div, hsla, prelude::FluentBuilder as _, px,
+    AnyElement, App, AppContext as _, Context, Div, ElementId, Entity, EventEmitter,
+    Focusable as _, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, Pixels, PromptButton, PromptLevel, Render, Role, SharedString,
+    Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, hsla,
+    prelude::FluentBuilder as _, px,
 };
 use gpui_base::motion::{Presence, Transition};
 use gpui_component::button::{Button, ButtonVariants as _};
@@ -48,8 +49,8 @@ use crate::{
     PinPreviewEntry, Quit, RefreshPreview, Replace, RevealInFinder, Save, SaveAs, SetThemeDark,
     SetThemeLight, SetThemeSystem, TextColor, ToggleAutoSave, ToggleBold, ToggleDiagnostics,
     ToggleHighlight, ToggleItalic, ToggleLineNumbers, ToggleLivePreview, TogglePreviewSide,
-    ToggleScrollSync, ToggleSoftWrap, ToggleStrike, ToggleSymbols, ToggleTree, ToggleUnderline,
-    UnpinPreviewEntry, ViewSwitches, ZoomIn, ZoomOut, ZoomReset,
+    ToggleScrollSync, ToggleSoftWrap, ToggleSplit, ToggleStrike, ToggleSymbols, ToggleTree,
+    ToggleUnderline, UnpinPreviewEntry, ViewSwitches, ZoomIn, ZoomOut, ZoomReset,
 };
 
 /// Document shown for a new/empty workspace.
@@ -1699,7 +1700,7 @@ impl WorkspaceView {
             line_numbers: self.focus_doc().line_numbers,
             soft_wrap: self.focus_doc().soft_wrap,
         };
-        cx.set_menus(crate::app_menus(&self.settings, view));
+        cx.set_menus(crate::app_menus(&self.settings, view, self.split_open));
     }
 
     /// Recent document list, exposed for UI verification.
@@ -2184,6 +2185,64 @@ impl WorkspaceView {
         self.active
     }
 
+    /// Whether the split view is open, exposed for UI verification.
+    #[doc(hidden)]
+    pub fn split_open_for_testing(&self) -> bool {
+        self.split_open
+    }
+
+    /// The secondary group's document index, exposed for UI verification.
+    #[doc(hidden)]
+    pub fn secondary_active_for_testing(&self) -> Option<usize> {
+        self.secondary_active
+    }
+
+    /// Whether the secondary group holds the focus, exposed for UI
+    /// verification.
+    #[doc(hidden)]
+    pub fn focused_pane_is_secondary_for_testing(&self) -> bool {
+        self.focused_pane == PaneFocus::Secondary
+    }
+
+    /// Test hooks that drive the split through the very paths the UI
+    /// commands and clicks use.
+    #[doc(hidden)]
+    pub fn set_split_view_for_testing(
+        &mut self,
+        open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_split_open(open, window, cx);
+    }
+
+    #[doc(hidden)]
+    pub fn switch_secondary_tab_for_testing(
+        &mut self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.switch_secondary_tab(ix, window, cx);
+    }
+
+    #[doc(hidden)]
+    pub fn focus_secondary_pane_for_testing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_focused_pane(PaneFocus::Secondary, window, cx);
+    }
+
+    #[doc(hidden)]
+    pub fn focus_primary_pane_for_testing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_focused_pane(PaneFocus::Primary, window, cx);
+    }
+
+    /// The editor entity of document `ix`, for tests that need to drive or
+    /// inspect a specific document's text surface.
+    #[doc(hidden)]
+    pub fn document_editor_for_testing(&self, ix: usize) -> Option<Entity<EditorState>> {
+        self.documents.get(ix).map(|doc| doc.editor.clone())
+    }
+
     #[doc(hidden)]
     pub fn tab_labels_for_testing(&self) -> Vec<String> {
         self.documents.iter().map(tab_label).collect()
@@ -2419,6 +2478,9 @@ impl WorkspaceView {
         self.documents.push(doc);
         let ix = self.documents.len() - 1;
         self.active = ix;
+        // A freshly opened tab lands in the left group and receives the
+        // attention; the right group keeps its own document.
+        self.focused_pane = PaneFocus::Primary;
         self.subscribe_document(ix, cx);
         self.activate_document(window, cx);
     }
@@ -2465,12 +2527,21 @@ impl WorkspaceView {
     }
 
     /// Switch the visible tab. The previous tab keeps its buffer, undo
-    /// history, dirty mark and pipeline artifacts untouched.
+    /// history, dirty mark and pipeline artifacts untouched. While the
+    /// split is open, moving the left group onto the document the right
+    /// group shows swaps the two pointers, so the right group never renders
+    /// the same document as the left one.
     fn switch_to_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix >= self.documents.len() || ix == self.active {
             return;
         }
+        if self.secondary_active == Some(ix) {
+            self.secondary_active = Some(self.active);
+        }
         self.active = ix;
+        // A tab brought forward receives the attention: the entry surfaces
+        // and the keyboard follow the left group again.
+        self.focused_pane = PaneFocus::Primary;
         self.document_generation = self.document_generation.wrapping_add(1);
         self.activate_document(window, cx);
     }
@@ -2490,8 +2561,17 @@ impl WorkspaceView {
         // compiles from disk and its output moves into workspace slots.
         let closed_pin = self.documents[ix].file_path.is_some()
             && self.pinned_entry.as_deref() == self.documents[ix].file_path.as_deref();
+        let closed_secondary = self.secondary_active == Some(ix);
         self.lsp_close_document(ix);
         self.documents.remove(ix);
+        // The right group's pointer must survive the removal as a valid
+        // index other than the left group's tab; otherwise it falls back to
+        // the empty placeholder until another tab is chosen there.
+        self.secondary_active = match self.secondary_active {
+            Some(sec) if sec > ix => Some(sec - 1),
+            Some(sec) if sec == ix => Some(ix.min(self.documents.len().saturating_sub(1))),
+            other => other,
+        };
         if self.documents.is_empty() {
             // The workspace never shows zero tabs: a fresh empty document
             // takes the closed one's place.
@@ -2514,6 +2594,22 @@ impl WorkspaceView {
                 self.focus_editor(window, cx);
                 cx.notify();
             }
+            // The focused group's own tab was closed in the right group:
+            // bring its neighbour in through the same activation path a
+            // direct tab click uses, so view switches, the entry and
+            // squiggles follow. While the left group holds the focus, the
+            // entry stays put and the right group just shows another tab.
+            if closed_secondary
+                && self.focused_pane == PaneFocus::Secondary
+                && self.secondary_active.is_some()
+            {
+                self.activate_secondary_document(window, cx);
+            }
+        }
+        // Both groups can never show one document; the placeholder takes
+        // over when only the left group's tab remains.
+        if self.secondary_active == Some(self.active) {
+            self.secondary_active = None;
         }
         if closed_pin {
             // The pinned tab is gone; recompile from disk so the preview
@@ -3331,6 +3427,121 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// The「分屏」command: show or collapse the secondary editor group.
+    pub(crate) fn toggle_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
+        self.set_split_open(!self.split_open, window, cx);
+    }
+
+    /// Show or collapse the secondary group. Opening points it at a
+    /// document the left group is not showing, if one is open -- one editor
+    /// state must never be mounted twice in the same window, so with a
+    /// single document the group starts on its empty placeholder until
+    /// another tab is chosen there. Collapsing keeps the left group's
+    /// context untouched and hands the entry-following surfaces back to it.
+    fn set_split_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.split_open == open {
+            return;
+        }
+        self.split_open = open;
+        if open {
+            self.secondary_active = (0..self.documents.len()).find(|&ix| ix != self.active);
+        } else {
+            let secondary_held_focus = self.focused_pane == PaneFocus::Secondary;
+            self.secondary_active = None;
+            self.focused_pane = PaneFocus::Primary;
+            if secondary_held_focus {
+                // The entry surfaces were following the secondary group's
+                // document; move them back onto the left group's.
+                self.refocus_entry(window, cx);
+            }
+        }
+        self.refresh_app_menus(cx);
+        cx.notify();
+    }
+
+    /// Make `pane` the focused group and point the entry-following surfaces
+    /// at its document. The split closed, there is only the primary group.
+    fn set_focused_pane(&mut self, pane: PaneFocus, window: &mut Window, cx: &mut Context<Self>) {
+        if pane == PaneFocus::Secondary && !self.split_open {
+            return;
+        }
+        if self.focused_pane == pane {
+            return;
+        }
+        self.focused_pane = pane;
+        self.refocus_entry(window, cx);
+    }
+
+    /// Point the entry-following surfaces at the focused group's document:
+    /// recompile (the entry follows the focus while nothing is pinned),
+    /// reset the follow state, balance the language-server entry and
+    /// repaint squiggles. The focus click itself already moved the caret
+    /// surface; this moves everything that reads the entry.
+    fn refocus_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ix = self.focus_doc_index();
+        let text = self.documents[ix].editor_text(cx);
+        if self.pinned_entry.is_none() {
+            self.documents[ix].compile_status = CompileStatus::Compiling;
+            self.submit_entry(cx);
+            self.reset_preview_follow();
+        }
+        self.lsp_sync_document_uri(ix, &text, cx);
+        self.apply_doc_diagnostics(ix, &text, cx);
+        self.focus_editor(window, cx);
+        cx.notify();
+    }
+
+    /// Switch the secondary group's tab. The right group never renders the
+    /// document the left group is showing (one editor state must not be
+    /// mounted twice), so a click on that one tab is a no-op. Clicking any
+    /// other tab focuses the right group.
+    fn switch_secondary_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.split_open || ix >= self.documents.len() || ix == self.active {
+            return;
+        }
+        if self.secondary_active != Some(ix) {
+            self.secondary_active = Some(ix);
+            self.activate_secondary_document(window, cx);
+            return;
+        }
+        // Already shown: the click only asks for focus.
+        self.set_focused_pane(PaneFocus::Secondary, window, cx);
+    }
+
+    /// Point the secondary group's surfaces at its document: re-apply the
+    /// per-tab view switches, and -- while nothing is pinned -- move the
+    /// compile entry onto it. The left group's editor, cursor label and
+    /// follow state stay untouched.
+    fn activate_secondary_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = self.secondary_active.filter(|&ix| ix < self.documents.len()) else {
+            return;
+        };
+        self.focused_pane = PaneFocus::Secondary;
+        let text = self.documents[ix].editor_text(cx);
+        // Per-tab view switches ride with the tab, exactly as they do when
+        // a tab comes forward in the left group.
+        let (line_numbers, soft_wrap) = {
+            let doc = &self.documents[ix];
+            (doc.line_numbers, doc.soft_wrap)
+        };
+        self.documents[ix].editor.update(cx, |editor, cx| {
+            editor.set_line_number(line_numbers, window, cx);
+            editor.set_soft_wrap(soft_wrap, window, cx);
+        });
+        if self.pinned_entry.is_none() {
+            self.documents[ix].compile_status = CompileStatus::Compiling;
+            self.submit_entry(cx);
+            self.reset_preview_follow();
+        }
+        self.lsp_sync_document_uri(ix, &text, cx);
+        self.apply_doc_diagnostics(ix, &text, cx);
+        self.focus_editor(window, cx);
+        cx.notify();
+    }
+
     /// Show or hide the symbol panel over the source editor.
     pub fn set_symbols_visible(
         &mut self,
@@ -3595,6 +3806,49 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        let pane = self.render_primary_editor_pane(window, cx);
+        let tree = self.render_tree_panel(window, cx);
+
+        // The tree is a real column beside the pane, not a layer over it:
+        // an overlay would hide the gutter and the starts of every line.
+        // Opening it pushes the editor aside with the same slide motion.
+        // The secondary group sits to the right of the left group, so the
+        // tree keeps anchoring the far edge.
+        let row = |column: Option<AnyElement>, extra: Option<AnyElement>| {
+            let mut row = h_flex().size_full();
+            if let Some(column) = column {
+                row = row.child(column);
+            }
+            row = row.child(pane.flex_1().min_w_0());
+            if let Some(extra) = extra {
+                row = row.child(extra);
+            }
+            row.into_any_element()
+        };
+        match (tree, self.split_open) {
+            (Some(column), true) => {
+                let secondary = self.render_secondary_editor_pane(cx);
+                row(Some(column), Some(secondary.flex_1().min_w_0().into_any_element()))
+            }
+            (Some(column), false) => row(Some(column), None),
+            (None, true) => {
+                let secondary = self.render_secondary_editor_pane(cx);
+                row(None, Some(secondary.flex_1().min_w_0().into_any_element()))
+            }
+            (None, false) => row(None, None),
+        }
+    }
+
+    /// The left editor group: its tab strip, the editor of its document,
+    /// the footer, and the symbol and outline overlays. A press anywhere in
+    /// the group's own content -- tabs, text, footer -- makes it the
+    /// focused group; the overlays are excluded, because interacting with
+    /// them is not an intent to move the preview entry.
+    fn render_primary_editor_pane(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let theme = cx.theme().clone();
         let editor_zoom = self.settings.editor_zoom;
         let editor = Editor::new(&self.active_doc().editor)
@@ -3602,7 +3856,6 @@ impl WorkspaceView {
             .text_size(theme.mono_font_size * editor_zoom);
         let symbols = self.render_symbols_panel(window, cx);
         let outline = self.render_outline_panel(window, cx);
-        let tree = self.render_tree_panel(window, cx);
         let tab_strip = self.render_tab_strip(cx);
 
         let footer = pane_footer(cx)
@@ -3617,33 +3870,174 @@ impl WorkspaceView {
                 cx,
             ));
 
-        let pane = with_zoom_gestures(
+        let content = v_flex()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &gpui::MouseDownEvent, window, cx| {
+                    this.set_focused_pane(PaneFocus::Primary, window, cx)
+                }),
+            )
+            .child(tab_strip)
+            .child(div().flex_1().min_h_0().child(editor))
+            .child(footer);
+
+        with_zoom_gestures(
             v_flex()
                 .id("editor-pane")
                 .debug_selector(|| "editor-pane".into())
                 .size_full()
                 .relative()
                 .bg(theme.background)
-                .child(tab_strip)
-                .child(div().flex_1().min_h_0().child(editor))
-                .child(footer),
+                .child(content),
             ZoomTarget::Editor,
             cx,
         )
         .children(symbols)
-        .children(outline);
+        .children(outline)
+    }
 
-        // The tree is a real column beside the pane, not a layer over it:
-        // an overlay would hide the gutter and the starts of every line.
-        // Opening it pushes the editor aside with the same slide motion.
-        match tree {
-            Some(column) => h_flex()
-                .size_full()
-                .child(column)
-                .child(pane.flex_1().min_w_0())
+    /// The right editor group: its own tab strip over the shared document
+    /// pool, the editor of the document its pointer names (or a hint while
+    /// it has none of its own), and the close button that collapses the
+    /// group. No footer: the status bar and the left footer already carry
+    /// the global state.
+    fn render_secondary_editor_pane(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let theme = cx.theme().clone();
+        let editor_zoom = self.settings.editor_zoom;
+        let content = match self.secondary_active.filter(|&ix| ix < self.documents.len()) {
+            Some(ix) => {
+                let editor = Editor::new(&self.documents[ix].editor)
+                    .size_full()
+                    .text_size(theme.mono_font_size * editor_zoom);
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(editor)
+                    .into_any_element()
+            }
+            None => div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(SMALL_TEXT))
+                .text_color(theme.muted_foreground)
+                .child("在此组选择一个其他标签即可并排查看")
                 .into_any_element(),
-            None => pane.into_any_element(),
+        };
+
+        v_flex()
+            .id("editor-pane-secondary")
+            .debug_selector(|| "editor-pane-secondary".into())
+            .size_full()
+            .bg(theme.background)
+            .border_l_1()
+            .border_color(theme.border)
+            // Focus follows the press, exactly as in the left group.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &gpui::MouseDownEvent, window, cx| {
+                    this.set_focused_pane(PaneFocus::Secondary, window, cx)
+                }),
+            )
+            .child(self.render_secondary_tab_strip(cx))
+            .child(content)
+    }
+
+    /// The secondary group's tab strip: every open document, the group's
+    /// own tab highlighted, each tab closable, plus the button that
+    /// collapses the whole group. Clicking the left group's tab is a no-op,
+    /// since one editor state must not be mounted twice.
+    fn render_secondary_tab_strip(&self, cx: &Context<Self>) -> Div {
+        let theme = cx.theme().clone();
+        let workspace = cx.entity().downgrade();
+        let selected = self.secondary_active;
+        let mut bar = TabBar::new("doc-tabs-secondary")
+            .small()
+            .selected_index(selected.unwrap_or(self.active))
+            .on_click(move |ix, window, cx| {
+                if let Some(workspace) = workspace.upgrade() {
+                    workspace.update(cx, |this, cx| {
+                        this.switch_secondary_tab(*ix, window, cx)
+                    });
+                }
+            });
+        for (ix, doc) in self.documents.iter().enumerate() {
+            let workspace = cx.entity().downgrade();
+            let id = doc.id;
+            let label: SharedString = tab_label(doc).into();
+            let dirty = doc.dirty;
+            // The pinned entry's tab carries the pin mark so the entry stays
+            // identifiable while other tabs are on screen.
+            let pinned =
+                doc.file_path.is_some() && self.pinned_entry.as_deref() == doc.file_path.as_deref();
+            bar = bar.child(
+                Tab::new()
+                    .debug_selector(move || format!("secondary-tab-{ix}"))
+                    .aria_label(format!("分屏标签 {label}"))
+                    .label(label)
+                    .selected(selected == Some(ix))
+                    .when(pinned, |tab| {
+                        tab.prefix(
+                            div().id(("secondary-tab-pin", ix)).flex_none().mr_1().child(
+                                crate::assets::Lucide::Pin
+                                    .svg()
+                                    .flex_none()
+                                    .size(px(12.0))
+                                    .text_color(theme.muted_foreground),
+                            ),
+                        )
+                    })
+                    .when(dirty, |tab| {
+                        tab.prefix(
+                            div()
+                                .id(("secondary-tab-dirty", ix))
+                                .flex_none()
+                                .size(px(5.0))
+                                .mr_1()
+                                .rounded_full()
+                                .bg(theme.muted_foreground),
+                        )
+                    })
+                    .suffix(
+                        Button::new(("secondary-close-tab", ix))
+                            .ghost()
+                            .xsmall()
+                            .icon(crate::assets::Lucide::X)
+                            .tab_stop(false)
+                            .tooltip("关闭标签")
+                            .debug_selector(move || format!("secondary-close-tab-{ix}"))
+                            .on_click(move |_, window, cx| {
+                                // Closing must not also select the tab.
+                                cx.stop_propagation();
+                                if let Some(workspace) = workspace.upgrade() {
+                                    workspace.update(cx, |this, cx| {
+                                        this.request_close_document(id, window, cx)
+                                    });
+                                }
+                            }),
+                    ),
+            );
         }
+        h_flex()
+            .flex_none()
+            .min_w_0()
+            // Same surface the tab strip itself paints, so the strip and the
+            // collapse button read as one bar.
+            .bg(theme.tokens.tab_bar)
+            .child(bar.flex_1().min_w_0())
+            .child(
+                Button::new("close-secondary-pane")
+                    .ghost()
+                    .xsmall()
+                    .debug_selector(|| "close-secondary-pane".to_string())
+                    .icon(crate::assets::Lucide::X)
+                    .tooltip("收起分屏")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.set_split_open(false, window, cx)
+                    })),
+            )
     }
 
     /// The document tab strip at the top of the editor pane: one tab per
@@ -4114,10 +4508,17 @@ impl Render for WorkspaceView {
                     return;
                 }
                 // cmd-w closes the focused group's document; with the split
-                // closed that is simply the active tab.
+                // closed that is simply the active tab. The empty
+                // placeholder owns no document, so it never closes one.
+                if this.focused_pane == PaneFocus::Secondary && this.secondary_active.is_none() {
+                    return;
+                }
                 let id = this.focus_doc().id;
                 this.request_close_document(id, window, cx);
             }))
+            .on_action(
+                cx.listener(|this, _: &ToggleSplit, window, cx| this.toggle_split(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &Quit, window, cx| {
                 this.guard_unsaved_changes(PendingFileAction::Quit, window, cx);
             }))
