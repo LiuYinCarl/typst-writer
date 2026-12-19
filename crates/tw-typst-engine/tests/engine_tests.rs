@@ -599,3 +599,68 @@ fn public_types_are_nameable() {
     }
     assert_eq!(config.root_dir, None);
 }
+
+// Multi-file documents: imports of files next to the main document resolve
+// against the configured disk root, the way a saved document's sibling files
+// must for the preview to compile them.
+#[test]
+fn import_resolves_files_next_to_the_main_document() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("util.typ"), "#let banner = [= 来自 util]\n").unwrap();
+
+    let engine = Engine::new(EngineConfig {
+        root_dir: Some(dir.path().to_path_buf()),
+        ..EngineConfig::default()
+    })
+    .expect("engine creation succeeds");
+    engine.submit("#import \"util.typ\": banner\n= 正文\n\n#banner\n".to_owned());
+    let output = engine.compile_blocking(TIMEOUT).expect("compile succeeds");
+    let failures: Vec<_> = errors(&output)
+        .into_iter()
+        .map(|diag| diag.message.clone())
+        .collect();
+    assert!(failures.is_empty(), "unexpected compile errors: {failures:?}");
+    assert_eq!(output.pages.len(), 1, "the imported content renders");
+}
+
+// The same document compiled without a disk root reports the missing import
+// instead of silently rendering a partial page.
+#[test]
+fn import_without_a_root_reports_the_missing_file() {
+    let engine = new_engine();
+    engine.submit("#import \"util.typ\": banner\n= 正文\n".to_owned());
+    let output = engine.compile_blocking(TIMEOUT).expect("compile succeeds");
+    let failures = errors(&output);
+    assert!(
+        failures
+            .iter()
+            .any(|diag| diag.message.contains("util.typ")),
+        "the missing import must be reported: {:?}",
+        failures.iter().map(|diag| &diag.message).collect::<Vec<_>>()
+    );
+}
+
+// Switching the root on a live engine re-targets sibling resolution, which
+// is what moving between documents of different directories does.
+#[test]
+fn set_root_dir_redirects_sibling_imports() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("util.typ"), "#let banner = [= 来自 util]\n").unwrap();
+
+    let engine = new_engine();
+    engine.submit("#import \"util.typ\": banner\n= 正文\n".to_owned());
+    let missing = engine.compile_blocking(TIMEOUT).expect("compile succeeds");
+    assert!(!errors(&missing).is_empty(), "no root, no import");
+
+    engine.set_root_dir(Some(dir.path().to_path_buf()));
+    let resolved = engine.compile_blocking(TIMEOUT).expect("compile succeeds");
+    assert!(
+        errors(&resolved).is_empty(),
+        "unexpected compile errors after the root moved: {:?}",
+        errors(&resolved)
+            .iter()
+            .map(|diag| &diag.message)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(resolved.pages.len(), 1, "the imported content renders");
+}
