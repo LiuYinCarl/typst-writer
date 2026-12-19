@@ -250,6 +250,72 @@ fn symbol_drawer_overlays_editor_without_replacing_preview(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn symbol_drawer_does_not_click_through_and_keeps_latest_insert_mark(cx: &mut TestAppContext) {
+    use tw_symbols::{SymbolCatalog, unicode_form};
+
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    let long_document = (0..30)
+        .map(|index| format!("line {index} with enough text to cover the pane width"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.editor_entity().update(cx, |editor, cx| {
+                editor.set_value(long_document, window, cx);
+                editor.set_selections(vec![(0..0, false)], cx);
+            });
+        });
+    });
+    let _ = draw(vcx);
+
+    vcx.dispatch_action(tw_app::ToggleSymbols);
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    let drawer = vcx.debug_bounds("symbols-drawer").expect("symbols drawer");
+    let blank_header = point(drawer.origin.x + px(180.0), drawer.origin.y + px(15.0));
+    vcx.simulate_click(blank_header, Modifiers::none());
+    vcx.run_until_parked();
+    let cursor = vcx.update(|_, cx| view.read(cx).editor_entity().read(cx).cursor());
+    assert_eq!(cursor, 0, "symbol panel clicks must not move the editor");
+
+    let catalog = SymbolCatalog::build();
+    let first = &catalog.entries()[0];
+    let symbol = unicode_form(first);
+    let tile = vcx
+        .debug_bounds("symbol-first-tile")
+        .expect("first symbol tile");
+    vcx.simulate_click(tile.center(), Modifiers::none());
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    let (text, cursor) = vcx.update(|_, cx| {
+        view.read_with(cx, |view, cx| {
+            (view.editor_text(cx), view.editor_entity().read(cx).cursor())
+        })
+    });
+    assert!(text.starts_with(&symbol), "tile should insert {symbol}");
+    assert_eq!(cursor, symbol.len());
+
+    vcx.executor().advance_clock(Duration::from_millis(400));
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    let tile = vcx
+        .debug_bounds("symbol-first-tile")
+        .expect("first symbol tile after redraw");
+    vcx.simulate_click(tile.center(), Modifiers::none());
+    vcx.run_until_parked();
+
+    vcx.executor().advance_clock(Duration::from_millis(400));
+    vcx.run_until_parked();
+    let active = vcx.update(|_, cx| view.read_with(cx, |view, cx| view.active_inserted_symbol(cx)));
+    assert_eq!(
+        active.as_deref(),
+        Some(first.path.as_str()),
+        "an older confirmation timer must not clear the newer insert mark"
+    );
+}
+
+#[gpui::test]
 fn pane_zoom_controls_adjust_editor_and_preview_independently(cx: &mut TestAppContext) {
     let (view, vcx) = setup(cx);
     vcx.simulate_resize(size(px(1200.), px(800.)));

@@ -273,6 +273,7 @@ pub struct WorkspaceView {
     pub(crate) usage_path: Option<PathBuf>,
     pub(crate) selected_category: Option<tw_symbols::Category>,
     pub(crate) inserted_symbol: Option<InsertedSymbol>,
+    inserted_symbol_generation: u64,
     /// Until-instant while the「已自动保存」note is showing in the status
     /// bar, cleared by its own timer.
     pub(crate) auto_saved_note_until: Option<Instant>,
@@ -402,6 +403,7 @@ impl WorkspaceView {
             usage_path,
             selected_category: None,
             inserted_symbol: None,
+            inserted_symbol_generation: 0,
             auto_saved_note_until: None,
             template_picker: None,
             color_palette: None,
@@ -975,6 +977,8 @@ impl WorkspaceView {
     /// Show the confirmation mark on a tile, then clear it once it has been
     /// on screen long enough to read.
     fn mark_inserted(&mut self, path: String, cx: &mut Context<Self>) {
+        self.inserted_symbol_generation += 1;
+        let generation = self.inserted_symbol_generation;
         self.inserted_symbol = Some(InsertedSymbol {
             path,
             until: cx.background_executor().now() + crate::controls::INSERTED_FLASH,
@@ -984,12 +988,23 @@ impl WorkspaceView {
                 .timer(crate::controls::INSERTED_FLASH)
                 .await;
             this.update(cx, |this, cx| {
-                this.inserted_symbol = None;
+                if this.inserted_symbol_generation == generation {
+                    this.inserted_symbol = None;
+                }
                 cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    #[doc(hidden)]
+    pub fn active_inserted_symbol(&self, cx: &App) -> Option<String> {
+        let now = cx.background_executor().now();
+        self.inserted_symbol
+            .as_ref()
+            .filter(|mark| mark.until > now)
+            .map(|mark| mark.path.clone())
     }
 
     pub(crate) fn toggle_favorite(&mut self, path: &str, cx: &mut Context<Self>) {
