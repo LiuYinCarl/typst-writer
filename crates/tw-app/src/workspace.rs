@@ -1731,6 +1731,33 @@ impl WorkspaceView {
         self.documents.get(ix).map(|doc| doc.dirty)
     }
 
+    /// Page count of the active document's last compile, exposed for UI
+    /// verification that the preview follows tab switches.
+    #[doc(hidden)]
+    pub fn preview_page_count_for_testing(&self) -> usize {
+        self.active_doc().pages.len()
+    }
+
+    /// Number of engine errors of the active document (what the compile
+    /// state and the diagnostics fallback report), exposed for UI
+    /// verification that diagnostics follow tab switches.
+    #[doc(hidden)]
+    pub fn engine_error_count_for_testing(&self) -> usize {
+        self.active_doc()
+            .engine_diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .count()
+    }
+
+    /// `(chars, words, lines)` of the active document -- the numbers the
+    /// status bar reports -- exposed for UI verification.
+    #[doc(hidden)]
+    pub fn active_document_stats_for_testing(&self) -> (usize, usize, usize) {
+        let stats = &self.active_doc().stats;
+        (stats.chars, stats.words, stats.lines)
+    }
+
     #[doc(hidden)]
     pub fn finish_image_insert_for_testing(
         &mut self,

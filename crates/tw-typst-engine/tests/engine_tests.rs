@@ -619,7 +619,10 @@ fn import_resolves_files_next_to_the_main_document() {
         .into_iter()
         .map(|diag| diag.message.clone())
         .collect();
-    assert!(failures.is_empty(), "unexpected compile errors: {failures:?}");
+    assert!(
+        failures.is_empty(),
+        "unexpected compile errors: {failures:?}"
+    );
     assert_eq!(output.pages.len(), 1, "the imported content renders");
 }
 
@@ -636,7 +639,10 @@ fn import_without_a_root_reports_the_missing_file() {
             .iter()
             .any(|diag| diag.message.contains("util.typ")),
         "the missing import must be reported: {:?}",
-        failures.iter().map(|diag| &diag.message).collect::<Vec<_>>()
+        failures
+            .iter()
+            .map(|diag| &diag.message)
+            .collect::<Vec<_>>()
     );
 }
 
