@@ -26,9 +26,10 @@ impl WorkspaceView {
         cx: &mut gpui::Context<Self>,
     ) -> gpui::Div {
         let theme = cx.theme().clone();
-        let footer_text = preview_footer_text(&self.compile_status, self.pages.len());
-        let failed = matches!(self.compile_status, CompileStatus::Failed(_));
-        let pages = self.pages.clone();
+        let doc = self.active_doc();
+        let footer_text = preview_footer_text(&doc.compile_status, doc.pages.len());
+        let failed = matches!(doc.compile_status, CompileStatus::Failed(_));
+        let pages = doc.pages.clone();
         let bounds_store = Arc::clone(&self.page_bounds);
 
         v_flex()
@@ -122,10 +123,11 @@ impl WorkspaceView {
         // sensible default applies before the first measurement lands.
         let pane_w = self.preview_pane_content_width();
         let zoom = f64::from(self.settings.zoom);
+        let page_sizes = self.active_doc().page_sizes.clone();
 
         let mut items = Vec::new();
         for (i, image) in pages.iter().enumerate() {
-            let (w_pt, h_pt) = self.page_sizes.get(i).copied().unwrap_or((595.0, 842.0));
+            let (w_pt, h_pt) = page_sizes.get(i).copied().unwrap_or((595.0, 842.0));
             let (display_w, display_h) =
                 crate::bridge::display_page_size(pane_w, zoom as f32, w_pt, h_pt);
             let page_bounds = Arc::clone(bounds_store);
@@ -214,7 +216,8 @@ impl WorkspaceView {
     pub(crate) fn preview_display_heights(&self) -> Vec<f64> {
         let pane_w = self.preview_pane_content_width();
         let zoom = f64::from(self.settings.zoom);
-        self.page_sizes
+        self.active_doc()
+            .page_sizes
             .iter()
             .map(|(w_pt, h_pt)| {
                 crate::bridge::display_page_size(pane_w, zoom as f32, *w_pt, *h_pt)
@@ -229,11 +232,11 @@ impl WorkspaceView {
     /// recorded only after a successful scroll, so a compile that lands later
     /// can retry the pending follow.
     pub(crate) fn sync_preview_to_cursor(&mut self, cx: &mut gpui::Context<Self>) {
-        let byte = self.editor.read(cx).cursor();
+        let byte = self.active_doc().editor.read(cx).cursor();
         if !self.settings.scroll_sync {
             return;
         }
-        let Some(output) = self.last_output.clone() else {
+        let Some(output) = self.active_doc().last_output.clone() else {
             return;
         };
         let Some(point) = output.jump_from_cursor(byte) else {
@@ -262,7 +265,7 @@ impl WorkspaceView {
         if !self.settings.scroll_sync {
             return;
         }
-        let byte = self.editor.read(cx).cursor();
+        let byte = self.active_doc().editor.read(cx).cursor();
         if self.synced_cursor_byte == Some(byte) {
             return;
         }
@@ -418,7 +421,7 @@ fn handle_page_click(
     cx: &mut gpui::Context<WorkspaceView>,
 ) {
     let Some(bounds) = bounds else { return };
-    let Some(output) = this.last_output.clone() else {
+    let Some(output) = this.active_doc().last_output.clone() else {
         return;
     };
     let Some(page_image) = output.pages.get(page) else {

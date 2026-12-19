@@ -13,10 +13,11 @@ pub struct LspBridge {
     pub uri: String,
 }
 
-/// The connected tinymist client owned by the workspace.
+/// The connected tinymist client owned by the workspace. Document URIs live
+/// on the workspace's per-document state, since each open document keeps its
+/// own entry at the server.
 pub struct ConnectedLsp {
     pub client: ClientHandle,
-    pub uri: String,
 }
 
 impl CompletionProvider for LspBridge {

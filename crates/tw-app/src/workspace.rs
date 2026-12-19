@@ -191,7 +191,7 @@ const CURSOR_HISTORY_LIMIT: usize = 50;
 /// clears the forward stack); `back` and `forward` trade entries between
 /// the two stacks around the current position.
 #[derive(Debug, Default)]
-struct CursorHistory {
+pub(crate) struct CursorHistory {
     back: Vec<lsp_types::Position>,
     forward: Vec<lsp_types::Position>,
 }
@@ -227,6 +227,58 @@ impl CursorHistory {
         push_capped(&mut self.back, current);
         Some(pos)
     }
+}
+
+/// One open document behind a tab: its own editor state (rope buffer plus
+/// undo history), save state, language-server entry and the pipeline
+/// artifacts (compiled pages, diagnostics, outline) the panes display.
+/// Everything the editor, preview and status surfaces show belongs to the
+/// active entry of the workspace's document list.
+pub(crate) struct OpenDocument {
+    /// Editor state: the rope buffer and undo history of this document.
+    pub editor: Entity<EditorState>,
+    /// Absolute path of the backing file; `None` while untitled.
+    pub file_path: Option<PathBuf>,
+    /// URI the language server knows this document by. Untitled documents
+    /// get a synthetic per-tab URI so the server can tell them apart.
+    pub lsp_uri: String,
+    /// Whether `didOpen` has been sent for [`Self::lsp_uri`] without a
+    /// balancing `didClose`.
+    pub lsp_open: bool,
+    /// Whether the text differs from what was last loaded or saved.
+    pub dirty: bool,
+    /// Digest of the text as last loaded or saved.
+    pub saved_digest: Option<u64>,
+    /// Monotonic edit counter versioning LSP updates and debounce timers.
+    pub changed_version: u64,
+    /// Version of the newest compile output delivered for this document.
+    pub compiled_version: u64,
+    pub stats: tw_editor_core::DocStats,
+    pub engine_diagnostics: Vec<tw_typst_engine::Diagnostic>,
+    pub lsp_diagnostics: Vec<DiagEntry>,
+    pub last_output: Option<Arc<tw_typst_engine::CompileOutput>>,
+    pub compile_status: CompileStatus,
+    /// Last rendered pages of this document; switching tabs shows them
+    /// again until the fresh compile lands.
+    pub pages: Vec<Arc<gpui::RenderImage>>,
+    pub page_sizes: Vec<(f64, f64)>,
+    /// Heading entries the outline panel lists for this document.
+    pub outline_entries: Vec<OutlineEntry>,
+    /// Where the cursor came from, for the back/forward commands.
+    pub cursor_history: CursorHistory,
+}
+
+impl OpenDocument {
+    /// The document's current text snapshot.
+    fn editor_text(&self, cx: &App) -> String {
+        self.editor.read(cx).value().to_string()
+    }
+}
+
+/// Synthetic URI for the `n`-th untitled document. Unique per tab so the
+/// language server never merges two untitled editors.
+fn untitled_uri(n: usize) -> String {
+    format!("file:///untitled-{n}.typ")
 }
 
 /// Line and column of the editor caret, shown in the editor footer. A view
@@ -270,15 +322,19 @@ pub fn cursor_label(line: u32, character: u32) -> String {
 }
 
 pub struct WorkspaceView {
-    pub(crate) editor: Entity<EditorState>,
+    /// Every open document, one per tab; the active entry answers all
+    /// document-scoped accessors.
+    pub(crate) documents: Vec<OpenDocument>,
+    /// Index into [`Self::documents`] of the tab on screen.
+    pub(crate) active: usize,
+    /// How many untitled documents have been created; mints unique
+    /// synthetic URIs and tab labels.
+    untitled_count: usize,
     pub(crate) cursor_status: Entity<CursorStatus>,
     pub(crate) symbol_query: Entity<InputState>,
     pub(crate) engine: Arc<Engine>,
     pub(crate) lsp: Option<crate::providers::ConnectedLsp>,
     pub(crate) lsp_bridge_ready: bool,
-    pub(crate) file_path: Option<PathBuf>,
-    pub(crate) pages: Vec<Arc<gpui::RenderImage>>,
-    pub(crate) page_sizes: Vec<(f64, f64)>,
     pub(crate) preview_width: Arc<Mutex<Option<gpui::Pixels>>>,
     pub(crate) page_bounds: Arc<Mutex<Vec<Option<gpui::Bounds<Pixels>>>>>,
     /// Scroll state of the preview viewport; the cursor follow drives it
@@ -291,11 +347,6 @@ pub struct WorkspaceView {
     /// Bumped on every observed caret move; the debounce timer only acts
     /// when its captured version is still the newest one.
     pub(crate) scroll_sync_version: u64,
-    pub(crate) engine_diagnostics: Vec<tw_typst_engine::Diagnostic>,
-    pub(crate) lsp_diagnostics: Vec<DiagEntry>,
-    pub(crate) last_output: Option<Arc<tw_typst_engine::CompileOutput>>,
-    pub(crate) compile_status: CompileStatus,
-    pub(crate) stats: tw_editor_core::DocStats,
     pub(crate) settings: Settings,
     pub(crate) settings_path: Option<PathBuf>,
     settings_save_generation: u64,
@@ -322,20 +373,11 @@ pub struct WorkspaceView {
     pub(crate) table_dialog: Option<Entity<crate::table_dialog::TableDialog>>,
     /// Whether the outline sidebar shows over the editor pane.
     pub(crate) outline_open: bool,
-    /// Heading entries the outline panel lists, refreshed with a debounce on
-    /// edits and recomputed synchronously when a document loads or the panel
-    /// opens.
-    pub(crate) outline_entries: Vec<OutlineEntry>,
-    /// Where the cursor came from, for the back/forward commands.
-    cursor_history: CursorHistory,
-    /// Whether the text differs from what was last loaded or saved.
-    pub(crate) dirty: bool,
-    saved_digest: Option<u64>,
     /// Window title last handed to the platform, to avoid resetting it.
     window_title: String,
-    changed_version: u64,
-    compiled_version: u64,
     latest_submission: u64,
+    /// Bumped whenever the active document changes or a document is
+    /// replaced, so stale async work (image inserts, auto-save) can tell.
     document_generation: u64,
     pending_open: Option<PathBuf>,
     pending_save_as: Option<PathBuf>,
@@ -374,34 +416,12 @@ impl WorkspaceView {
             .map(tw_symbols::UsageStore::load)
             .unwrap_or_default();
 
-        let editor = cx.new(|cx| {
-            EditorState::new(window, cx)
-                .language("typst")
-                // The persisted view switches apply from the first frame;
-                // toggling later goes through `set_line_number` /
-                // `set_soft_wrap` on the live state.
-                .line_number(app_settings.line_numbers)
-                .soft_wrap(app_settings.soft_wrap)
-                .default_value(DEFAULT_DOC)
-        });
+        let editor = Self::create_editor_state(&app_settings, DEFAULT_DOC, window, cx);
         let symbol_query = cx.new(|cx| InputState::new(window, cx).placeholder("搜索符号"));
         let cursor_status = cx.new(|cx| CursorStatus::new(editor.clone(), cx));
 
         let engine = Arc::new(Engine::new(Default::default()).expect("engine init"));
         let default_submission = engine.submit(DEFAULT_DOC.to_string());
-
-        cx.subscribe(&editor, move |this, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                this.on_editor_changed(cx);
-            }
-        })
-        .detach();
-
-        // Caret moves surface as editor notifications (there is no dedicated
-        // selection event), the same signal the status bar's cursor label
-        // observes. They drive the preview scroll follow.
-        cx.observe(&editor, |this, _, cx| this.schedule_cursor_sync(cx))
-            .detach();
 
         cx.subscribe(&symbol_query, |_, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -411,25 +431,37 @@ impl WorkspaceView {
         .detach();
 
         let mut this = Self {
-            editor,
+            documents: vec![OpenDocument {
+                editor,
+                file_path: None,
+                lsp_uri: untitled_uri(1),
+                lsp_open: false,
+                dirty: false,
+                saved_digest: Some(digest(DEFAULT_DOC)),
+                changed_version: 1,
+                compiled_version: 0,
+                stats: DocumentBuffer::from_str(DEFAULT_DOC).stats(),
+                engine_diagnostics: Vec::new(),
+                lsp_diagnostics: Vec::new(),
+                last_output: None,
+                compile_status: CompileStatus::Compiling,
+                pages: Vec::new(),
+                page_sizes: Vec::new(),
+                outline_entries: Vec::new(),
+                cursor_history: CursorHistory::default(),
+            }],
+            active: 0,
+            untitled_count: 1,
             cursor_status,
             symbol_query,
             engine,
             lsp: None,
             lsp_bridge_ready: false,
-            file_path: None,
-            pages: Vec::new(),
             page_bounds: Arc::new(Mutex::new(Vec::new())),
             preview_scroll: gpui::ScrollHandle::new(),
             synced_cursor_byte: None,
             scroll_sync_version: 0,
-            page_sizes: Vec::new(),
             preview_width: Arc::new(Mutex::new(None)),
-            engine_diagnostics: Vec::new(),
-            lsp_diagnostics: Vec::new(),
-            last_output: None,
-            compile_status: CompileStatus::Compiling,
-            stats: DocumentBuffer::from_str(DEFAULT_DOC).stats(),
             settings: app_settings,
             settings_path,
             settings_save_generation: 0,
@@ -448,19 +480,14 @@ impl WorkspaceView {
             link_dialog: None,
             table_dialog: None,
             outline_open: false,
-            outline_entries: Vec::new(),
-            cursor_history: CursorHistory::default(),
-            dirty: false,
-            saved_digest: Some(digest(DEFAULT_DOC)),
             window_title: String::new(),
-            changed_version: 1,
-            compiled_version: 0,
             latest_submission: default_submission,
             document_generation: 0,
             pending_open: None,
             pending_save_as: None,
             pending_pdf: None,
         };
+        this.subscribe_document(0, cx);
 
         // Prune stale recent entries once at startup. The disk is only
         // touched when the loaded list was non-empty and pruning actually
@@ -479,13 +506,15 @@ impl WorkspaceView {
             let path = absolute_path(path);
             match std::fs::read_to_string(&path) {
                 Ok(text) => {
-                    this.file_path = Some(path.clone());
+                    let doc = &mut this.documents[0];
+                    doc.file_path = Some(path.clone());
+                    doc.lsp_uri = document_uri(Some(path.as_path()));
+                    doc.stats = DocumentBuffer::from_str(&text).stats();
+                    doc.saved_digest = Some(digest(&text));
                     this.engine.set_root_dir(document_root(Some(&path)));
-                    this.editor.update(cx, |ed, cx| {
+                    doc.editor.update(cx, |ed, cx| {
                         ed.set_value(text.clone(), window, cx);
                     });
-                    this.stats = DocumentBuffer::from_str(&text).stats();
-                    this.saved_digest = Some(digest(&text));
                     this.submit_engine(text);
                 }
                 Err(e) => {
@@ -501,18 +530,68 @@ impl WorkspaceView {
         // Seed the outline from whatever the editor now holds (the demo
         // document or the file passed on the command line).
         let text = this.editor_text(cx);
-        this.outline_entries = crate::outline::outline(&text);
+        this.active_doc_mut().outline_entries = crate::outline::outline(&text);
 
         this.spawn_engine_pump(cx);
         this.spawn_lsp(cx);
         this
     }
 
+    /// A fresh editor state for a document, seeded with the persisted view
+    /// switches so every tab lays out the same way.
+    fn create_editor_state(
+        settings: &Settings,
+        content: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<EditorState> {
+        cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("typst")
+                .line_number(settings.line_numbers)
+                .soft_wrap(settings.soft_wrap)
+                .default_value(content)
+        })
+    }
+
+    /// The document on screen. Every document-scoped read goes through
+    /// here so tab switches move the whole context at once.
+    pub(crate) fn active_doc(&self) -> &OpenDocument {
+        &self.documents[self.active]
+    }
+
+    /// Mutable variant of [`Self::active_doc`].
+    pub(crate) fn active_doc_mut(&mut self) -> &mut OpenDocument {
+        &mut self.documents[self.active]
+    }
+
+    /// Wire one document's editor into the workspace pipelines: content
+    /// changes drive stats, engine and language-server updates, and caret
+    /// moves drive the preview follow.
+    fn subscribe_document(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let editor = self.documents[ix].editor.clone();
+        cx.subscribe(&editor, move |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.on_editor_changed(ix, cx);
+            }
+        })
+        .detach();
+        // Caret moves surface as editor notifications (there is no dedicated
+        // selection event), the same signal the status bar's cursor label
+        // observes. They drive the preview scroll follow.
+        cx.observe(&editor, move |this, _, cx| {
+            if this.active == ix {
+                this.schedule_cursor_sync(cx);
+            }
+        })
+        .detach();
+    }
+
     /// Give keyboard focus to the document, where typing belongs.
-    /// The editor entity, for tests and future integrations that need to
-    /// drive the text surface directly.
+    /// The editor entity of the active document, for tests and future
+    /// integrations that need to drive the text surface directly.
     pub fn editor_entity(&self) -> &Entity<EditorState> {
-        &self.editor
+        &self.active_doc().editor
     }
 
     /// Test hook: close the template picker without driving its UI.
@@ -546,7 +625,8 @@ impl WorkspaceView {
     }
 
     pub fn focus_editor(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.editor
+        self.active_doc()
+            .editor
             .update(cx, |editor, cx| editor.focus(window, cx));
     }
 
@@ -558,7 +638,8 @@ impl WorkspaceView {
         if self.modal_open() {
             return;
         }
-        self.editor
+        self.active_doc()
+            .editor
             .update(cx, |editor, cx| editor.open_search(replace_mode, cx));
     }
 
@@ -617,18 +698,22 @@ impl WorkspaceView {
                     if submission < this.latest_submission {
                         return;
                     }
-                    this.compiled_version = version;
-                    this.pages = pages;
-                    this.page_sizes = sizes;
-                    *this.page_bounds.lock().unwrap() = vec![None; this.pages.len()];
-                    this.last_output = Some(output);
-                    this.compile_status = status;
-                    this.engine_diagnostics = diagnostics;
+                    let page_count = pages.len();
+                    {
+                        let doc = this.active_doc_mut();
+                        doc.compiled_version = version;
+                        doc.pages = pages;
+                        doc.page_sizes = sizes;
+                        doc.last_output = Some(output);
+                        doc.compile_status = status;
+                        doc.engine_diagnostics = diagnostics;
+                    }
+                    *this.page_bounds.lock().unwrap() = vec![None; page_count];
                     if !this.lsp_bridge_ready {
                         let text = this.editor_text(cx);
                         this.apply_editor_diagnostics(&text, cx);
                     }
-                    let cursor = this.editor.read(cx).cursor();
+                    let cursor = this.active_doc().editor.read(cx).cursor();
                     if this.settings.scroll_sync && this.synced_cursor_byte != Some(cursor) {
                         this.sync_preview_to_cursor(cx);
                     }
@@ -647,8 +732,9 @@ impl WorkspaceView {
             Ok(pair) => pair,
             Err(_) => return,
         };
-        let uri = document_uri(self.file_path.as_deref());
+        let uri = self.active_doc().lsp_uri.clone();
         let root_path = self
+            .active_doc()
             .file_path
             .as_deref()
             .and_then(Path::parent)
@@ -660,15 +746,13 @@ impl WorkspaceView {
         }
         let text = self.editor_text(cx);
         client.did_open(&uri, &text);
+        self.active_doc_mut().lsp_open = true;
 
         // Wire the tinymist-backed providers into the editor (completion,
         // hover, go-to-definition).
         self.install_lsp_providers(client.clone(), uri.clone(), cx);
 
-        self.lsp = Some(crate::providers::ConnectedLsp {
-            client,
-            uri: uri.clone(),
-        });
+        self.lsp = Some(crate::providers::ConnectedLsp { client });
         self.lsp_bridge_ready = true;
 
         // Pump tinymist notifications into the UI.
@@ -697,21 +781,22 @@ impl WorkspaceView {
                 version,
                 diagnostics,
             } => {
-                let Some(active) = self.lsp.as_ref() else {
+                // Tinymist keeps an entry per open document, so results are
+                // routed to their own document, not blindly to the active
+                // one; only the active document repaints the editor
+                // squiggles.
+                let Some(ix) = self.documents.iter().position(|doc| doc.lsp_uri == uri) else {
                     return;
                 };
-                // Ignore diagnostics left over from a previous document or
-                // an older edit version. Tinymist reports batching latency,
-                // so results can arrive after the editor has moved on.
-                if active.uri != uri
-                    || version.is_some_and(|version| {
-                        version < 0 || Some(version as u64) != Some(self.changed_version)
-                    })
-                {
+                // Ignore diagnostics left over from an older edit version.
+                // Tinymist reports batching latency, so results can arrive
+                // after the editor has moved on.
+                if version.is_some_and(|version| {
+                    version < 0 || Some(version as u64) != Some(self.documents[ix].changed_version)
+                }) {
                     return;
                 }
-                let text = self.editor_text(cx);
-                self.lsp_diagnostics = diagnostics
+                self.documents[ix].lsp_diagnostics = diagnostics
                     .iter()
                     .map(|d| DiagEntry {
                         severity: d.severity.unwrap_or(2),
@@ -727,7 +812,8 @@ impl WorkspaceView {
                         file: None,
                     })
                     .collect();
-                if self.lsp_bridge_ready {
+                if ix == self.active && self.lsp_bridge_ready {
+                    let text = self.documents[ix].editor_text(cx);
                     self.apply_editor_diagnostics(&text, cx);
                 }
                 cx.notify();
@@ -736,7 +822,10 @@ impl WorkspaceView {
             tw_lsp::LspEvent::Exited(_) => {
                 self.lsp = None;
                 self.lsp_bridge_ready = false;
-                self.lsp_diagnostics.clear();
+                for doc in &mut self.documents {
+                    doc.lsp_open = false;
+                    doc.lsp_diagnostics.clear();
+                }
                 self.clear_lsp_providers(cx);
                 let text = self.editor_text(cx);
                 self.apply_editor_diagnostics(&text, cx);
@@ -752,7 +841,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let bridge = std::rc::Rc::new(crate::providers::LspBridge { client, uri });
-        self.editor.update(cx, |ed, cx| {
+        self.active_doc().editor.update(cx, |ed, cx| {
             let lsp = ed.lsp_mut();
             lsp.completion_provider = Some(bridge.clone());
             lsp.hover_provider = Some(bridge.clone());
@@ -762,34 +851,47 @@ impl WorkspaceView {
     }
 
     fn clear_lsp_providers(&self, cx: &mut Context<Self>) {
-        self.editor.update(cx, |ed, cx| {
-            let lsp = ed.lsp_mut();
-            lsp.completion_provider = None;
-            lsp.hover_provider = None;
-            lsp.definition_provider = None;
-            ed.refresh(cx);
-        });
+        for doc in &self.documents {
+            doc.editor.update(cx, |ed, cx| {
+                let lsp = ed.lsp_mut();
+                lsp.completion_provider = None;
+                lsp.hover_provider = None;
+                lsp.definition_provider = None;
+                ed.refresh(cx);
+            });
+        }
     }
 
-    /// Reset the language server's view to a newly loaded document and
-    /// re-point all editor providers at its URI.
-    fn reset_lsp_document(&mut self, uri: String, text: &str, cx: &mut Context<Self>) {
-        self.lsp_diagnostics.clear();
-        self.changed_version = 1;
-        if let Some(lsp) = self.lsp.as_ref() {
-            let old_uri = lsp.uri.clone();
-            let client = lsp.client.clone();
-            client.did_close(&old_uri);
-            client.did_open(&uri, text);
-            if let Some(lsp) = self.lsp.as_mut() {
-                lsp.uri = uri.clone();
-            }
-            self.install_lsp_providers(client, uri, cx);
+    /// Make sure the language server has an open entry for document `ix`
+    /// under its current URI, closing a stale entry first when the path
+    /// changed. `didOpen`/`didClose` stay balanced per document: switching
+    /// tabs never closes an entry, so cross-file imports keep resolving.
+    fn lsp_sync_document_uri(&mut self, ix: usize, text: &str, cx: &mut Context<Self>) {
+        let uri = match self.documents[ix].file_path.as_deref() {
+            Some(path) => document_uri(Some(path)),
+            None => self.documents[ix].lsp_uri.clone(),
+        };
+        let Some(lsp) = self.lsp.as_ref() else {
+            self.documents[ix].lsp_uri = uri;
+            return;
+        };
+        let old_uri = self.documents[ix].lsp_uri.clone();
+        if self.documents[ix].lsp_open && old_uri != uri {
+            lsp.client.did_close(&old_uri);
+            self.documents[ix].lsp_open = false;
+        }
+        self.documents[ix].lsp_uri = uri.clone();
+        if !self.documents[ix].lsp_open {
+            lsp.client.did_open(&uri, text);
+            self.documents[ix].lsp_open = true;
+        }
+        if ix == self.active {
+            self.install_lsp_providers(lsp.client.clone(), uri, cx);
         }
     }
 
     pub fn editor_text(&self, cx: &App) -> String {
-        self.editor.read(cx).value().to_string()
+        self.active_doc().editor.read(cx).value().to_string()
     }
 
     fn submit_engine(&mut self, text: String) -> u64 {
@@ -846,18 +948,19 @@ impl WorkspaceView {
 
     #[doc(hidden)]
     pub fn compile_status_for_testing(&self) -> CompileStatus {
-        self.compile_status.clone()
+        self.active_doc().compile_status.clone()
     }
 
     /// Error and warning counts for whichever diagnostics source is live.
     pub(crate) fn diagnostic_counts(&self) -> DiagnosticCounts {
+        let doc = self.active_doc();
         let mut counts = DiagnosticCounts::default();
         if self.lsp_bridge_ready {
-            for entry in &self.lsp_diagnostics {
+            for entry in &doc.lsp_diagnostics {
                 counts.add(entry.severity);
             }
         } else {
-            for diagnostic in &self.engine_diagnostics {
+            for diagnostic in &doc.engine_diagnostics {
                 counts.add(match diagnostic.severity {
                     Severity::Error => 1,
                     Severity::Warning => 2,
@@ -867,20 +970,33 @@ impl WorkspaceView {
         counts
     }
 
-    fn on_editor_changed(&mut self, cx: &mut Context<Self>) {
-        let text = self.editor_text(cx);
-        self.stats = DocumentBuffer::from_str(&text).stats();
-        self.dirty = Some(digest(&text)) != self.saved_digest;
-        self.changed_version += 1;
-        let version = self.changed_version;
-
-        // Live preview off pauses the compile pipeline; the language server
-        // still receives every change, so diagnostics keep flowing.
-        if self.settings.live_preview {
-            self.submit_engine(text.clone());
+    /// An edit landed in document `ix`. Stats, the dirty mark and the edit
+    /// version always belong to that document; the compile and language
+    /// server pipelines only run while it is the one on screen.
+    fn on_editor_changed(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let text = self.documents[ix].editor_text(cx);
+        {
+            let doc = &mut self.documents[ix];
+            doc.stats = DocumentBuffer::from_str(&text).stats();
+            doc.dirty = Some(digest(&text)) != doc.saved_digest;
+            doc.changed_version += 1;
         }
-        if let Some(lsp) = self.lsp.as_ref() {
-            lsp.client.did_change(&lsp.uri, version as i32, &text);
+        let version = self.documents[ix].changed_version;
+
+        // Only the visible document can receive edits; guard the pipelines
+        // anyway so a programmatic change to a background tab cannot hijack
+        // the engine or the language server.
+        if ix == self.active {
+            // Live preview off pauses the compile pipeline; the language
+            // server still receives every change, so diagnostics keep
+            // flowing.
+            if self.settings.live_preview {
+                self.submit_engine(text.clone());
+            }
+            if let Some(lsp) = self.lsp.as_ref() {
+                lsp.client
+                    .did_change(&self.documents[ix].lsp_uri, version as i32, &text);
+            }
         }
 
         // Debounced follow-up: nothing to do for tinymist (it pushes
@@ -889,7 +1005,13 @@ impl WorkspaceView {
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(COMPILE_DEBOUNCE).await;
             this.update(cx, |this, cx| {
-                if this.changed_version == version && !this.lsp_bridge_ready {
+                if this
+                    .documents
+                    .get(ix)
+                    .is_some_and(|doc| doc.changed_version == version)
+                    && ix == this.active
+                    && !this.lsp_bridge_ready
+                {
                     let text = this.editor_text(cx);
                     this.apply_editor_diagnostics(&text, cx);
                 }
@@ -902,7 +1024,7 @@ impl WorkspaceView {
         // out; the timer only acts if no newer edit superseded it.
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(AUTO_SAVE_IDLE).await;
-            this.update(cx, |this, cx| this.auto_save_if_due(version, cx))
+            this.update(cx, |this, cx| this.auto_save_if_due(ix, version, cx))
                 .ok();
         })
         .detach();
@@ -911,10 +1033,14 @@ impl WorkspaceView {
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(COMPILE_DEBOUNCE).await;
             this.update(cx, |this, cx| {
-                if this.changed_version == version {
-                    let text = this.editor_text(cx);
-                    this.outline_entries = crate::outline::outline(&text);
-                    if this.outline_open {
+                if this
+                    .documents
+                    .get(ix)
+                    .is_some_and(|doc| doc.changed_version == version)
+                {
+                    let text = this.documents[ix].editor_text(cx);
+                    this.documents[ix].outline_entries = crate::outline::outline(&text);
+                    if ix == this.active && this.outline_open {
                         cx.notify();
                     }
                 }
@@ -930,14 +1056,17 @@ impl WorkspaceView {
     /// documents have no destination and are never written. The write is
     /// deliberately silent: the input path already keeps the engine and the
     /// language server current, so no document reset or recompile follows.
-    fn auto_save_if_due(&mut self, version: u64, cx: &mut Context<Self>) {
-        if self.changed_version != version || !self.dirty || !self.settings.auto_save {
-            return;
-        }
-        let Some(path) = self.file_path.clone() else {
+    fn auto_save_if_due(&mut self, ix: usize, version: u64, cx: &mut Context<Self>) {
+        let Some(doc) = self.documents.get(ix) else {
             return;
         };
-        let text = self.editor_text(cx);
+        if doc.changed_version != version || !doc.dirty || !self.settings.auto_save {
+            return;
+        }
+        let Some(path) = doc.file_path.clone() else {
+            return;
+        };
+        let text = doc.editor_text(cx);
         let write_text = text.clone();
         let write_path = path.clone();
         let generation = self.document_generation;
@@ -947,16 +1076,18 @@ impl WorkspaceView {
             let result = task.await;
             this.update(cx, |this, cx| {
                 // A newer edit, document switch or Save As owns the state now.
-                if this.changed_version != version
-                    || this.document_generation != generation
-                    || this.file_path.as_deref() != Some(path.as_path())
-                {
+                let unchanged = this.documents.get(ix).is_some_and(|doc| {
+                    doc.changed_version == version
+                        && doc.file_path.as_deref() == Some(path.as_path())
+                });
+                if !unchanged || this.document_generation != generation {
                     return;
                 }
                 match result {
                     Ok(()) => {
-                        this.saved_digest = Some(digest(&text));
-                        this.dirty = false;
+                        let doc = &mut this.documents[ix];
+                        doc.saved_digest = Some(digest(&text));
+                        doc.dirty = false;
                         this.flash_auto_saved(cx);
                     }
                     Err(error) => {
@@ -989,13 +1120,14 @@ impl WorkspaceView {
     }
 
     fn apply_editor_diagnostics(&mut self, text: &str, cx: &mut Context<Self>) {
+        let doc = self.active_doc();
         let source = if self.lsp_bridge_ready {
-            self.lsp_diagnostics
+            doc.lsp_diagnostics
                 .iter()
                 .map(|d| (d.range, d.message.clone(), d.severity))
                 .collect::<Vec<_>>()
         } else {
-            self.engine_diagnostics
+            doc.engine_diagnostics
                 .iter()
                 // Byte ranges for diagnostics in other files are relative to
                 // those files and must not be painted onto the main editor.
@@ -1012,7 +1144,7 @@ impl WorkspaceView {
                 .collect()
         };
 
-        self.editor.update(cx, |ed, cx| {
+        self.active_doc().editor.update(cx, |ed, cx| {
             let rope = gpui_component::Rope::from(text);
             let Some(set) = ed.diagnostics_mut() else {
                 return;
@@ -1099,7 +1231,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let text = tw_symbols::unicode_form(entry);
-        self.editor.update(cx, |ed, cx| {
+        self.active_doc().editor.update(cx, |ed, cx| {
             ed.insert(text, window, cx);
         });
         self.usage.record_use(&entry.path);
@@ -1154,8 +1286,8 @@ impl WorkspaceView {
     /// from. Outline entries, diagnostics and preview clicks all come
     /// through here, so every jump leaves one back step behind.
     pub fn jump_to_byte(&mut self, byte: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let current = self.editor.read(cx).cursor_position();
-        self.cursor_history.record(current);
+        let current = self.active_doc().editor.read(cx).cursor_position();
+        self.active_doc_mut().cursor_history.record(current);
         let text = self.editor_text(cx);
         let Some(pos) = tw_text::byte_to_utf16_pos(&text, byte) else {
             return;
@@ -1178,7 +1310,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.editor.update(cx, |ed, cx| {
+        self.active_doc().editor.update(cx, |ed, cx| {
             ed.set_cursor_position(pos, window, cx);
         });
         cx.notify();
@@ -1189,8 +1321,8 @@ impl WorkspaceView {
         if self.modal_open() {
             return;
         }
-        let current = self.editor.read(cx).cursor_position();
-        let Some(pos) = self.cursor_history.back(current) else {
+        let current = self.active_doc().editor.read(cx).cursor_position();
+        let Some(pos) = self.active_doc_mut().cursor_history.back(current) else {
             return;
         };
         self.move_cursor_to(pos, window, cx);
@@ -1201,8 +1333,8 @@ impl WorkspaceView {
         if self.modal_open() {
             return;
         }
-        let current = self.editor.read(cx).cursor_position();
-        let Some(pos) = self.cursor_history.forward(current) else {
+        let current = self.active_doc().editor.read(cx).cursor_position();
+        let Some(pos) = self.active_doc_mut().cursor_history.forward(current) else {
             return;
         };
         self.move_cursor_to(pos, window, cx);
@@ -1266,6 +1398,7 @@ impl WorkspaceView {
         let workspace = cx.entity().downgrade();
         let text = self.editor_text(cx);
         let initial_text = self
+            .active_doc()
             .editor
             .read(cx)
             .selections()
@@ -1379,7 +1512,7 @@ impl WorkspaceView {
         if self.modal_open() {
             return;
         }
-        let Some(document) = self.file_path.clone() else {
+        let Some(document) = self.active_doc().file_path.clone() else {
             self.show_command_notice("请先保存文档后再插入图像", NoticeKind::Error, cx);
             return;
         };
@@ -1456,7 +1589,8 @@ impl WorkspaceView {
     }
 
     fn document_matches(&self, generation: u64, document: &Path) -> bool {
-        self.document_generation == generation && self.file_path.as_deref() == Some(document)
+        self.document_generation == generation
+            && self.active_doc().file_path.as_deref() == Some(document)
     }
 
     fn cancel_stale_image_insert(&mut self, cx: &mut Context<Self>) {
@@ -1509,13 +1643,17 @@ impl WorkspaceView {
         self.outline_open = !self.outline_open;
         if self.outline_open {
             let text = self.editor_text(cx);
-            self.outline_entries = crate::outline::outline(&text);
+            let entries = crate::outline::outline(&text);
+            self.active_doc_mut().outline_entries = entries;
         } else {
             self.focus_editor(window, cx);
         }
         cx.notify();
     }
 
+    /// Replace the content and path of the active document. Used by the
+    /// command line startup path and tests; interactive commands open a
+    /// separate tab instead.
     pub fn load_document(
         &mut self,
         text: String,
@@ -1525,35 +1663,41 @@ impl WorkspaceView {
     ) {
         self.document_generation = self.document_generation.wrapping_add(1);
         let root_dir = document_root(path.as_deref());
-        self.file_path = path;
-        let uri = document_uri(self.file_path.as_deref());
-        self.editor.update(cx, |ed, cx| {
-            ed.set_value(text.clone(), window, cx);
-        });
-        self.stats = DocumentBuffer::from_str(&text).stats();
-        self.saved_digest = Some(digest(&text));
-        self.dirty = false;
-        self.engine_diagnostics.clear();
-        self.lsp_diagnostics.clear();
-        self.last_output = None;
-        self.compiled_version = 0;
-        self.pages.clear();
-        self.page_sizes.clear();
+        {
+            let untitled = untitled_uri(self.untitled_count);
+            let doc = self.active_doc_mut();
+            doc.file_path = path;
+            if doc.file_path.is_none() {
+                doc.lsp_uri = untitled;
+            }
+            doc.editor.update(cx, |ed, cx| {
+                ed.set_value(text.clone(), window, cx);
+            });
+            doc.stats = DocumentBuffer::from_str(&text).stats();
+            doc.saved_digest = Some(digest(&text));
+            doc.dirty = false;
+            doc.engine_diagnostics.clear();
+            doc.lsp_diagnostics.clear();
+            doc.last_output = None;
+            doc.compiled_version = 0;
+            doc.pages.clear();
+            doc.page_sizes.clear();
+            // A fresh document invalidates both the outline and the places
+            // the cursor history points at.
+            doc.outline_entries = crate::outline::outline(&text);
+            doc.cursor_history = CursorHistory::default();
+            doc.compile_status = CompileStatus::Compiling;
+        }
         self.page_bounds.lock().unwrap().clear();
         // The follow state belongs to the old document; the viewport returns
         // to the top and the next caret move re-establishes the follow.
         self.preview_scroll
             .set_offset(gpui::point(px(0.0), px(0.0)));
         self.synced_cursor_byte = None;
-        self.compile_status = CompileStatus::Compiling;
         self.engine.set_root_dir(root_dir);
         self.submit_engine(text.clone());
-        self.reset_lsp_document(uri, &text, cx);
+        self.lsp_sync_document_uri(self.active, &text, cx);
         self.apply_editor_diagnostics(&text, cx);
-        // A fresh document invalidates both the outline and the places the
-        // cursor history points at.
-        self.outline_entries = crate::outline::outline(&text);
-        self.cursor_history = CursorHistory::default();
         self.focus_editor(window, cx);
         cx.notify();
     }
@@ -1587,7 +1731,7 @@ impl WorkspaceView {
     /// Reveal the current document in the platform file manager. Untitled
     /// documents have no file to reveal and do nothing.
     fn reveal_current_document(&self) {
-        let Some(path) = self.file_path.as_deref() else {
+        let Some(path) = self.active_doc().file_path.as_deref() else {
             return;
         };
         #[cfg(target_os = "macos")]
@@ -1616,29 +1760,32 @@ impl WorkspaceView {
         }
     }
 
-    fn write_to_path(
-        &mut self,
-        path: PathBuf,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
+    /// Write document `ix` to `path` and update its save state. A path
+    /// change (Save As, or the first save of an untitled document) moves the
+    /// engine root and the language-server entry for that document; the
+    /// compile pipeline is only re-kicked while the document is on screen.
+    fn save_document_to(&mut self, ix: usize, path: PathBuf, cx: &mut Context<Self>) -> bool {
         let path = absolute_path(path);
-        let text = self.editor_text(cx);
-        let path_changed = self.file_path.as_deref() != Some(path.as_path());
+        let text = self.documents[ix].editor_text(cx);
+        let path_changed = self.documents[ix].file_path.as_deref() != Some(path.as_path());
         match write_document_atomic(&path, &text) {
             Ok(()) => {
-                self.file_path = Some(path.clone());
-                self.saved_digest = Some(digest(&text));
-                self.dirty = false;
+                {
+                    let doc = &mut self.documents[ix];
+                    doc.file_path = Some(path.clone());
+                    doc.saved_digest = Some(digest(&text));
+                    doc.dirty = false;
+                }
                 self.record_recent_file(&path, cx);
                 if path_changed {
-                    let uri = document_uri(self.file_path.as_deref());
-                    self.engine
-                        .set_root_dir(document_root(self.file_path.as_deref()));
-                    self.submit_engine(text.clone());
-                    self.compile_status = CompileStatus::Compiling;
-                    self.reset_lsp_document(uri, &text, cx);
-                    self.apply_editor_diagnostics(&text, cx);
+                    self.documents[ix].compile_status = CompileStatus::Compiling;
+                    if ix == self.active {
+                        self.engine
+                            .set_root_dir(document_root(Some(path.as_path())));
+                        self.submit_engine(text.clone());
+                        self.apply_editor_diagnostics(&text, cx);
+                    }
+                    self.lsp_sync_document_uri(ix, &text, cx);
                 }
                 true
             }
@@ -1649,13 +1796,18 @@ impl WorkspaceView {
         }
     }
 
+    /// [`Self::save_document_to`] for the active document.
+    fn write_active_document_to(&mut self, path: PathBuf, cx: &mut Context<Self>) -> bool {
+        self.save_document_to(self.active, path, cx)
+    }
+
     pub fn handle_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.modal_open() {
             return;
         }
-        match self.file_path.clone() {
+        match self.active_doc().file_path.clone() {
             Some(path) => {
-                let _ = self.write_to_path(path, window, cx);
+                let _ = self.write_active_document_to(path, cx);
                 cx.notify();
             }
             None => self.handle_save_as(window, cx),
@@ -1721,7 +1873,7 @@ impl WorkspaceView {
         if self.modal_open() && !matches!(action, PendingFileAction::Quit) {
             return;
         }
-        if !self.dirty {
+        if !self.active_doc().dirty {
             self.perform_pending_file_action(action, window, cx);
             return;
         }
@@ -1759,8 +1911,8 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(path) = self.file_path.clone() {
-            if self.write_to_path(path, window, cx) {
+        if let Some(path) = self.active_doc().file_path.clone() {
+            if self.write_active_document_to(path, cx) {
                 self.perform_pending_file_action(action, window, cx);
             } else {
                 cx.notify();
@@ -1778,7 +1930,7 @@ impl WorkspaceView {
                 return;
             };
             this.update_in(cx, |this, window, cx| {
-                if this.write_to_path(path, window, cx) {
+                if this.write_active_document_to(path, cx) {
                     this.perform_pending_file_action(action, window, cx);
                 } else {
                     this.focus_editor(window, cx);
@@ -1870,7 +2022,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let document = self.file_path.clone();
+        let document = self.active_doc().file_path.clone();
         let engine = Arc::clone(&self.engine);
         self.submit_engine(self.editor_text(cx));
         let task = cx.background_spawn(async move {
@@ -1949,6 +2101,7 @@ impl WorkspaceView {
         }
         let text = self.editor_text(cx);
         let Some((range, _reversed)) = self
+            .active_doc()
             .editor
             .read(cx)
             .selections()
@@ -1958,7 +2111,7 @@ impl WorkspaceView {
             return;
         };
         let plan = transform(&text, range);
-        self.editor.update(cx, |editor, cx| {
+        self.active_doc().editor.update(cx, |editor, cx| {
             // Replace only the markers' span, so the viewport stays put and
             // the whole operation undoes as one step.
             editor.set_selections(vec![(plan.replaced, false)], cx);
@@ -2036,7 +2189,7 @@ impl WorkspaceView {
             self.open_path(path, window, cx);
         }
         if let Some(path) = self.pending_save_as.take() {
-            let _ = self.write_to_path(path, window, cx);
+            let _ = self.write_active_document_to(path, cx);
             cx.notify();
         }
         if let Some(bytes) = self.pending_pdf.take() {
@@ -2070,7 +2223,8 @@ impl WorkspaceView {
     /// document windows show "name — 已编辑" in the Window menu and
     /// Mission Control.
     fn sync_window_title(&mut self, window: &mut Window) {
-        let title = window_title(document_title(self.file_path.as_deref()), self.dirty);
+        let doc = self.active_doc();
+        let title = window_title(document_title(doc.file_path.as_deref()), doc.dirty);
         if title != self.window_title {
             self.window_title = title.clone();
             window.set_window_title(&title);
@@ -2119,7 +2273,12 @@ impl WorkspaceView {
 
     /// Apply a zoom step (or a reset) to the pane that owns zoom commands.
     fn zoom_focused(&mut self, delta: Option<f32>, window: &mut Window, cx: &mut Context<Self>) {
-        let editor_focused = self.editor.read(cx).focus_handle(cx).is_focused(window);
+        let editor_focused = self
+            .active_doc()
+            .editor
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
         let target = ZoomTarget::for_focus(editor_focused);
         self.adjust_zoom(target, delta.unwrap_or(0.0), cx);
     }
@@ -2132,7 +2291,11 @@ impl WorkspaceView {
     /// Whether the editor's built-in search panel is showing, exposed for
     /// UI verification of the find shortcut channel.
     pub fn editor_search_active(&self, cx: &App) -> bool {
-        self.editor.read(cx).search_session().is_active()
+        self.active_doc()
+            .editor
+            .read(cx)
+            .search_session()
+            .is_active()
     }
 
     /// Step or reset one pane's zoom. A `delta` of zero restores 100%.
@@ -2248,12 +2411,15 @@ impl WorkspaceView {
     }
 
     /// Toggle the line-number gutter on the live editor and persist it.
+    /// Every open tab follows so the switch stays visually consistent.
     pub(crate) fn toggle_line_numbers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.line_numbers = !self.settings.line_numbers;
         let shown = self.settings.line_numbers;
-        self.editor.update(cx, |editor, cx| {
-            editor.set_line_number(shown, window, cx);
-        });
+        for doc in &self.documents {
+            doc.editor.update(cx, |editor, cx| {
+                editor.set_line_number(shown, window, cx);
+            });
+        }
         self.save_settings();
         self.refresh_app_menus(cx);
         cx.notify();
@@ -2264,14 +2430,17 @@ impl WorkspaceView {
         self.settings.soft_wrap
     }
 
-    /// Toggle soft wrap on the live editor and persist it. The state setter
-    /// re-lays the text out and keeps the viewport sane across the change.
+    /// Toggle soft wrap on the live editors and persist it. The state
+    /// setter re-lays the text out and keeps the viewport sane across the
+    /// change; every open tab follows.
     pub(crate) fn toggle_soft_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.soft_wrap = !self.settings.soft_wrap;
         let wrap = self.settings.soft_wrap;
-        self.editor.update(cx, |editor, cx| {
-            editor.set_soft_wrap(wrap, window, cx);
-        });
+        for doc in &self.documents {
+            doc.editor.update(cx, |editor, cx| {
+                editor.set_soft_wrap(wrap, window, cx);
+            });
+        }
         self.save_settings();
         self.refresh_app_menus(cx);
         cx.notify();
@@ -2292,18 +2461,18 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// Whether the text differs from the last load or save, exposed for UI
-    /// verification.
+    /// Whether the active document's text differs from the last load or
+    /// save, exposed for UI verification.
     pub fn is_dirty(&self) -> bool {
-        self.dirty
+        self.active_doc().dirty
     }
 
-    /// Version of the newest compile output the engine delivered, exposed
-    /// for UI verification of the live-preview pause (edits made while the
-    /// preview is paused never advance it).
+    /// Version of the newest compile output the engine delivered for the
+    /// active document, exposed for UI verification of the live-preview
+    /// pause (edits made while the preview is paused never advance it).
     #[doc(hidden)]
     pub fn compiled_version(&self) -> u64 {
-        self.compiled_version
+        self.active_doc().compiled_version
     }
 
     /// Appearance preference shown in the view menu, exposed for UI
@@ -2329,7 +2498,7 @@ impl WorkspaceView {
     ) -> gpui::Stateful<gpui::Div> {
         let theme = cx.theme().clone();
         let editor_zoom = self.settings.editor_zoom;
-        let editor = Editor::new(&self.editor)
+        let editor = Editor::new(&self.active_doc().editor)
             .size_full()
             .text_size(theme.mono_font_size * editor_zoom);
         let symbols = self.render_symbols_panel(window, cx);
@@ -2380,7 +2549,7 @@ impl WorkspaceView {
         let theme = cx.theme().clone();
 
         let mut rows: Vec<AnyElement> = Vec::new();
-        if self.outline_entries.is_empty() {
+        if self.active_doc().outline_entries.is_empty() {
             rows.push(
                 v_flex()
                     .size_full()
@@ -2393,8 +2562,9 @@ impl WorkspaceView {
                     .into_any_element(),
             );
         } else {
+            let entries = self.active_doc().outline_entries.clone();
             rows.extend(
-                self.outline_entries
+                entries
                     .iter()
                     .enumerate()
                     .map(|(ix, entry)| self.outline_entry_row(ix, entry, cx)),
@@ -2544,11 +2714,12 @@ impl WorkspaceView {
     }
 
     pub(crate) fn effective_diagnostics(&self, cx: &App) -> Vec<DiagEntry> {
+        let doc = self.active_doc();
         if self.lsp_bridge_ready {
-            self.lsp_diagnostics.clone()
+            doc.lsp_diagnostics.clone()
         } else {
-            let text = self.editor_text(cx);
-            self.engine_diagnostics
+            let text = doc.editor_text(cx);
+            doc.engine_diagnostics
                 .iter()
                 .filter_map(|d| {
                     let (range, line_label) = if d.file.is_some() {
@@ -2780,7 +2951,7 @@ impl Render for WorkspaceView {
                     return;
                 }
                 this.submit_engine(this.editor_text(cx));
-                this.compile_status = CompileStatus::Compiling;
+                this.active_doc_mut().compile_status = CompileStatus::Compiling;
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ZoomIn, window, cx| {
