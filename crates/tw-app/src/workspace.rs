@@ -1082,10 +1082,11 @@ impl WorkspaceView {
                     }
                 },
             )
-            .with_on_cancel(move |_, cx| {
+            .with_on_cancel(move |window, cx| {
                 if let Some(workspace) = ws_cancel.upgrade() {
                     workspace.update(cx, |this, cx| {
                         this.goto_dialog = None;
+                        this.focus_editor(window, cx);
                         cx.notify();
                     });
                 }
@@ -1125,10 +1126,11 @@ impl WorkspaceView {
                     }
                 },
             )
-            .with_on_cancel(move |_, cx| {
+            .with_on_cancel(move |window, cx| {
                 if let Some(workspace) = ws_cancel.upgrade() {
                     workspace.update(cx, |this, cx| {
                         this.link_dialog = None;
+                        this.focus_editor(window, cx);
                         cx.notify();
                     });
                 }
@@ -1186,10 +1188,11 @@ impl WorkspaceView {
                     }
                 },
             )
-            .with_on_cancel(move |_, cx| {
+            .with_on_cancel(move |window, cx| {
                 if let Some(workspace) = ws_cancel.upgrade() {
                     workspace.update(cx, |this, cx| {
                         this.table_dialog = None;
+                        this.focus_editor(window, cx);
                         cx.notify();
                     });
                 }
@@ -2220,10 +2223,11 @@ fn build_template_picker(
                 });
             }
         })
-        .with_on_cancel(move |_, cx| {
+        .with_on_cancel(move |window, cx| {
             if let Some(workspace) = ws_cancel.upgrade() {
                 workspace.update(cx, |this, cx| {
                     this.template_picker = None;
+                    this.focus_editor(window, cx);
                     cx.notify();
                 });
             }
@@ -2321,10 +2325,11 @@ fn build_color_palette(
                 }
             },
         )
-        .with_on_cancel(move |_, cx| {
+        .with_on_cancel(move |window, cx| {
             if let Some(workspace) = ws_cancel.upgrade() {
                 workspace.update(cx, |this, cx| {
                     this.color_palette = None;
+                    this.focus_editor(window, cx);
                     cx.notify();
                 });
             }

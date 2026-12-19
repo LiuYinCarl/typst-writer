@@ -605,6 +605,67 @@ fn editor_focused(view: &gpui::Entity<WorkspaceView>, vcx: &mut gpui::VisualTest
     })
 }
 
+fn assert_escape_closes_and_refocuses_editor(
+    view: &gpui::Entity<WorkspaceView>,
+    vcx: &mut gpui::VisualTestContext,
+    action: impl gpui::Action,
+    overlay_selector: &'static str,
+) {
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| view.focus_editor(window, cx));
+    });
+    assert!(editor_focused(view, vcx));
+    vcx.dispatch_action(action);
+    let _ = draw(vcx);
+    assert!(vcx.debug_bounds(overlay_selector).is_some());
+    assert!(!editor_focused(view, vcx));
+
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    assert!(
+        vcx.debug_bounds(overlay_selector).is_none(),
+        "{overlay_selector} should close on escape"
+    );
+    assert!(
+        editor_focused(view, vcx),
+        "closing {overlay_selector} must restore editor focus"
+    );
+}
+
+#[gpui::test]
+fn closing_every_modal_restores_editor_focus(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    let _ = draw(vcx);
+
+    assert_escape_closes_and_refocuses_editor(&view, vcx, tw_app::GotoLine, "goto-line-overlay");
+    assert_escape_closes_and_refocuses_editor(
+        &view,
+        vcx,
+        tw_app::InsertLink,
+        "link-dialog-overlay",
+    );
+    assert_escape_closes_and_refocuses_editor(
+        &view,
+        vcx,
+        tw_app::InsertTable,
+        "table-dialog-overlay",
+    );
+    assert_escape_closes_and_refocuses_editor(
+        &view,
+        vcx,
+        tw_app::TextColor,
+        "color-palette-overlay",
+    );
+    assert_escape_closes_and_refocuses_editor(
+        &view,
+        vcx,
+        tw_app::NewFromTemplate,
+        "template-picker-overlay",
+    );
+}
+
 #[gpui::test]
 fn find_and_replace_commands_open_the_builtin_search(cx: &mut TestAppContext) {
     use tw_app::{Find, Replace};
