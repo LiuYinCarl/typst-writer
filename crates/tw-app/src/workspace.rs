@@ -11,8 +11,11 @@
 //! commands operate on the focused pane's document; preview and diagnostics
 //! follow the compile entry, which a pin can point away from the active tab.
 //!
-//! The pure text transforms these handlers apply live in `format.rs`,
-//! `insert.rs` and `outline.rs`, which deliberately touch no GPUI types.
+//! The pure text transforms these handlers apply live in the `tw-markup`
+//! crate (`format`, `insert`, `outline`), which deliberately touches no GPUI
+//! types. The group handlers — tabs, save, pins, split, the language-server
+//! link, view switches — live in the `workspace/` submodules through the
+//! same `impl WorkspaceView` pattern.
 
 use std::collections::HashMap;
 use std::fs::OpenOptions;
