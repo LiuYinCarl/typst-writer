@@ -16,7 +16,9 @@ use gpui_component::{ActiveTheme, Selectable, Sizable, TitleBar, h_flex};
 use crate::assets::Lucide;
 use crate::controls::SMALL_TEXT;
 use crate::workspace::WorkspaceView;
-use crate::{BlockMath, ExportPdf, ToggleDiagnostics, TogglePreviewSide, ToggleSymbols};
+use crate::{
+    BlockMath, ExportPdf, ToggleDiagnostics, TogglePreviewSide, ToggleSymbols, ToggleTree,
+};
 
 /// Height of the unified title bar.
 pub const TITLE_BAR_HEIGHT: f32 = 38.0;
@@ -128,6 +130,16 @@ impl WorkspaceView {
                     Some(self.settings.symbols_visible),
                 )
                 .on_click(cx.listener(|this, _, window, cx| this.toggle_symbols(window, cx))),
+            )
+            .child(
+                Self::toolbar_button(
+                    "btn-tree",
+                    Lucide::FolderTree,
+                    "目录树",
+                    &ToggleTree,
+                    Some(self.settings.tree_visible),
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_tree(window, cx))),
             )
             .child(
                 Self::toolbar_button(

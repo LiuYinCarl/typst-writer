@@ -48,6 +48,8 @@ pub struct Settings {
     pub editor_zoom: f32,
     /// Whether the symbol drawer is open over the source editor.
     pub symbols_visible: bool,
+    /// Whether the directory tree sidebar is open over the source editor.
+    pub tree_visible: bool,
     /// Appearance selected in the view menu.
     pub theme_mode: ThemeModeSetting,
     /// Whether every edit recompiles the preview. Off shows a paused note in
@@ -80,6 +82,7 @@ impl Default for Settings {
             zoom: 1.0,
             editor_zoom: 1.0,
             symbols_visible: false,
+            tree_visible: false,
             theme_mode: ThemeModeSetting::System,
             live_preview: true,
             scroll_sync: true,
@@ -202,6 +205,7 @@ mod tests {
         assert_eq!(s.zoom, 1.0);
         assert_eq!(s.editor_zoom, 1.0);
         assert!(!s.symbols_visible);
+        assert!(!s.tree_visible);
         assert_eq!(s.theme_mode, ThemeModeSetting::System);
         assert!(s.live_preview);
         assert!(s.scroll_sync);
@@ -221,6 +225,7 @@ mod tests {
             zoom: 1.5,
             editor_zoom: 1.2,
             symbols_visible: true,
+            tree_visible: true,
             theme_mode: ThemeModeSetting::Dark,
             live_preview: false,
             scroll_sync: false,
@@ -302,6 +307,8 @@ mod tests {
         assert_eq!(loaded.zoom, 1.5);
         assert_eq!(loaded.editor_zoom, 1.0);
         assert!(!loaded.symbols_visible);
+        // The directory tree switch written before it existed loads closed.
+        assert!(!loaded.tree_visible);
         // Files written before the field existed follow the system.
         assert_eq!(loaded.theme_mode, ThemeModeSetting::System);
         // View and auto-save switches written before they existed come back
