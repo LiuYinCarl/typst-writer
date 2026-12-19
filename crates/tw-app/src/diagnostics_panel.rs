@@ -121,19 +121,17 @@ impl WorkspaceView {
                                 this.open_path(file.clone(), window, cx);
                                 this.set_focused_pane(PaneFocus::Primary, window, cx);
                                 let text = this.editor_text(cx);
-                                if let Some(byte) = tw_text::utf16_pos_to_byte(
-                                    &text,
-                                    Utf16Pos { line, character },
-                                ) {
+                                if let Some(byte) =
+                                    tw_text::utf16_pos_to_byte(&text, Utf16Pos { line, character })
+                                {
                                     this.jump_to_byte(byte, window, cx);
                                 }
                             }
                             None => {
                                 let text = this.editor_text(cx);
-                                if let Some(byte) = tw_text::utf16_pos_to_byte(
-                                    &text,
-                                    Utf16Pos { line, character },
-                                ) {
+                                if let Some(byte) =
+                                    tw_text::utf16_pos_to_byte(&text, Utf16Pos { line, character })
+                                {
                                     this.jump_to_byte(byte, window, cx);
                                 }
                             }

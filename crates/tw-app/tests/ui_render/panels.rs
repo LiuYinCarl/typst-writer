@@ -777,7 +777,9 @@ fn clicking_a_cross_file_diagnostic_opens_that_file_at_the_position(cx: &mut Tes
     vcx.simulate_click(diag_toggle.center(), Modifiers::none());
     wait_for_bounds(vcx, "diag-0");
 
-    let row = vcx.debug_bounds("diag-0").expect("cross-file diagnostic row");
+    let row = vcx
+        .debug_bounds("diag-0")
+        .expect("cross-file diagnostic row");
     vcx.simulate_click(row.center(), Modifiers::none());
     vcx.run_until_parked();
 

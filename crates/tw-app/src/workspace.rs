@@ -3067,8 +3067,7 @@ fn cross_file_engine_entries(
         .iter()
         .filter_map(|d| {
             let file = d.file.as_ref()?;
-            let (range, line_label) =
-                other_file_target(file, d.range.clone(), other_file_text)?;
+            let (range, line_label) = other_file_target(file, d.range.clone(), other_file_text)?;
             Some(DiagEntry {
                 severity: match d.severity {
                     Severity::Error => 1,
