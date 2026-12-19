@@ -747,3 +747,55 @@ fn pin_tree_root_command_roots_the_tree_at_the_chosen_folder(cx: &mut TestAppCon
         "the tree falls back to the active document's folder: {shown:?}"
     );
 }
+
+/// A diagnostic that belongs to another file is actionable: clicking its
+/// row opens that file in its own tab and parks the caret on the reported
+/// position — the multi-file workflow's issue navigator.
+#[gpui::test]
+fn clicking_a_cross_file_diagnostic_opens_that_file_at_the_position(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    // main.typ is clean; the error lives in the included chapter, so the
+    // engine reports it as another file's diagnostic.
+    let main = dir.path().join("main.typ");
+    let chapter = dir.path().join("chapter.typ");
+    std::fs::write(
+        &main,
+        "#set page(width: 400pt, height: 300pt, margin: 10pt)\n#include \"chapter.typ\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &chapter,
+        "#set page(width: 400pt, height: 300pt, margin: 10pt)\n第一章\n\n#no-such-variable\n",
+    )
+    .unwrap();
+
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    open_recent(vcx, main.clone());
+    wait_for_bounds(vcx, "btn-diag");
+    let diag_toggle = vcx.debug_bounds("btn-diag").unwrap();
+    vcx.simulate_click(diag_toggle.center(), Modifiers::none());
+    wait_for_bounds(vcx, "diag-0");
+
+    let row = vcx.debug_bounds("diag-0").expect("cross-file diagnostic row");
+    vcx.simulate_click(row.center(), Modifiers::none());
+    vcx.run_until_parked();
+
+    // The chapter opened as its own active tab, and the caret parked on
+    // the reported position instead of the document start.
+    let text = vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)));
+    assert!(
+        text.contains("#no-such-variable"),
+        "clicking the row must open the chapter: {text}"
+    );
+    let cursor = editor_cursor_byte(&view, vcx);
+    assert!(
+        cursor > 0,
+        "the caret must land on the reported position, got byte {cursor}"
+    );
+    // main.typ keeps its own tab alongside the startup untitled document.
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.document_count_for_testing())),
+        3
+    );
+}

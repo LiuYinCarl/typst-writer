@@ -2704,10 +2704,20 @@ impl WorkspaceView {
         if let Some(ix) = self.pinned_doc_index() {
             let doc = &self.documents[ix];
             if self.lsp_bridge_ready {
-                return doc.lsp_diagnostics.clone();
+                // The language server reports the entry file only; the
+                // engine's other-file diagnostics are appended so imported
+                // files stay actionable.
+                let mut entries = doc.lsp_diagnostics.clone();
+                entries.extend(cross_file_engine_entries(
+                    &doc.engine_diagnostics,
+                    &|path| self.other_file_text(path, cx),
+                ));
+                return entries;
             }
             let text = doc.editor_text(cx);
-            return convert_engine_diagnostics(&doc.engine_diagnostics, &text);
+            return convert_engine_diagnostics(&doc.engine_diagnostics, &text, &|path| {
+                self.other_file_text(path, cx)
+            });
         }
         if self.pinned_entry.is_some() {
             // The pinned file compiles from disk; its text is re-read here
@@ -2718,15 +2728,35 @@ impl WorkspaceView {
                 .as_deref()
                 .and_then(|path| std::fs::read_to_string(path).ok())
                 .unwrap_or_default();
-            return convert_engine_diagnostics(&self.pinned_engine_diagnostics, &text);
+            return convert_engine_diagnostics(&self.pinned_engine_diagnostics, &text, &|path| {
+                self.other_file_text(path, cx)
+            });
         }
         let doc = self.focus_doc();
         if self.lsp_bridge_ready {
-            doc.lsp_diagnostics.clone()
+            let mut entries = doc.lsp_diagnostics.clone();
+            entries.extend(cross_file_engine_entries(
+                &doc.engine_diagnostics,
+                &|path| self.other_file_text(path, cx),
+            ));
+            entries
         } else {
             let text = doc.editor_text(cx);
-            convert_engine_diagnostics(&doc.engine_diagnostics, &text)
+            convert_engine_diagnostics(&doc.engine_diagnostics, &text, &|path| {
+                self.other_file_text(path, cx)
+            })
         }
+    }
+
+    /// Content of `path`: the live buffer when the file is open in a tab,
+    /// its disk content otherwise. Used to convert another file's
+    /// diagnostics against that file's own text.
+    fn other_file_text(&self, path: &Path, cx: &App) -> Option<String> {
+        self.documents
+            .iter()
+            .find(|doc| doc.file_path.as_deref() == Some(path))
+            .map(|doc| doc.editor_text(cx))
+            .or_else(|| std::fs::read_to_string(path).ok())
     }
 }
 
@@ -2973,35 +3003,72 @@ fn add_engine_counts(counts: &mut DiagnosticCounts, diagnostics: &[tw_typst_engi
     }
 }
 
-/// Convert the entry's engine diagnostics into panel rows against `text`.
-/// Byte ranges for diagnostics in other files cannot be converted with this
-/// text; those rows stay informative and display the originating path.
+/// Convert the entry's engine diagnostics into panel rows against `text`
+/// (the entry file's own content). Diagnostics that belong to another file
+/// are converted against that file's content via `other_file_text` — the
+/// open tab's live buffer when the file is open, its disk content
+/// otherwise — so their rows carry a real position and the panel can jump
+/// into them. When the other file's content is unavailable (unreadable or
+/// binary), the row degrades to informative: it shows the originating path
+/// without a position.
 fn convert_engine_diagnostics(
     diagnostics: &[tw_typst_engine::Diagnostic],
     text: &str,
+    other_file_text: &dyn Fn(&std::path::Path) -> Option<String>,
+) -> Vec<DiagEntry> {
+    let mut entries = Vec::new();
+    for d in diagnostics {
+        let (range, line_label) = if let Some(file) = &d.file {
+            match other_file_target(file, d.range.clone(), other_file_text) {
+                Some((range, line_label)) => (range, line_label),
+                // The other file's content is unavailable: keep the row as
+                // an informative pointer to the file (opening it still
+                // works; the position degrades to the file start).
+                None => (
+                    lsp_types::Range {
+                        start: lsp_types::Position::default(),
+                        end: lsp_types::Position::default(),
+                    },
+                    String::new(),
+                ),
+            }
+        } else {
+            let Some(byte_range) = d.range.clone() else {
+                continue;
+            };
+            let Some(range) = bridge::byte_range_to_lsp_range(text, byte_range) else {
+                continue;
+            };
+            (range, (range.start.line + 1).to_string())
+        };
+        entries.push(DiagEntry {
+            severity: match d.severity {
+                Severity::Error => 1,
+                Severity::Warning => 2,
+            },
+            message: d.message.clone(),
+            range,
+            line_label,
+            file: d.file.clone(),
+        });
+    }
+    entries
+}
+
+/// The panel rows for engine diagnostics that belong to files other than
+/// the entry itself. The language server reports the entry file only, so
+/// these rows are appended to its diagnostics — by construction the two
+/// sources never describe the same file twice.
+fn cross_file_engine_entries(
+    diagnostics: &[tw_typst_engine::Diagnostic],
+    other_file_text: &dyn Fn(&std::path::Path) -> Option<String>,
 ) -> Vec<DiagEntry> {
     diagnostics
         .iter()
         .filter_map(|d| {
-            let (range, line_label) = if d.file.is_some() {
-                (
-                    lsp_types::Range {
-                        start: lsp_types::Position {
-                            line: 0,
-                            character: 0,
-                        },
-                        end: lsp_types::Position {
-                            line: 0,
-                            character: 0,
-                        },
-                    },
-                    String::new(),
-                )
-            } else {
-                let byte_range = d.range.clone()?;
-                let range = bridge::byte_range_to_lsp_range(text, byte_range)?;
-                (range, (range.start.line + 1).to_string())
-            };
+            let file = d.file.as_ref()?;
+            let (range, line_label) =
+                other_file_target(file, d.range.clone(), other_file_text)?;
             Some(DiagEntry {
                 severity: match d.severity {
                     Severity::Error => 1,
@@ -3010,10 +3077,23 @@ fn convert_engine_diagnostics(
                 message: d.message.clone(),
                 range,
                 line_label,
-                file: d.file.clone(),
+                file: Some(file.clone()),
             })
         })
         .collect()
+}
+
+/// Convert a byte range in `file` to an LSP range against that file's
+/// content, plus the one-based line label for the row.
+fn other_file_target(
+    file: &std::path::Path,
+    byte_range: Option<std::ops::Range<usize>>,
+    other_file_text: &dyn Fn(&std::path::Path) -> Option<String>,
+) -> Option<(lsp_types::Range, String)> {
+    let target = other_file_text(file)?;
+    let byte_range = byte_range?;
+    let range = bridge::byte_range_to_lsp_range(&target, byte_range)?;
+    Some((range, (range.start.line + 1).to_string()))
 }
 
 #[cfg(test)]

@@ -14,6 +14,8 @@ use gpui_component::{ActiveTheme, Sizable, h_flex, v_flex};
 use lsp_types::Range;
 use tw_text::Utf16Pos;
 
+use crate::workspace::PaneFocus;
+
 use crate::ToggleDiagnostics;
 use crate::assets::Lucide;
 use crate::controls::SMALL_TEXT;
@@ -30,9 +32,9 @@ pub struct DiagEntry {
     pub message: String,
     pub range: Range,
     pub line_label: String,
-    /// Set for diagnostics that belong to another source file (for example a
-    /// failed `#include`). Those rows are informative only because the editor
-    /// currently edits a single main file.
+    /// Set for diagnostics that belong to another source file (for example
+    /// a failed `#include`); the row opens that file and jumps to the
+    /// position. `range` is expressed against that file's content.
     pub file: Option<PathBuf>,
 }
 
@@ -89,7 +91,6 @@ impl WorkspaceView {
             .enumerate()
             .map(|(index, entry)| {
                 let (icon, color) = severity_icon(entry, &theme);
-                let external = entry.file.is_some();
                 let location = entry.location();
                 let line = entry.range.start.line;
                 let character = entry.range.start.character;
@@ -109,21 +110,32 @@ impl WorkspaceView {
                     .px_3()
                     .py_1()
                     .min_h(px(24.0))
-                    .when(!external, |row| {
-                        row.cursor_pointer()
-                            .hover(|style| style.bg(theme.list_hover))
-                    })
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.list_hover))
                     .on_mouse_down(MouseButton::Left, {
                         let file = entry.file.clone();
-                        cx.listener(move |this, _, window, cx| {
-                            if file.is_some() {
-                                return;
+                        cx.listener(move |this, _, window, cx| match &file {
+                            // Another file's diagnostic: open it (reusing
+                            // its tab when one exists) and jump inside it.
+                            Some(file) => {
+                                this.open_path(file.clone(), window, cx);
+                                this.set_focused_pane(PaneFocus::Primary, window, cx);
+                                let text = this.editor_text(cx);
+                                if let Some(byte) = tw_text::utf16_pos_to_byte(
+                                    &text,
+                                    Utf16Pos { line, character },
+                                ) {
+                                    this.jump_to_byte(byte, window, cx);
+                                }
                             }
-                            let text = this.editor_text(cx);
-                            if let Some(byte) =
-                                tw_text::utf16_pos_to_byte(&text, Utf16Pos { line, character })
-                            {
-                                this.jump_to_byte(byte, window, cx);
+                            None => {
+                                let text = this.editor_text(cx);
+                                if let Some(byte) = tw_text::utf16_pos_to_byte(
+                                    &text,
+                                    Utf16Pos { line, character },
+                                ) {
+                                    this.jump_to_byte(byte, window, cx);
+                                }
                             }
                         })
                     })
