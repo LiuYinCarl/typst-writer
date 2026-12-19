@@ -67,6 +67,8 @@ use crate::{
     ZoomReset,
 };
 
+mod pins;
+
 /// Document shown for a new/empty workspace.
 pub const DEFAULT_DOC: &str = r#"#set page(width: 600pt, height: 848.5pt, margin: 2cm)
 = 你好，typst-writer
@@ -805,15 +807,6 @@ impl WorkspaceView {
         }
     }
 
-    /// Index of the open tab showing the pinned file, if the pinned file is
-    /// open at all.
-    pub(crate) fn pinned_doc_index(&self) -> Option<usize> {
-        let pinned = self.pinned_entry.as_deref()?;
-        self.documents
-            .iter()
-            .position(|doc| doc.file_path.as_deref() == Some(pinned))
-    }
-
     /// Whether the preview entry coincides with the focused group's
     /// document. Only then do the editor caret and the compiled output
     /// share one byte space, so the cursor-follow, the reverse scroll sync
@@ -868,58 +861,6 @@ impl WorkspaceView {
             None if self.pinned_entry.is_some() => &self.pinned_engine_diagnostics,
             None => &self.focus_doc().engine_diagnostics,
         }
-    }
-
-    /// The「设为预览入口」command: pin the active document as the preview
-    /// compile entry. Untitled documents have no path to pin and report a
-    /// hint instead. Pinning compiles the pinned file right away, so the
-    /// preview switches to it even while live preview is paused.
-    fn pin_preview_entry(&mut self, cx: &mut Context<Self>) {
-        if self.modal_open() {
-            return;
-        }
-        let Some(path) = self.focus_doc().file_path.clone() else {
-            self.show_command_notice(
-                "未存储的文档无法设为预览入口，请先存储",
-                NoticeKind::Error,
-                cx,
-            );
-            return;
-        };
-        if self.pinned_entry.as_deref() == Some(path.as_path()) {
-            return;
-        }
-        self.pinned_entry = Some(path);
-        self.clear_pinned_slots();
-        self.reset_preview_follow();
-        self.submit_entry(cx);
-        cx.notify();
-    }
-
-    /// The「取消固定预览入口」command: back to the active document as the
-    /// entry, recompiling it immediately.
-    fn unpin_preview_entry(&mut self, cx: &mut Context<Self>) {
-        if self.modal_open() {
-            return;
-        }
-        if self.pinned_entry.take().is_none() {
-            return;
-        }
-        self.clear_pinned_slots();
-        self.reset_preview_follow();
-        self.focus_doc_mut().compile_status = CompileStatus::Compiling;
-        self.submit_entry(cx);
-        cx.notify();
-    }
-
-    /// Reset the workspace-level slots of a closed pinned entry. Stale
-    /// output must never survive a pin change.
-    fn clear_pinned_slots(&mut self) {
-        self.pinned_pages.clear();
-        self.pinned_page_sizes.clear();
-        self.pinned_last_output = None;
-        self.pinned_status = CompileStatus::Compiling;
-        self.pinned_engine_diagnostics.clear();
     }
 
     /// Reset the preview follow state for a newly targeted compile entry:
