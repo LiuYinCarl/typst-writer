@@ -9,7 +9,9 @@
 
 use std::time::{Duration, Instant};
 
-use gpui::{Focusable as _, Modifiers, MouseButton, TestAppContext, point, px, size};
+use gpui::{
+    AppContext as _, Focusable as _, Modifiers, MouseButton, TestAppContext, point, px, size,
+};
 use tw_app::workspace::WorkspaceView;
 
 /// Settings and symbol-usage storage: `None` keeps the tests from reading or
@@ -38,6 +40,28 @@ fn setup(cx: &mut TestAppContext) -> (gpui::Entity<WorkspaceView>, &mut gpui::Vi
     // The real app focuses the document right after opening the window
     // (`run`); window commands need a focused element inside the workspace
     // subtree to dispatch, so the tests start from the same state.
+    vcx.update(|window, cx| view.update(cx, |view, cx| view.focus_editor(window, cx)));
+    (view, vcx)
+}
+
+fn setup_with_root(
+    cx: &mut TestAppContext,
+) -> (gpui::Entity<WorkspaceView>, &mut gpui::VisualTestContext) {
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        tw_app::register_typst_language(cx);
+        cx.bind_keys(tw_app::key_bindings());
+        cx.set_reduce_motion(true);
+    });
+    let workspace = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot = workspace.clone();
+    let (_root, vcx) = cx.add_window_view(|window, cx| {
+        let workspace = cx.new(|cx| WorkspaceView::with_storage(window, cx, None, None, None));
+        *slot.borrow_mut() = Some(workspace.clone());
+        gpui_component::Root::new(workspace, window, cx)
+    });
+    let view = workspace.borrow_mut().take().expect("workspace entity");
     vcx.update(|window, cx| view.update(cx, |view, cx| view.focus_editor(window, cx)));
     (view, vcx)
 }
@@ -1649,6 +1673,64 @@ fn png_export_writes_valid_files() {
     {
         std::fs::write(out, bytes).unwrap();
     }
+}
+
+#[gpui::test]
+fn png_export_compiles_the_current_editor_when_live_preview_is_paused(cx: &mut TestAppContext) {
+    use std::time::Duration;
+
+    use tw_typst_engine::{Engine, EngineConfig};
+
+    const SOURCE: &str = "#set page(width: 100pt, height: 60pt)\nNew page";
+
+    let dir = tempfile::tempdir().unwrap();
+    let (view, vcx) = setup_with_root(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    wait_for_bounds(vcx, "page-0");
+
+    vcx.dispatch_action(tw_app::ToggleLivePreview);
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.editor_entity().update(cx, |editor, cx| {
+                editor.set_value(SOURCE.to_string(), window, cx)
+            });
+        });
+    });
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.export_png_to_directory_for_testing(dir.path().to_path_buf(), window, cx);
+        });
+    });
+
+    let exported = dir.path().join("未命名-1.png");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !exported.is_file() {
+        vcx.run_until_parked();
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for PNG export"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    engine.submit(SOURCE.to_string());
+    let expected = engine
+        .compile_blocking(Duration::from_secs(30))
+        .expect("expected compile");
+    assert!(
+        !expected
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.severity == tw_typst_engine::Severity::Error)
+    );
+    let expected_bytes = tw_app::export::png_bytes(&expected.pages[0]).unwrap();
+    assert_eq!(
+        std::fs::read(&exported).unwrap(),
+        expected_bytes,
+        "PNG export must render the current editor text, not the paused preview"
+    );
 }
 
 // ---------------------------------------------------------------------------

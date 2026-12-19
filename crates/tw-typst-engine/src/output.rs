@@ -68,6 +68,8 @@ pub enum EngineEvent {
 pub struct CompileOutput {
     /// Monotonically increasing compile counter of the engine.
     pub version: u64,
+    /// Submission token of the source that produced this output.
+    pub submission: u64,
     /// Pages rendered with the configured `pixel_per_pt`.
     pub pages: Vec<PageImage>,
     /// Errors and warnings from this compilation.
@@ -85,6 +87,7 @@ impl std::fmt::Debug for CompileOutput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CompileOutput")
             .field("version", &self.version)
+            .field("submission", &self.submission)
             .field("pages", &self.pages.len())
             .field("diagnostics", &self.diagnostics)
             .field("compile_ms", &self.compile_ms)

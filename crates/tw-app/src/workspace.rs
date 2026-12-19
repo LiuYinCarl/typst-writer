@@ -304,6 +304,7 @@ pub struct WorkspaceView {
     window_title: String,
     changed_version: u64,
     compiled_version: u64,
+    latest_submission: u64,
     pending_open: Option<PathBuf>,
     pending_save_as: Option<PathBuf>,
     pending_pdf: Option<Vec<u8>>,
@@ -355,7 +356,7 @@ impl WorkspaceView {
         let cursor_status = cx.new(|cx| CursorStatus::new(editor.clone(), cx));
 
         let engine = Arc::new(Engine::new(Default::default()).expect("engine init"));
-        engine.submit(DEFAULT_DOC.to_string());
+        let default_submission = engine.submit(DEFAULT_DOC.to_string());
 
         cx.subscribe(&editor, move |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -419,6 +420,7 @@ impl WorkspaceView {
             window_title: String::new(),
             changed_version: 1,
             compiled_version: 0,
+            latest_submission: default_submission,
             pending_open: None,
             pending_save_as: None,
             pending_pdf: None,
@@ -448,7 +450,7 @@ impl WorkspaceView {
                     });
                     this.stats = DocumentBuffer::from_str(&text).stats();
                     this.saved_digest = Some(digest(&text));
-                    this.engine.submit(text);
+                    this.submit_engine(text);
                 }
                 Err(e) => {
                     this.compile_status =
@@ -548,6 +550,7 @@ impl WorkspaceView {
                     .map(|p| (p.width_pt, p.height_pt))
                     .collect::<Vec<_>>();
                 let version = output.version;
+                let submission = output.submission;
                 let diagnostics = output.diagnostics.clone();
                 let status = if output
                     .diagnostics
@@ -567,6 +570,11 @@ impl WorkspaceView {
                 };
                 let output = Arc::clone(&output);
                 this.update(cx, |this, cx| {
+                    // An in-flight compile from a previous document or an
+                    // older edit must not overwrite the newer state.
+                    if submission < this.latest_submission {
+                        return;
+                    }
                     this.compiled_version = version;
                     this.pages = pages;
                     this.page_sizes = sizes;
@@ -738,6 +746,12 @@ impl WorkspaceView {
         self.editor.read(cx).value().to_string()
     }
 
+    fn submit_engine(&mut self, text: String) -> u64 {
+        let submission = self.engine.submit(text);
+        self.latest_submission = submission;
+        submission
+    }
+
     /// Error and warning counts for whichever diagnostics source is live.
     pub(crate) fn diagnostic_counts(&self) -> DiagnosticCounts {
         let mut counts = DiagnosticCounts::default();
@@ -766,7 +780,7 @@ impl WorkspaceView {
         // Live preview off pauses the compile pipeline; the language server
         // still receives every change, so diagnostics keep flowing.
         if self.settings.live_preview {
-            self.engine.submit(text.clone());
+            self.submit_engine(text.clone());
         }
         if let Some(lsp) = self.lsp.as_ref() {
             lsp.client.did_change(&lsp.uri, version as i32, &text);
@@ -1294,7 +1308,7 @@ impl WorkspaceView {
         self.synced_cursor_byte = None;
         self.compile_status = CompileStatus::Compiling;
         self.engine.set_root_dir(root_dir);
-        self.engine.submit(text.clone());
+        self.submit_engine(text.clone());
         self.reset_lsp_document(uri, &text, cx);
         self.apply_editor_diagnostics(&text, cx);
         // A fresh document invalidates both the outline and the places the
@@ -1374,7 +1388,7 @@ impl WorkspaceView {
                     let uri = document_uri(self.file_path.as_deref());
                     self.engine
                         .set_root_dir(document_root(self.file_path.as_deref()));
-                    self.engine.submit(text.clone());
+                    self.submit_engine(text.clone());
                     self.compile_status = CompileStatus::Compiling;
                     self.reset_lsp_document(uri, &text, cx);
                     self.apply_editor_diagnostics(&text, cx);
@@ -1436,6 +1450,9 @@ impl WorkspaceView {
     }
 
     pub fn handle_export_pdf(&mut self, cx: &mut Context<Self>) {
+        // Export must reflect the live editor even when automatic preview
+        // compilation is paused.
+        self.submit_engine(self.editor_text(cx));
         let engine = Arc::clone(&self.engine);
         let task = cx.background_spawn(async move { engine.export_pdf(Duration::from_secs(10)) });
         cx.spawn(async move |this, cx| {
@@ -1461,24 +1478,9 @@ impl WorkspaceView {
     }
 
     /// Export every compiled page as a PNG file into a user-chosen folder.
-    /// Aborts when the latest compilation is missing or carries errors, so
-    /// exports always mirror what the preview shows.
+    /// Compiles the editor snapshot first, so exports always reflect the
+    /// current source even when live preview is paused.
     pub fn handle_export_png(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(output) = self.last_output.clone() else {
-            self.compile_status = CompileStatus::Failed("尚无编译结果，无法导出 PNG".to_string());
-            cx.notify();
-            return;
-        };
-        if output
-            .diagnostics
-            .iter()
-            .any(|d| d.severity == Severity::Error)
-        {
-            self.compile_status = CompileStatus::Failed("存在编译错误，无法导出 PNG".to_string());
-            cx.notify();
-            return;
-        }
-        let document = self.file_path.clone();
         let task = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: false,
             directories: true,
@@ -1492,21 +1494,47 @@ impl WorkspaceView {
             let Some(dir) = dirs.into_iter().next() else {
                 return;
             };
+            this.update_in(cx, |this, window, cx| {
+                this.export_png_to_directory(dir, window, cx)
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn export_png_to_directory(
+        &mut self,
+        dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let document = self.file_path.clone();
+        let engine = Arc::clone(&self.engine);
+        self.submit_engine(self.editor_text(cx));
+        let task = cx.background_spawn(async move {
+            let output = engine
+                .compile_blocking(Duration::from_secs(30))
+                .map_err(|error| format!("编译失败：{error}"))?;
+            if output
+                .diagnostics
+                .iter()
+                .any(|d| d.severity == Severity::Error)
+            {
+                return Err("存在编译错误，无法导出 PNG".to_string());
+            }
             // Encoding and disk writes stay off the UI thread; large
             // documents must not freeze the window.
-            let result = cx
-                .background_spawn(async move {
-                    let total = output.pages.len();
-                    for (index, page) in output.pages.iter().enumerate() {
-                        let path =
-                            dir.join(export::png_file_stem(document.as_deref(), index, total));
-                        let bytes = export::png_bytes(page)?;
-                        std::fs::write(&path, bytes)
-                            .map_err(|error| format!("{}：{error}", path.display()))?;
-                    }
-                    Ok::<usize, String>(total)
-                })
-                .await;
+            let total = output.pages.len();
+            for (index, page) in output.pages.iter().enumerate() {
+                let path = dir.join(export::png_file_stem(document.as_deref(), index, total));
+                let bytes = export::png_bytes(page)?;
+                std::fs::write(&path, bytes)
+                    .map_err(|error| format!("{}：{error}", path.display()))?;
+            }
+            Ok::<usize, String>(total)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
             this.update_in(cx, |this, window, cx| match result {
                 Ok(count) => {
                     this.compile_status = CompileStatus::Ok(0);
@@ -1526,6 +1554,16 @@ impl WorkspaceView {
             .ok();
         })
         .detach();
+    }
+
+    #[doc(hidden)]
+    pub fn export_png_to_directory_for_testing(
+        &mut self,
+        dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.export_png_to_directory(dir, window, cx);
     }
 
     /// Export the document as a standalone HTML file. HTML export is gated
@@ -1784,7 +1822,7 @@ impl WorkspaceView {
     pub(crate) fn toggle_live_preview(&mut self, cx: &mut Context<Self>) {
         self.settings.live_preview = !self.settings.live_preview;
         if self.settings.live_preview {
-            self.engine.submit(self.editor_text(cx));
+            self.submit_engine(self.editor_text(cx));
         }
         self.save_settings();
         self.refresh_app_menus(cx);
@@ -2351,7 +2389,7 @@ impl Render for WorkspaceView {
                 cx.listener(|this, _: &ToggleDiagnostics, _, cx| this.toggle_diagnostics(cx)),
             )
             .on_action(cx.listener(|this, _: &RefreshPreview, _, cx| {
-                this.engine.submit(this.editor_text(cx));
+                this.submit_engine(this.editor_text(cx));
                 this.compile_status = CompileStatus::Compiling;
                 cx.notify();
             }))

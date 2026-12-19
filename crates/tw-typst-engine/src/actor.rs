@@ -24,7 +24,7 @@ pub(crate) const EVENT_CAPACITY: usize = 16;
 pub(crate) enum Cmd {
     /// Replace the main source. Multiple pending submits collapse into one
     /// compile of the newest source.
-    Submit { source: String },
+    Submit { source: String, submission: u64 },
     /// Change the disk root used to resolve includes, images and other
     /// relative resources.
     SetRoot { root_dir: Option<PathBuf> },
@@ -67,19 +67,20 @@ fn run(actor: Actor) {
     } = actor;
 
     let mut world = TwWorld::new(fonts, root_dir, package_cache_dirs, String::new());
-    let mut pending: Option<String> = None;
+    let mut pending: Option<(u64, String)> = None;
     let mut pending_root: Option<Option<PathBuf>> = None;
     let mut waiters: Vec<Sender<Arc<CompileOutput>>> = Vec::new();
     let mut pdf_replies: Vec<Sender<Result<Vec<u8>, EngineError>>> = Vec::new();
     let mut version: u64 = 0;
+    let mut current_submission: u64 = 0;
 
-    let drain = |pending: &mut Option<String>,
+    let drain = |pending: &mut Option<(u64, String)>,
                  pending_root: &mut Option<Option<PathBuf>>,
                  waiters: &mut Vec<Sender<Arc<CompileOutput>>>,
                  pdf_replies: &mut Vec<Sender<Result<Vec<u8>, EngineError>>>,
                  cmd: Cmd| {
         match cmd {
-            Cmd::Submit { source } => *pending = Some(source),
+            Cmd::Submit { source, submission } => *pending = Some((submission, source)),
             Cmd::SetRoot { root_dir } => *pending_root = Some(root_dir),
             Cmd::Compile { reply } => waiters.push(reply),
             Cmd::ExportPdf { reply } => pdf_replies.push(reply),
@@ -111,8 +112,9 @@ fn run(actor: Actor) {
         }
 
         let has_source = pending.is_some();
-        if let Some(source) = pending.take() {
+        if let Some((submission, source)) = pending.take() {
             world.set_source(source);
+            current_submission = submission;
         }
 
         // A root-only update has no new work to compile. Applying it lazily
@@ -122,7 +124,12 @@ fn run(actor: Actor) {
             continue;
         }
 
-        let output = Arc::new(compile_once(&world, pixel_per_pt, &mut version));
+        let output = Arc::new(compile_once(
+            &world,
+            pixel_per_pt,
+            &mut version,
+            current_submission,
+        ));
         *last.lock().expect("engine last_output lock") = Some(Arc::clone(&output));
         let _ = events_tx.try_send(EngineEvent::Compiled(Arc::clone(&output)));
         for reply in waiters.drain(..) {
@@ -141,7 +148,12 @@ fn run(actor: Actor) {
 /// Compile the current world source, render all pages, and collect
 /// diagnostics. A failed compile yields an output with no pages and the
 /// error diagnostics attached; `document` stays `None` in that case.
-fn compile_once(world: &TwWorld, pixel_per_pt: f64, version: &mut u64) -> CompileOutput {
+fn compile_once(
+    world: &TwWorld,
+    pixel_per_pt: f64,
+    version: &mut u64,
+    submission: u64,
+) -> CompileOutput {
     *version += 1;
     let started = Instant::now();
     let warned = typst::compile::<PagedDocument>(&world);
@@ -162,6 +174,7 @@ fn compile_once(world: &TwWorld, pixel_per_pt: f64, version: &mut u64) -> Compil
 
     CompileOutput {
         version: *version,
+        submission,
         pages,
         diagnostics,
         compile_ms,
