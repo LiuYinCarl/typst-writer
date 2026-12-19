@@ -145,6 +145,16 @@ impl DiagnosticCounts {
     }
 }
 
+/// Which editor group owns the keyboard and the entry-following surfaces.
+/// The split view starts closed, where the primary group answers
+/// everything; opening the split adds a secondary group whose pointer is
+/// described by [`WorkspaceView::secondary_active`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PaneFocus {
+    Primary,
+    Secondary,
+}
+
 /// Which pane a zoom command applies to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ZoomTarget {
@@ -374,6 +384,21 @@ pub struct WorkspaceView {
     pub(crate) documents: Vec<OpenDocument>,
     /// Index into [`Self::documents`] of the tab on screen.
     pub(crate) active: usize,
+    /// Whether the editor is split into two horizontal groups. The
+    /// secondary group is window-session state like the pin: it names
+    /// documents of one editing session, and restoring it across launches
+    /// would point at tabs that no longer exist.
+    pub(crate) split_open: bool,
+    /// Index into [`Self::documents`] of the tab the secondary (right)
+    /// group shows; `None` while the split is closed or while the group
+    /// has no document of its own to show (its empty placeholder). The
+    /// document pool is shared: both groups draw from
+    /// [`Self::documents`], and while the split is open the two pointers
+    /// never name the same document, since one editor state must not be
+    /// mounted twice in one window.
+    pub(crate) secondary_active: Option<usize>,
+    /// Which group owns the keyboard and the entry-following surfaces.
+    pub(crate) focused_pane: PaneFocus,
     /// How many untitled documents have been created; mints unique
     /// synthetic URIs and tab labels.
     untitled_count: usize,
@@ -553,6 +578,9 @@ impl WorkspaceView {
                 cursor_history: CursorHistory::default(),
             }],
             active: 0,
+            split_open: false,
+            secondary_active: None,
+            focused_pane: PaneFocus::Primary,
             untitled_count: 1,
             next_document_id: 1,
             cursor_status,
@@ -679,6 +707,52 @@ impl WorkspaceView {
     /// Mutable variant of [`Self::active_doc`].
     pub(crate) fn active_doc_mut(&mut self) -> &mut OpenDocument {
         &mut self.documents[self.active]
+    }
+
+    /// Index of the document the focused group shows: the left group's tab
+    /// normally, the right group's while it holds the focus. With no valid
+    /// right-group pointer (the split shows its empty placeholder) the
+    /// left group answers, so focus-scoped accessors always name a real
+    /// document.
+    pub(crate) fn focus_doc_index(&self) -> usize {
+        match self.focused_pane {
+            PaneFocus::Primary => self.active,
+            PaneFocus::Secondary => self
+                .secondary_active
+                .filter(|&ix| ix < self.documents.len() && ix != self.active)
+                .unwrap_or(self.active),
+        }
+    }
+
+    /// The focused group's document: the one the editing commands and --
+    /// while no preview entry is pinned -- the entry-following surfaces
+    /// answer to.
+    pub(crate) fn focus_doc(&self) -> &OpenDocument {
+        &self.documents[self.focus_doc_index()]
+    }
+
+    /// Mutable variant of [`Self::focus_doc`].
+    pub(crate) fn focus_doc_mut(&mut self) -> &mut OpenDocument {
+        let ix = self.focus_doc_index();
+        &mut self.documents[ix]
+    }
+
+    /// Whether document `ix` is on screen in either group. Visible
+    /// documents receive edits, language-server updates and compile
+    /// submissions; background tabs stay frozen.
+    pub(crate) fn doc_on_screen(&self, ix: usize) -> bool {
+        ix == self.active || self.secondary_active == Some(ix)
+    }
+
+    /// Whether the preview entry's compiled output describes document
+    /// `ix`'s text, so the entry's engine diagnostics and jump data may be
+    /// applied to that tab: the pinned document while a pin holds, the
+    /// focused group's document otherwise.
+    pub(crate) fn entry_on_doc(&self, ix: usize) -> bool {
+        match self.pinned_doc_index() {
+            Some(pinned) => pinned == ix,
+            None => ix == self.focus_doc_index(),
+        }
     }
 
     /// Index of the open tab showing the pinned file, if the pinned file is
@@ -1507,14 +1581,19 @@ impl WorkspaceView {
         .detach();
     }
 
-    fn apply_editor_diagnostics(&mut self, text: &str, cx: &mut Context<Self>) {
-        let doc = self.active_doc();
+    /// Paint document `ix`'s diagnostics onto its own editor: language
+    /// server results while the bridge is live, otherwise the entry's
+    /// engine diagnostics -- and those only while the entry's compiled
+    /// output describes this document's text (see
+    /// [`Self::entry_on_doc`]).
+    fn apply_doc_diagnostics(&mut self, ix: usize, text: &str, cx: &mut Context<Self>) {
+        let doc = &self.documents[ix];
         let source = if self.lsp_bridge_ready {
             doc.lsp_diagnostics
                 .iter()
                 .map(|d| (d.range, d.message.clone(), d.severity))
                 .collect::<Vec<_>>()
-        } else if !self.entry_on_active_tab() {
+        } else if !self.entry_on_doc(ix) {
             // The preview entry is pinned to another file: its engine
             // diagnostics speak that file's byte space and must not be
             // painted onto this tab's text.
@@ -1537,7 +1616,7 @@ impl WorkspaceView {
                 .collect()
         };
 
-        self.active_doc().editor.update(cx, |ed, cx| {
+        self.documents[ix].editor.update(cx, |ed, cx| {
             let rope = gpui_component::Rope::from(text);
             let Some(set) = ed.diagnostics_mut() else {
                 return;
@@ -1559,6 +1638,12 @@ impl WorkspaceView {
             }
             cx.notify();
         });
+    }
+
+    /// [`Self::apply_doc_diagnostics`] for the left group's document.
+    fn apply_editor_diagnostics(&mut self, text: &str, cx: &mut Context<Self>) {
+        let ix = self.active;
+        self.apply_doc_diagnostics(ix, text, cx);
     }
 
     pub fn save_settings(&mut self) {
