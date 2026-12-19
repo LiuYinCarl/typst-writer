@@ -49,9 +49,9 @@ use crate::{
     PinPreviewEntry, PinTreeRoot, Quit, RefreshPreview, Replace, RevealInFinder, Save, SaveAs,
     SetThemeDark, SetThemeLight, SetThemeSystem, TextColor, ToggleAutoSave, ToggleBold,
     ToggleDiagnostics, ToggleHighlight, ToggleItalic, ToggleLineNumbers, ToggleLivePreview,
-    TogglePreviewSide, ToggleScrollSync, ToggleSoftWrap, ToggleSplit, ToggleStrike,
-    ToggleSymbols, ToggleTree, ToggleUnderline, UnpinPreviewEntry, UnpinTreeRoot, ViewSwitches,
-    ZoomIn, ZoomOut, ZoomReset,
+    TogglePreviewSide, ToggleScrollSync, ToggleSoftWrap, ToggleSplit, ToggleStrike, ToggleSymbols,
+    ToggleTree, ToggleUnderline, UnpinPreviewEntry, UnpinTreeRoot, ViewSwitches, ZoomIn, ZoomOut,
+    ZoomReset,
 };
 
 /// Document shown for a new/empty workspace.
