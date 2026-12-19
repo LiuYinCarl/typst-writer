@@ -2240,6 +2240,31 @@ fn insert_menu_snippet_actions_edit_the_document(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn toolbar_math_button_dispatches_block_math_at_the_caret(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.editor_entity().update(cx, |editor, cx| {
+                editor.set_value("A".to_string(), window, cx);
+                editor.set_selections(vec![(1..1, false)], cx);
+            });
+        });
+    });
+
+    let math_button = vcx.debug_bounds("btn-math").expect("toolbar math button");
+    vcx.simulate_click(math_button.center(), Modifiers::none());
+    vcx.run_until_parked();
+
+    let text = vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)));
+    assert!(
+        text.starts_with("A$ \n"),
+        "the toolbar button must insert the block math skeleton at the caret: {text}"
+    );
+}
+
+#[gpui::test]
 fn insert_link_opens_the_dialog_overlay_and_closes(cx: &mut TestAppContext) {
     let (view, vcx) = setup(cx);
     vcx.simulate_resize(size(px(1200.), px(800.)));

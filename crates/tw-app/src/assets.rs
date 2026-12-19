@@ -84,6 +84,7 @@ lucide_icons! {
     RefreshCw => "refresh-cw.svg",
     Search => "search.svg",
     Sigma => "sigma.svg",
+    SquareRadical => "square-radical.svg",
     Star => "star.svg",
     StarFill => "star-fill.svg",
     TriangleAlert => "triangle-alert.svg",
