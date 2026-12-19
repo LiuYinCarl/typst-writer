@@ -45,11 +45,11 @@ use crate::{
     ExportPng, Find, GotoLine, GotoOutline, Heading1, Heading2, Heading3, HeadingDemote,
     HeadingPromote, InlineMath, InsertHorizontalRule, InsertImage, InsertLink, InsertOutline,
     InsertTable, New, NewFromTemplate, Open, OpenRecent, OpenTypstDocs, OrderedList,
-    PinPreviewEntry, Quit, RefreshPreview, Replace, RevealInFinder, Save, SaveAs, SetThemeDark,
-    SetThemeLight, SetThemeSystem, TextColor, ToggleAutoSave, ToggleBold, ToggleDiagnostics,
-    ToggleHighlight, ToggleItalic, ToggleLineNumbers, ToggleLivePreview, TogglePreviewSide,
-    ToggleScrollSync, ToggleSoftWrap, ToggleStrike, ToggleSymbols, ToggleTree, ToggleUnderline,
-    UnpinPreviewEntry, ViewSwitches, ZoomIn, ZoomOut, ZoomReset,
+    PinPreviewEntry, PinTreeRoot, Quit, RefreshPreview, Replace, RevealInFinder, Save, SaveAs,
+    SetThemeDark, SetThemeLight, SetThemeSystem, TextColor, ToggleAutoSave, ToggleBold,
+    ToggleDiagnostics, ToggleHighlight, ToggleItalic, ToggleLineNumbers, ToggleLivePreview,
+    TogglePreviewSide, ToggleScrollSync, ToggleSoftWrap, ToggleStrike, ToggleSymbols, ToggleTree,
+    ToggleUnderline, UnpinPreviewEntry, UnpinTreeRoot, ViewSwitches, ZoomIn, ZoomOut, ZoomReset,
 };
 
 /// Document shown for a new/empty workspace.
@@ -451,6 +451,11 @@ pub struct WorkspaceView {
     /// path on the next launch would silently re-target the preview at a
     /// file the user may no longer have open.
     pub(crate) pinned_entry: Option<PathBuf>,
+    /// Folder the directory tree is pinned to by hand (「固定目录树根…」),
+    /// sitting above the pinned entry and the active document in the tree
+    /// root's priority chain. Window-session state like [`Self::pinned_entry`]:
+    /// it names one folder of one editing session and is not persisted.
+    pub(crate) pinned_tree_root: Option<PathBuf>,
     /// Compile artifacts of a pinned entry whose tab is closed. Such an
     /// entry compiles from disk, and no [`OpenDocument`] exists to carry its
     /// pages and jump data, so workspace-level slots hold them; they are
@@ -598,6 +603,7 @@ impl WorkspaceView {
             outline_open: false,
             window_title: String::new(),
             pinned_entry: None,
+            pinned_tree_root: None,
             pinned_pages: Vec::new(),
             pinned_page_sizes: Vec::new(),
             pinned_last_output: None,
@@ -1338,6 +1344,13 @@ impl WorkspaceView {
     #[doc(hidden)]
     pub fn pinned_entry_for_testing(&self) -> Option<PathBuf> {
         self.pinned_entry.clone()
+    }
+
+    /// The folder the directory tree is manually pinned to, exposed for UI
+    /// verification of the「固定目录树根」chain.
+    #[doc(hidden)]
+    pub fn pinned_tree_root_for_testing(&self) -> Option<PathBuf> {
+        self.pinned_tree_root.clone()
     }
 
     /// Error and warning counts for whichever diagnostics source is live,
@@ -2798,6 +2811,32 @@ impl WorkspaceView {
         .detach();
     }
 
+    /// The「固定目录树根…」command: choose a folder and root the directory
+    /// tree at it for the rest of the session, above the pinned entry and
+    /// the active document. Canceling the dialog changes nothing.
+    pub fn handle_pin_tree_root(&mut self, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
+        let task = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = task.await else {
+                return;
+            };
+            let Some(dir) = paths.into_iter().next() else {
+                return;
+            };
+            this.update(cx, |this, cx| this.pin_tree_root_to(dir, cx))
+                .ok();
+        })
+        .detach();
+    }
+
     /// Ask before replacing or closing a dirty document. Clean documents run
     /// the queued action immediately; dirty ones require save, discard or
     /// cancel so edits are never silently lost.
@@ -4071,6 +4110,8 @@ impl Render for WorkspaceView {
                 cx.listener(|this, _: &ToggleSymbols, window, cx| this.toggle_symbols(window, cx)),
             )
             .on_action(cx.listener(|this, _: &ToggleTree, window, cx| this.toggle_tree(window, cx)))
+            .on_action(cx.listener(|this, _: &PinTreeRoot, _, cx| this.handle_pin_tree_root(cx)))
+            .on_action(cx.listener(|this, _: &UnpinTreeRoot, _, cx| this.unpin_tree_root(cx)))
             .on_action(
                 cx.listener(|this, _: &ToggleDiagnostics, _, cx| this.toggle_diagnostics(cx)),
             )

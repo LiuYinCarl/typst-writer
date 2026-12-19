@@ -83,6 +83,7 @@ lucide_icons! {
     PanelLeftOpen => "panel-left-open.svg",
     PanelRightOpen => "panel-right-open.svg",
     Pin => "pin.svg",
+    PinOff => "pin-off.svg",
     Plus => "plus.svg",
     RefreshCw => "refresh-cw.svg",
     Search => "search.svg",

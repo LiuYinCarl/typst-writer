@@ -18,6 +18,7 @@ use gpui_base::motion::{Presence, Transition};
 use gpui_base::{TreeEntry, TreeItem};
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::list::ListItem;
+use gpui_component::tooltip::Tooltip;
 use gpui_component::tree::tree;
 use gpui_component::{ActiveTheme, Sizable as _, h_flex, v_flex};
 
@@ -331,15 +332,20 @@ use crate::controls::{PANEL_HEADER_HEIGHT, SMALL_TEXT};
 use crate::workspace::WorkspaceView;
 
 impl WorkspaceView {
-    /// The directory the tree is rooted at: the pinned preview entry's
-    /// folder while the pin exists and its file still sits on disk, so
-    /// editing files in other directories does not drag the tree root
-    /// along; the root follows the tab again once the pin is dropped or
-    /// the pinned file disappears from disk. Without a pin the active
-    /// document's folder roots the tree, and a document without a path
-    /// keeps the tree empty. Pinning the tree root by hand is a separate
-    /// feature, not covered here.
+    /// The directory the tree is rooted at, in strict priority order: the
+    /// folder pinned by hand through「固定目录树根…」while it still exists
+    /// on disk; else the pinned preview entry's folder while the pin exists
+    /// and its file still sits on disk; else the active document's folder.
+    /// A stale manual pin (its folder deleted) falls through to the
+    /// automatic semantics, the same way a deleted pinned entry does, so a
+    /// removed folder never leaves the tree empty on purpose. Without any
+    /// of the three the tree stays empty.
     pub(crate) fn tree_root_dir(&self) -> Option<PathBuf> {
+        if let Some(pinned_root) = self.pinned_tree_root.as_deref()
+            && pinned_root.is_dir()
+        {
+            return Some(pinned_root.to_path_buf());
+        }
         if let Some(pinned) = self.pinned_entry.as_deref()
             && pinned.is_file()
         {
@@ -350,6 +356,44 @@ impl WorkspaceView {
             .as_deref()
             .and_then(Path::parent)
             .map(Path::to_path_buf)
+    }
+
+    /// The「固定目录树根…」core, shared by the directory chooser and the
+    /// tests: root the tree at `dir` for the rest of the session, above the
+    /// pinned entry and the active document. The pin is deliberately a
+    /// window-session state like `pinned_entry`: it names one folder of one
+    /// editing session, and restoring it on the next launch would point the
+    /// tree at a directory the user may no longer care about.
+    pub(crate) fn pin_tree_root_to(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
+        if self.pinned_tree_root.as_deref() == Some(dir.as_path()) {
+            return;
+        }
+        self.pinned_tree_root = Some(dir);
+        cx.notify();
+    }
+
+    /// The「解除固定目录树根」command and tree-header button: drop the
+    /// manual pin so the root falls back to the pinned entry, then the
+    /// active document. Re-rooting happens on the next render through
+    /// [`Self::sync_tree`], like every other root change.
+    pub(crate) fn unpin_tree_root(&mut self, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
+        if self.pinned_tree_root.take().is_none() {
+            return;
+        }
+        cx.notify();
+    }
+
+    /// Test hook: the directory chooser cannot be driven in every headless
+    /// run, so the pin core is callable directly.
+    #[doc(hidden)]
+    pub fn pin_tree_root_for_testing(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        self.pin_tree_root_to(dir, cx);
     }
 
     /// The file the tree highlights: the active document, when it lives
@@ -488,6 +532,15 @@ impl WorkspaceView {
             .filter(|doc| doc.dirty)
             .filter_map(|doc| doc.file_path.clone())
             .collect();
+        // The header reports where the tree actually is right now (manual
+        // pin, pinned entry or active folder), abbreviated the way the
+        // window title abbreviates the home directory. The label doubles as
+        // the flex spacer when no root exists yet.
+        let root_label = self
+            .tree_model
+            .root()
+            .map(crate::title_bar::abbreviate_home);
+        let manually_pinned = self.pinned_tree_root.is_some();
 
         let mut panel = v_flex()
             .id("tree-drawer")
@@ -521,12 +574,37 @@ impl WorkspaceView {
                     )
                     .child(
                         div()
+                            .flex_none()
                             .text_size(px(13.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(theme.foreground)
                             .child("目录"),
                     )
-                    .child(div().flex_1())
+                    .child(div().id("tree-root-path").min_w_0().flex_1().when_some(
+                        root_label,
+                        |label, text| {
+                            let tooltip_text = text.clone();
+                            label
+                                .truncate()
+                                .text_size(px(SMALL_TEXT))
+                                .text_color(theme.muted_foreground)
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(tooltip_text.clone()).build(window, cx)
+                                })
+                                .child(text)
+                        },
+                    ))
+                    .when(manually_pinned, |header| {
+                        header.child(
+                            Button::new("tree-unpin")
+                                .ghost()
+                                .xsmall()
+                                .debug_selector(|| "tree-unpin".to_string())
+                                .icon(Lucide::PinOff)
+                                .tooltip("解除固定目录树根")
+                                .on_click(cx.listener(|this, _, _, cx| this.unpin_tree_root(cx))),
+                        )
+                    })
                     .child(
                         Button::new("tree-refresh")
                             .ghost()
