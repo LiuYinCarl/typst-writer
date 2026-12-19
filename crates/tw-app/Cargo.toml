@@ -17,7 +17,6 @@ path = "src/bin/text-probe.rs"
 
 [dependencies]
 tw-text.workspace = true
-tw-editor-core.workspace = true
 tw-typst-engine.workspace = true
 tw-lsp.workspace = true
 tw-symbols.workspace = true

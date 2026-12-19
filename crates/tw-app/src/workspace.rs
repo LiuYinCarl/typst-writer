@@ -40,8 +40,8 @@ use gpui_component::{
     ActiveTheme, Selectable as _, Sizable as _, WindowExt as _, h_flex, h_resizable,
     resizable_panel, v_flex,
 };
-use tw_editor_core::DocStats;
 use tw_symbols::SymbolCatalog;
+use tw_text::DocStats;
 use tw_typst_engine::{Engine, EngineError, EngineEvent, Severity};
 
 use crate::bridge;
@@ -308,7 +308,7 @@ pub(crate) struct OpenDocument {
     pub changed_version: u64,
     /// Version of the newest compile output delivered for this document.
     pub compiled_version: u64,
-    pub stats: tw_editor_core::DocStats,
+    pub stats: tw_text::DocStats,
     pub engine_diagnostics: Vec<tw_typst_engine::Diagnostic>,
     pub lsp_diagnostics: Vec<DiagEntry>,
     pub last_output: Option<Arc<tw_typst_engine::CompileOutput>>,

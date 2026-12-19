@@ -6936,23 +6936,11 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tree-sitter-typst",
- "tw-editor-core",
  "tw-lsp",
  "tw-symbols",
  "tw-text",
  "tw-typst-engine",
  "url",
-]
-
-[[package]]
-name = "tw-editor-core"
-version = "0.1.0"
-dependencies = [
- "pretty_assertions",
- "proptest",
- "ropey",
- "thiserror 2.0.21",
- "tw-text",
 ]
 
 [[package]]
