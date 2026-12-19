@@ -174,3 +174,141 @@ pub(crate) fn convert_diagnostics(
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use typst::diag::SourceDiagnostic;
+    use typst::syntax::Span;
+    use typst_layout::PagedDocument;
+
+    use super::*;
+    use crate::EngineConfig;
+    use crate::world::load_fonts;
+
+    /// Compile `source` into a snapshot output without rendered bitmaps: the
+    /// jump queries resolve against the document and world, not the pages.
+    fn output_for(source: &str) -> CompileOutput {
+        let fonts = load_fonts(&EngineConfig::default().font_dirs);
+        let world = TwWorld::new(fonts, None, Arc::new(Vec::new()), source.to_owned());
+        let warned = typst::compile::<PagedDocument>(&world);
+        CompileOutput {
+            version: 1,
+            submission: 1,
+            pages: Vec::new(),
+            diagnostics: Vec::new(),
+            compile_ms: 0,
+            document: warned.output.ok().map(Arc::new),
+            world: Arc::new(world),
+            pixel_per_pt: 2.0,
+        }
+    }
+
+    #[test]
+    fn debug_output_reports_public_fields_and_hides_the_snapshot_state() {
+        let text = format!("{:?}", output_for("Hello"));
+        assert!(text.starts_with("CompileOutput"), "{text}");
+        assert!(text.contains("version: 1"), "{text}");
+        assert!(text.contains("submission: 1"), "{text}");
+        assert!(text.contains("pages: 0"), "{text}");
+        assert!(text.contains("diagnostics: []"), "{text}");
+        assert!(text.contains("compile_ms: 0"), "{text}");
+        assert!(text.contains(".."), "{text}");
+    }
+
+    #[test]
+    fn detached_diagnostics_carry_neither_range_nor_file() {
+        let output = output_for("");
+        let diags = convert_diagnostics(
+            &output.world,
+            [
+                SourceDiagnostic::error(Span::detached(), "detached failure"),
+                SourceDiagnostic::warning(Span::detached(), "detached notice"),
+            ],
+        );
+        assert_eq!(diags.len(), 2);
+        assert_eq!(diags[0].severity, Severity::Error);
+        assert_eq!(diags[0].message, "detached failure");
+        assert_eq!(diags[0].range, None);
+        assert_eq!(diags[0].file, None);
+        assert_eq!(diags[1].severity, Severity::Warning);
+        assert_eq!(diags[1].message, "detached notice");
+        assert_eq!(diags[1].range, None);
+        assert_eq!(diags[1].file, None);
+    }
+
+    #[test]
+    fn jump_queries_return_none_without_a_document() {
+        // A failed compile publishes an output with no document: jump queries
+        // must answer None instead of panicking.
+        let failed = output_for("#fake-fn");
+        assert!(
+            failed.document.is_none(),
+            "a failed compile carries no document"
+        );
+        assert_eq!(failed.jump_from_click(0, 10.0, 10.0), None);
+        assert_eq!(failed.jump_from_cursor(0), None);
+    }
+
+    #[test]
+    fn jump_from_click_rejects_out_of_range_pages() {
+        let output = output_for("Hello, world!");
+        // A page index past the end of the document has no geometry.
+        assert_eq!(output.jump_from_click(5, 10.0, 10.0), None);
+        // The one-based page number must not overflow.
+        assert_eq!(output.jump_from_click(usize::MAX, 0.0, 0.0), None);
+    }
+
+    #[test]
+    fn clicks_on_a_blank_page_map_nowhere() {
+        let output = output_for("");
+        for &(x_px, y_px) in &[(0.0, 0.0), (100.0, 100.0), (500.0, 800.0)] {
+            assert_eq!(
+                output.jump_from_click(0, x_px, y_px),
+                None,
+                "a click at ({x_px}, {y_px}) hits no source-backed content"
+            );
+        }
+        // An empty source has no cursor content either.
+        assert_eq!(output.jump_from_cursor(0), None);
+    }
+
+    #[test]
+    fn click_on_rendered_text_round_trips_to_a_source_range() {
+        let source = "Hello, world!";
+        let output = output_for(source);
+        let cursor = source.find("world").expect("word present");
+
+        let point = output
+            .jump_from_cursor(cursor)
+            .expect("text maps onto the page");
+        assert_eq!(point.page, 0);
+        assert!(point.x_px >= 0.0 && point.y_px >= 0.0);
+
+        let range = output
+            .jump_from_click(point.page, point.x_px, point.y_px)
+            .expect("the clicked word maps back into the source");
+        assert!(
+            range.start <= cursor && cursor <= range.end,
+            "range {range:?} must cover the cursor at {cursor}"
+        );
+        assert!(range.end <= source.len(), "range {range:?} stays in bounds");
+    }
+
+    #[test]
+    fn node_ranges_stay_in_bounds_for_extreme_offsets() {
+        let source = "Hello, world!";
+        let output = output_for(source);
+        let clamped = output.node_range_around(source.len() + 100);
+        assert!(
+            clamped.end <= source.len(),
+            "clamped range {clamped:?} must stay within the source"
+        );
+    }
+
+    #[test]
+    fn node_ranges_fall_back_to_an_empty_range_without_a_leaf() {
+        let output = output_for("");
+        assert_eq!(output.node_range_around(0), 0..0);
+        assert_eq!(output.node_range_around(500), 0..0);
+    }
+}
