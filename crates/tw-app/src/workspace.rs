@@ -40,8 +40,8 @@ use gpui_component::{
     ActiveTheme, Selectable as _, Sizable as _, WindowExt as _, h_flex, h_resizable,
     resizable_panel, v_flex,
 };
-use tw_text::DocStats;
 use tw_symbols::SymbolCatalog;
+use tw_text::DocStats;
 use tw_typst_engine::{Engine, EngineError, EngineEvent, Severity};
 
 use crate::bridge;
