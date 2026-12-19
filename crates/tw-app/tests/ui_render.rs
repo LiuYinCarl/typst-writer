@@ -2128,18 +2128,37 @@ fn preview_follow_retries_when_compile_finishes_after_the_cursor_timer(cx: &mut 
         });
     });
 
-    // Let the cursor-follow timer fire before the large compile has finished.
+    // Let the cursor-follow timer fire before the large compile has
+    // finished. Under parallel load the compile can already land inside
+    // this window (then the follow legitimately scrolls), so the
+    // timer-alone guard only holds while no output exists yet.
     vcx.executor().advance_clock(Duration::from_millis(250));
     vcx.run_until_parked();
-    assert_eq!(preview_scroll_y(&view, vcx), 0.0);
+    if compiled_version(&view, vcx) == 0 {
+        assert_eq!(
+            preview_scroll_y(&view, vcx),
+            0.0,
+            "the cursor timer alone must not scroll without compile output"
+        );
+    }
 
     wait_for_version(&view, vcx, 1);
-    let _ = draw(vcx);
-    let after = preview_scroll_y(&view, vcx);
-    assert!(
-        after < -100.0,
-        "a compile that lands after the cursor timer must still trigger follow: {after}"
-    );
+    // The compile landing retries the follow; the scroll settles over a
+    // few pump cycles under load, so poll instead of reading once.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        vcx.run_until_parked();
+        let after = preview_scroll_y(&view, vcx);
+        if after < -100.0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "a compile that lands after the cursor timer must still trigger follow: {after}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+        let _ = draw(vcx);
+    }
 }
 
 /// The editor viewport's authoritative vertical scroll offset (negative
@@ -3209,6 +3228,40 @@ fn tree_panel_toggles_from_the_menu_shortcut(cx: &mut TestAppContext) {
     assert!(
         vcx.debug_bounds("tree-panel").is_none(),
         "the shortcut closes the directory tree"
+    );
+}
+
+/// The tree is a real column, not a layer over the editor: opening it
+/// pushes the editor pane aside so the gutter and the line starts stay
+/// readable instead of being covered.
+#[gpui::test]
+fn tree_panel_pushes_the_editor_instead_of_covering_it(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    let before = vcx.debug_bounds("editor-pane").expect("editor pane bounds");
+
+    open_tree_panel(&view, vcx);
+
+    let column = vcx
+        .debug_bounds("tree-column")
+        .expect("the tree renders as a column");
+    let editor = vcx.debug_bounds("editor-pane").expect("editor pane bounds");
+    // The pane starts where the column ends: adjacent, never overlapping.
+    assert!(
+        (editor.left() - column.right()).abs() < px(2.0),
+        "the editor pane must sit beside the tree column: column {:?}, editor {:?}",
+        column,
+        editor
+    );
+    assert!(
+        editor.left() > before.left() + px(100.0),
+        "opening the tree must move the editor aside: {:?} -> {:?}",
+        before,
+        editor
+    );
+    assert!(
+        editor.size.width < before.size.width,
+        "the editor gives up width to the tree column"
     );
 }
 

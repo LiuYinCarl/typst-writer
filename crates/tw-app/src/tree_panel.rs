@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use gpui::{
     AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    Role, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, hsla,
+    Role, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
     prelude::FluentBuilder as _, px,
 };
 use gpui_base::motion::{Presence, Transition};
@@ -327,7 +327,7 @@ impl TreeModel {
 
 use crate::ToggleTree;
 use crate::assets::Lucide;
-use crate::controls::{FOOTER_HEIGHT, PANEL_HEADER_HEIGHT, SMALL_TEXT};
+use crate::controls::{PANEL_HEADER_HEIGHT, SMALL_TEXT};
 use crate::workspace::WorkspaceView;
 
 impl WorkspaceView {
@@ -488,17 +488,7 @@ impl WorkspaceView {
             .bg(theme.sidebar)
             .border_r_1()
             .border_color(theme.sidebar_border)
-            // A soft drop so the panel reads as floating over the editor.
-            .shadow(vec![gpui_component::box_shadow(
-                px(12.0),
-                px(0.0),
-                px(28.0),
-                px(0.0),
-                hsla(0.0, 0.0, 0.0, 0.12),
-            )])
             .opacity(progress)
-            // Slide in from the left edge of the pane.
-            .left(px(-PANEL_WIDTH * (1.0 - progress)))
             .child(
                 h_flex()
                     .flex_none()
@@ -569,12 +559,14 @@ impl WorkspaceView {
 
         Some(
             div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .right_0()
-                .bottom(px(FOOTER_HEIGHT))
+                .debug_selector(|| "tree-column".into())
+                .flex_none()
+                .h_full()
                 .overflow_hidden()
+                // The column widens with the slide progress, so the editor
+                // pane is pushed aside instead of covered: the gutter and
+                // the line starts stay readable while the tree is open.
+                .w(px(PANEL_WIDTH * progress))
                 .child(h_flex().size_full().justify_start().child(panel))
                 .into_any_element(),
         )
