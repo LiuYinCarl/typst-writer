@@ -3416,3 +3416,130 @@ fn tree_highlight_and_dirty_dot_follow_the_active_tab(cx: &mut TestAppContext) {
     assert!(vcx.debug_bounds("tree-dirty-beta.typ").is_some());
     assert!(vcx.debug_bounds("tree-dirty-alpha.typ").is_none());
 }
+
+/// Two documents in different directories: the entry at the project root,
+/// a chapter in a subdirectory. Without a pin the tree root follows the
+/// active tab; with the entry pinned the root holds at the pinned folder
+/// across tab switches, and unpinning hands it back to the active
+/// document's folder.
+#[gpui::test]
+fn tree_root_follows_the_pinned_entry_across_directories(cx: &mut TestAppContext) {
+    use tw_app::{PinPreviewEntry, UnpinPreviewEntry};
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("main.typ");
+    std::fs::create_dir(dir.path().join("chapters")).unwrap();
+    let chapter = dir.path().join("chapters/ch3.typ");
+    std::fs::write(&main, "= main\n正文\n").unwrap();
+    std::fs::write(&chapter, "= 第三章\n正文\n").unwrap();
+
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    open_recent(vcx, main.clone());
+    open_tree_panel(&view, vcx);
+    let visible = |view: &gpui::Entity<WorkspaceView>, vcx: &mut gpui::VisualTestContext| {
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.tree_visible_paths_for_testing()))
+    };
+    assert!(
+        visible(&view, vcx)
+            .iter()
+            .any(|path| path.ends_with("main.typ")),
+        "without a pin the tree roots at the document's folder"
+    );
+
+    // Opening the chapter moves the root into the subdirectory.
+    open_recent(vcx, chapter.clone());
+    let _ = draw(vcx);
+    assert!(
+        visible(&view, vcx)
+            .iter()
+            .any(|path| path.ends_with("ch3.typ")),
+        "without a pin the root follows the active document"
+    );
+
+    // Pinning main (tab 1; tab 0 is the startup untitled document)
+    // re-roots the tree at main's folder and holds it there while the
+    // chapter tab is on screen.
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| view.switch_to_tab_for_testing(1, window, cx));
+    });
+    vcx.dispatch_action(PinPreviewEntry);
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| view.switch_to_tab_for_testing(2, window, cx));
+    });
+    let _ = draw(vcx);
+    let shown = visible(&view, vcx);
+    // The chapter lives inside the pinned root, so it shows as a revealed
+    // descendant; the root level itself must carry main.typ and the
+    // chapters folder, not the chapter file alone.
+    assert!(
+        shown.iter().any(|path| path.ends_with("main.typ")),
+        "the pin holds the tree root at the entry's folder: {shown:?}"
+    );
+    assert!(
+        shown.iter().any(|path| path.ends_with("chapters")),
+        "the root level lists the chapter's folder, not its contents alone: {shown:?}"
+    );
+
+    // Unpinning hands the root back to the active document's folder.
+    vcx.dispatch_action(UnpinPreviewEntry);
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    let shown = visible(&view, vcx);
+    assert!(
+        shown.iter().any(|path| path.ends_with("ch3.typ")),
+        "after unpinning the root is the active document's folder: {shown:?}"
+    );
+    assert!(
+        !shown.iter().any(|path| path.ends_with("main.typ")),
+        "main.typ only shows while the pin holds the root above it: {shown:?}"
+    );
+}
+
+/// Closing the pinned document's tab keeps the pin (its compile artifacts
+/// move into the workspace slots); the tree root must stay at the pinned
+/// folder instead of following the tab the close promoted.
+#[gpui::test]
+fn tree_root_stays_with_the_pin_after_its_tab_closes(cx: &mut TestAppContext) {
+    use tw_app::PinPreviewEntry;
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("main.typ");
+    std::fs::create_dir(dir.path().join("chapters")).unwrap();
+    let chapter = dir.path().join("chapters/ch3.typ");
+    std::fs::write(&main, "= main\n正文\n").unwrap();
+    std::fs::write(&chapter, "= 第三章\n正文\n").unwrap();
+
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    open_recent(vcx, main.clone());
+    open_recent(vcx, chapter.clone());
+    open_tree_panel(&view, vcx);
+
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| view.switch_to_tab_for_testing(1, window, cx));
+    });
+    vcx.dispatch_action(PinPreviewEntry);
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+
+    // Closing the clean pinned tab promotes the chapter tab; the pin
+    // survives and the root stays at the pinned folder.
+    vcx.dispatch_action(tw_app::Close);
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.pinned_entry_for_testing())),
+        Some(main.clone()),
+        "closing the tab must not drop the pin"
+    );
+    let shown =
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.tree_visible_paths_for_testing()));
+    assert!(
+        shown.iter().any(|path| path.ends_with("main.typ")),
+        "the root stays at the pinned folder after its tab closes: {shown:?}"
+    );
+    assert!(
+        shown.iter().any(|path| path.ends_with("chapters")),
+        "the root level still lists the chapter's folder: {shown:?}"
+    );
+}

@@ -331,10 +331,20 @@ use crate::controls::{PANEL_HEADER_HEIGHT, SMALL_TEXT};
 use crate::workspace::WorkspaceView;
 
 impl WorkspaceView {
-    /// The directory the tree is rooted at: the active document's folder.
-    /// Once「固定目录」lands (tracked as its own issue), a pinned directory
-    /// can take precedence here.
+    /// The directory the tree is rooted at: the pinned preview entry's
+    /// folder while the pin exists and its file still sits on disk, so
+    /// editing files in other directories does not drag the tree root
+    /// along; the root follows the tab again once the pin is dropped or
+    /// the pinned file disappears from disk. Without a pin the active
+    /// document's folder roots the tree, and a document without a path
+    /// keeps the tree empty. Pinning the tree root by hand is a separate
+    /// feature, not covered here.
     pub(crate) fn tree_root_dir(&self) -> Option<PathBuf> {
+        if let Some(pinned) = self.pinned_entry.as_deref()
+            && pinned.is_file()
+        {
+            return pinned.parent().map(Path::to_path_buf);
+        }
         self.active_doc()
             .file_path
             .as_deref()
@@ -353,16 +363,22 @@ impl WorkspaceView {
     }
 
     /// Keep the model and its mirror in the shared tree state in step with
-    /// the active document: a new folder becomes the root, a tab switch
+    /// the tree root (the pinned entry's folder when one holds, the active
+    /// document's otherwise): a new folder becomes the root, a tab switch
     /// moves the highlight (loading whatever the path needs).
     pub(crate) fn sync_tree(&mut self, cx: &mut Context<Self>) {
         let root = self.tree_root_dir();
+        let mut root_moved = false;
         if self.tree_model.root() != root.as_deref() {
             self.tree_model.set_root(root);
             self.tree_highlight = None;
+            root_moved = true;
         }
         let want = self.tree_highlight_target();
-        if self.tree_highlight != want {
+        // A root move with nothing left to highlight (the active document
+        // lives outside the pinned root) must still push the rescanned
+        // items, or the shared state would keep showing the old folder.
+        if root_moved || self.tree_highlight != want {
             if let Some(path) = want.as_deref() {
                 self.tree_model.reveal(path);
             }
