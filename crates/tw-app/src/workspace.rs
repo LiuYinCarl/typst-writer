@@ -44,11 +44,12 @@ use crate::{
     ClearRecentFiles, Close, CodeBlock, CursorBack, CursorForward, ExportHtml, ExportPdf,
     ExportPng, Find, GotoLine, GotoOutline, Heading1, Heading2, Heading3, HeadingDemote,
     HeadingPromote, InlineMath, InsertHorizontalRule, InsertImage, InsertLink, InsertOutline,
-    InsertTable, New, NewFromTemplate, Open, OpenRecent, OpenTypstDocs, OrderedList, Quit,
-    RefreshPreview, Replace, RevealInFinder, Save, SaveAs, SetThemeDark, SetThemeLight,
-    SetThemeSystem, TextColor, ToggleAutoSave, ToggleBold, ToggleDiagnostics, ToggleHighlight,
-    ToggleItalic, ToggleLineNumbers, ToggleLivePreview, TogglePreviewSide, ToggleScrollSync,
-    ToggleSoftWrap, ToggleStrike, ToggleSymbols, ToggleUnderline, ZoomIn, ZoomOut, ZoomReset,
+    InsertTable, New, NewFromTemplate, Open, OpenRecent, OpenTypstDocs, OrderedList,
+    PinPreviewEntry, Quit, RefreshPreview, Replace, RevealInFinder, Save, SaveAs, SetThemeDark,
+    SetThemeLight, SetThemeSystem, TextColor, ToggleAutoSave, ToggleBold, ToggleDiagnostics,
+    ToggleHighlight, ToggleItalic, ToggleLineNumbers, ToggleLivePreview, TogglePreviewSide,
+    ToggleScrollSync, ToggleSoftWrap, ToggleStrike, ToggleSymbols, ToggleUnderline,
+    UnpinPreviewEntry, ZoomIn, ZoomOut, ZoomReset,
 };
 
 /// Document shown for a new/empty workspace.
@@ -421,6 +422,21 @@ pub struct WorkspaceView {
     pub(crate) outline_open: bool,
     /// Window title last handed to the platform, to avoid resetting it.
     window_title: String,
+    /// Absolute path pinned as the preview compile entry, if any. The pin is
+    /// deliberately a window-session state rather than a `Settings` field:
+    /// it names one document of one editing session, and restoring a stale
+    /// path on the next launch would silently re-target the preview at a
+    /// file the user may no longer have open.
+    pub(crate) pinned_entry: Option<PathBuf>,
+    /// Compile artifacts of a pinned entry whose tab is closed. Such an
+    /// entry compiles from disk, and no [`OpenDocument`] exists to carry its
+    /// pages and jump data, so workspace-level slots hold them; they are
+    /// cleared whenever the pin starts, ends or regains a tab.
+    pub(crate) pinned_pages: Vec<Arc<gpui::RenderImage>>,
+    pub(crate) pinned_page_sizes: Vec<(f64, f64)>,
+    pub(crate) pinned_last_output: Option<Arc<tw_typst_engine::CompileOutput>>,
+    pub(crate) pinned_status: CompileStatus,
+    pub(crate) pinned_engine_diagnostics: Vec<tw_typst_engine::Diagnostic>,
     /// Engine submission token the newest compile request carries; the
     /// reverse follow only consumes jump data of this newest submission.
     pub(crate) latest_submission: u64,
@@ -535,6 +551,12 @@ impl WorkspaceView {
             table_dialog: None,
             outline_open: false,
             window_title: String::new(),
+            pinned_entry: None,
+            pinned_pages: Vec::new(),
+            pinned_page_sizes: Vec::new(),
+            pinned_last_output: None,
+            pinned_status: CompileStatus::Compiling,
+            pinned_engine_diagnostics: Vec::new(),
             latest_submission: default_submission,
             document_generation: 0,
             pending_open: None,
@@ -565,11 +587,10 @@ impl WorkspaceView {
                     doc.lsp_uri = document_uri(Some(path.as_path()));
                     doc.stats = DocumentBuffer::from_str(&text).stats();
                     doc.saved_digest = Some(digest(&text));
-                    this.engine.set_root_dir(document_root(Some(&path)));
                     doc.editor.update(cx, |ed, cx| {
                         ed.set_value(text.clone(), window, cx);
                     });
-                    this.submit_engine(text);
+                    this.submit_entry(cx);
                 }
                 Err(e) => {
                     this.show_command_notice(
@@ -617,6 +638,136 @@ impl WorkspaceView {
     /// Mutable variant of [`Self::active_doc`].
     pub(crate) fn active_doc_mut(&mut self) -> &mut OpenDocument {
         &mut self.documents[self.active]
+    }
+
+    /// Index of the open tab showing the pinned file, if the pinned file is
+    /// open at all.
+    pub(crate) fn pinned_doc_index(&self) -> Option<usize> {
+        let pinned = self.pinned_entry.as_deref()?;
+        self.documents
+            .iter()
+            .position(|doc| doc.file_path.as_deref() == Some(pinned))
+    }
+
+    /// Whether the preview entry coincides with the tab on screen. Only then
+    /// do the editor caret and the compiled output share one byte space, so
+    /// the cursor-follow, the reverse scroll sync and the editor squiggles
+    /// are confined to this case.
+    pub(crate) fn entry_on_active_tab(&self) -> bool {
+        self.pinned_entry.is_none() || self.pinned_doc_index() == Some(self.active)
+    }
+
+    /// Pages the preview pane shows: the pinned entry's when one is pinned
+    /// (its own tab's slots, or the workspace-level slots while the entry
+    /// compiles from disk), the active document's otherwise.
+    pub(crate) fn entry_pages(&self) -> &[Arc<gpui::RenderImage>] {
+        match self.pinned_doc_index() {
+            Some(ix) => &self.documents[ix].pages,
+            None if self.pinned_entry.is_some() => &self.pinned_pages,
+            None => &self.active_doc().pages,
+        }
+    }
+
+    /// Typographic page sizes behind [`Self::entry_pages`].
+    pub(crate) fn entry_page_sizes(&self) -> &[(f64, f64)] {
+        match self.pinned_doc_index() {
+            Some(ix) => &self.documents[ix].page_sizes,
+            None if self.pinned_entry.is_some() => &self.pinned_page_sizes,
+            None => &self.active_doc().page_sizes,
+        }
+    }
+
+    /// Compiled output backing the preview jumps: the entry's, per
+    /// [`Self::entry_pages`].
+    pub(crate) fn entry_output(&self) -> Option<Arc<tw_typst_engine::CompileOutput>> {
+        match self.pinned_doc_index() {
+            Some(ix) => self.documents[ix].last_output.clone(),
+            None if self.pinned_entry.is_some() => self.pinned_last_output.clone(),
+            None => self.active_doc().last_output.clone(),
+        }
+    }
+
+    /// Compile status the status surfaces report: the entry's.
+    pub(crate) fn entry_status(&self) -> &CompileStatus {
+        match self.pinned_doc_index() {
+            Some(ix) => &self.documents[ix].compile_status,
+            None if self.pinned_entry.is_some() => &self.pinned_status,
+            None => &self.active_doc().compile_status,
+        }
+    }
+
+    /// Engine diagnostics of the entry's newest compile.
+    pub(crate) fn entry_engine_diagnostics(&self) -> &[tw_typst_engine::Diagnostic] {
+        match self.pinned_doc_index() {
+            Some(ix) => &self.documents[ix].engine_diagnostics,
+            None if self.pinned_entry.is_some() => &self.pinned_engine_diagnostics,
+            None => &self.active_doc().engine_diagnostics,
+        }
+    }
+
+    /// The「设为预览入口」command: pin the active document as the preview
+    /// compile entry. Untitled documents have no path to pin and report a
+    /// hint instead. Pinning compiles the pinned file right away, so the
+    /// preview switches to it even while live preview is paused.
+    fn pin_preview_entry(&mut self, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
+        let Some(path) = self.active_doc().file_path.clone() else {
+            self.show_command_notice(
+                "未存储的文档无法设为预览入口，请先存储",
+                NoticeKind::Error,
+                cx,
+            );
+            return;
+        };
+        if self.pinned_entry.as_deref() == Some(path.as_path()) {
+            return;
+        }
+        self.pinned_entry = Some(path);
+        self.clear_pinned_slots();
+        self.reset_preview_follow();
+        self.submit_entry(cx);
+        cx.notify();
+    }
+
+    /// The「取消固定预览入口」command: back to the active document as the
+    /// entry, recompiling it immediately.
+    fn unpin_preview_entry(&mut self, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
+        if self.pinned_entry.take().is_none() {
+            return;
+        }
+        self.clear_pinned_slots();
+        self.reset_preview_follow();
+        self.active_doc_mut().compile_status = CompileStatus::Compiling;
+        self.submit_entry(cx);
+        cx.notify();
+    }
+
+    /// Reset the workspace-level slots of a closed pinned entry. Stale
+    /// output must never survive a pin change.
+    fn clear_pinned_slots(&mut self) {
+        self.pinned_pages.clear();
+        self.pinned_page_sizes.clear();
+        self.pinned_last_output = None;
+        self.pinned_status = CompileStatus::Compiling;
+        self.pinned_engine_diagnostics.clear();
+    }
+
+    /// Reset the preview follow state for a newly targeted compile entry:
+    /// the viewport returns to the top, and pending forward and reverse
+    /// syncs die with the output they were aimed at.
+    fn reset_preview_follow(&mut self) {
+        self.page_bounds.lock().unwrap().clear();
+        self.preview_scroll
+            .set_offset(gpui::point(px(0.0), px(0.0)));
+        self.synced_cursor_byte = None;
+        self.scheduled_cursor_byte = None;
+        self.reverse_scroll_version += 1;
+        self.reverse_scroll_baseline_y = 0.0;
     }
 
     /// Wire one document's editor into the workspace pipelines: content
@@ -753,17 +904,42 @@ impl WorkspaceView {
                         return;
                     }
                     let page_count = pages.len();
-                    {
-                        let doc = this.active_doc_mut();
-                        doc.compiled_version = version;
-                        doc.pages = pages;
-                        doc.page_sizes = sizes;
-                        doc.last_output = Some(output);
-                        doc.compile_status = status;
-                        doc.engine_diagnostics = diagnostics;
+                    // The output belongs to the preview entry: the pinned
+                    // document's own slots while its tab is open, the
+                    // workspace-level slots while it compiles from disk, and
+                    // the active document's when nothing is pinned.
+                    match this.pinned_doc_index() {
+                        Some(ix) => {
+                            let doc = &mut this.documents[ix];
+                            doc.compiled_version = version;
+                            doc.pages = pages;
+                            doc.page_sizes = sizes;
+                            doc.last_output = Some(output);
+                            doc.compile_status = status;
+                            doc.engine_diagnostics = diagnostics;
+                        }
+                        None if this.pinned_entry.is_some() => {
+                            this.pinned_pages = pages;
+                            this.pinned_page_sizes = sizes;
+                            this.pinned_last_output = Some(output);
+                            this.pinned_status = status;
+                            this.pinned_engine_diagnostics = diagnostics;
+                        }
+                        None => {
+                            let doc = this.active_doc_mut();
+                            doc.compiled_version = version;
+                            doc.pages = pages;
+                            doc.page_sizes = sizes;
+                            doc.last_output = Some(output);
+                            doc.compile_status = status;
+                            doc.engine_diagnostics = diagnostics;
+                        }
                     }
                     *this.page_bounds.lock().unwrap() = vec![None; page_count];
-                    if !this.lsp_bridge_ready {
+                    // Squiggles only when the compiled entry describes the
+                    // text on screen: the pinned entry's diagnostics speak
+                    // another file's byte space.
+                    if !this.lsp_bridge_ready && this.entry_on_active_tab() {
                         let text = this.editor_text(cx);
                         this.apply_editor_diagnostics(&text, cx);
                     }
@@ -771,8 +947,13 @@ impl WorkspaceView {
                     // The reverse follow acknowledges the caret into
                     // `synced_cursor_byte` (see `sync_editor_to_preview`), so
                     // a recompile never yanks the preview away from a page
-                    // the user scrolled to.
-                    if this.settings.scroll_sync && this.synced_cursor_byte != Some(cursor) {
+                    // the user scrolled to. While the entry is pinned
+                    // elsewhere, the caret and the output live in different
+                    // files and the follow stays off.
+                    if this.settings.scroll_sync
+                        && this.entry_on_active_tab()
+                        && this.synced_cursor_byte != Some(cursor)
+                    {
                         this.sync_preview_to_cursor(cx);
                     }
                     cx.notify();
@@ -969,10 +1150,63 @@ impl WorkspaceView {
         self.active_doc().editor.read(cx).value().to_string()
     }
 
-    fn submit_engine(&mut self, text: String) -> u64 {
-        let submission = self.engine.submit(text);
+    /// Compile the current preview entry and wake the thread. This owns the
+    /// engine's disk root as well: it must describe the entry's directory so
+    /// the entry's own imports resolve, which matters as soon as a pin
+    /// points the entry away from the active tab.
+    fn submit_entry(&mut self, cx: &Context<Self>) -> u64 {
+        let (text, buffers, root) = self.entry_compile_inputs(cx);
+        self.engine.set_root_dir(root);
+        let submission = self.engine.submit_with_buffers(text, buffers);
         self.latest_submission = submission;
         submission
+    }
+
+    /// Source, shadow buffers and disk root of the current preview entry.
+    /// With a pin the entry is the pinned file -- its tab's live buffer when
+    /// the tab is open, its disk content otherwise -- and open tabs under
+    /// the entry's directory shadow their disk copies, so an imported file
+    /// being edited reflects without a save. Without a pin the entry is the
+    /// active document, exactly as before the pin existed.
+    fn entry_compile_inputs(&self, cx: &App) -> (String, Vec<(String, String)>, Option<PathBuf>) {
+        let Some(pinned) = self.pinned_entry.clone() else {
+            let doc = self.active_doc();
+            return (
+                doc.editor_text(cx),
+                Vec::new(),
+                document_root(doc.file_path.as_deref()),
+            );
+        };
+        let text = match self.pinned_doc_index() {
+            Some(ix) => self.documents[ix].editor_text(cx),
+            None => std::fs::read_to_string(&pinned).unwrap_or_default(),
+        };
+        let buffers = self.open_buffer_shadows(&pinned, cx);
+        (text, buffers, document_root(Some(&pinned)))
+    }
+
+    /// Live buffers of open tabs other than the entry itself, as
+    /// `(entry-relative virtual path, text)` pairs for the engine to overlay
+    /// on disk. Files outside the entry's directory tree cannot be addressed
+    /// by the entry's relative imports and are skipped, as are untitled
+    /// tabs.
+    fn open_buffer_shadows(&self, entry: &Path, cx: &App) -> Vec<(String, String)> {
+        let Some(root) = entry.parent() else {
+            return Vec::new();
+        };
+        self.documents
+            .iter()
+            .filter_map(|doc| {
+                let path = doc.file_path.as_deref()?;
+                if path == entry {
+                    // The entry itself is the submitted source, never a
+                    // shadow.
+                    return None;
+                }
+                let vpath = relative_vpath(root, path)?;
+                Some((vpath, doc.editor_text(cx)))
+            })
+            .collect()
     }
 
     fn modal_open(&self) -> bool {
@@ -1023,23 +1257,45 @@ impl WorkspaceView {
 
     #[doc(hidden)]
     pub fn compile_status_for_testing(&self) -> CompileStatus {
-        self.active_doc().compile_status.clone()
+        self.entry_status().clone()
     }
 
-    /// Error and warning counts for whichever diagnostics source is live.
+    /// The pinned preview entry path, exposed for UI verification of the
+    /// pin commands and their visible markers.
+    #[doc(hidden)]
+    pub fn pinned_entry_for_testing(&self) -> Option<PathBuf> {
+        self.pinned_entry.clone()
+    }
+
+    /// Error and warning counts for whichever diagnostics source is live,
+    /// scoped to the preview entry like the diagnostics panel.
     pub(crate) fn diagnostic_counts(&self) -> DiagnosticCounts {
-        let doc = self.active_doc();
         let mut counts = DiagnosticCounts::default();
-        if self.lsp_bridge_ready {
-            for entry in &doc.lsp_diagnostics {
-                counts.add(entry.severity);
+        match self.pinned_doc_index() {
+            Some(ix) => {
+                let doc = &self.documents[ix];
+                if self.lsp_bridge_ready {
+                    for entry in &doc.lsp_diagnostics {
+                        counts.add(entry.severity);
+                    }
+                } else {
+                    add_engine_counts(&mut counts, &doc.engine_diagnostics);
+                }
             }
-        } else {
-            for diagnostic in &doc.engine_diagnostics {
-                counts.add(match diagnostic.severity {
-                    Severity::Error => 1,
-                    Severity::Warning => 2,
-                });
+            // A closed pinned entry has no language-server entry; only the
+            // engine artifacts exist for it.
+            None if self.pinned_entry.is_some() => {
+                add_engine_counts(&mut counts, &self.pinned_engine_diagnostics);
+            }
+            None => {
+                let doc = self.active_doc();
+                if self.lsp_bridge_ready {
+                    for entry in &doc.lsp_diagnostics {
+                        counts.add(entry.severity);
+                    }
+                } else {
+                    add_engine_counts(&mut counts, &doc.engine_diagnostics);
+                }
             }
         }
         counts
@@ -1064,9 +1320,11 @@ impl WorkspaceView {
         if ix == self.active {
             // Live preview off pauses the compile pipeline; the language
             // server still receives every change, so diagnostics keep
-            // flowing.
+            // flowing. The compile targets the preview entry: while a pin
+            // points at another file, editing an imported chapter keeps
+            // recompiling the pinned document (through the shadowed buffer).
             if self.settings.live_preview {
-                self.submit_engine(text.clone());
+                self.submit_entry(cx);
             }
             if let Some(lsp) = self.lsp.as_ref() {
                 lsp.client
@@ -1201,6 +1459,11 @@ impl WorkspaceView {
                 .iter()
                 .map(|d| (d.range, d.message.clone(), d.severity))
                 .collect::<Vec<_>>()
+        } else if !self.entry_on_active_tab() {
+            // The preview entry is pinned to another file: its engine
+            // diagnostics speak that file's byte space and must not be
+            // painted onto this tab's text.
+            Vec::new()
         } else {
             doc.engine_diagnostics
                 .iter()
@@ -1375,6 +1638,28 @@ impl WorkspaceView {
             window,
             cx,
         );
+    }
+
+    /// Jump to a byte of the preview entry's source: the landing point of
+    /// the click-to-source jump. While a pin points at a background tab,
+    /// that tab comes forward first -- the byte belongs to its text space.
+    /// A pinned file compiling from disk has no editor to receive the jump
+    /// and does nothing.
+    pub(crate) fn jump_to_entry_byte(
+        &mut self,
+        byte: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.pinned_doc_index() {
+            Some(ix) if ix != self.active => self.switch_to_tab(ix, window, cx),
+            Some(_) => {}
+            // No pin: the entry is the active document. A pin without an
+            // open tab: no editor to jump into.
+            None if self.pinned_entry.is_some() => return,
+            None => {}
+        }
+        self.jump_to_byte(byte, window, cx);
     }
 
     /// Move the cursor without touching the history stacks: the restore
@@ -1755,20 +2040,19 @@ impl WorkspaceView {
         self.documents.get(ix).map(|doc| doc.dirty)
     }
 
-    /// Page count of the active document's last compile, exposed for UI
-    /// verification that the preview follows tab switches.
+    /// Page count of the preview entry's last compile, exposed for UI
+    /// verification that the preview follows tab switches and the pin.
     #[doc(hidden)]
     pub fn preview_page_count_for_testing(&self) -> usize {
-        self.active_doc().pages.len()
+        self.entry_pages().len()
     }
 
-    /// Number of engine errors of the active document (what the compile
-    /// state and the diagnostics fallback report), exposed for UI
-    /// verification that diagnostics follow tab switches.
+    /// Number of engine errors of the preview entry (what the compile state
+    /// and the diagnostics fallback report), exposed for UI verification
+    /// that diagnostics follow tab switches and the pin.
     #[doc(hidden)]
     pub fn engine_error_count_for_testing(&self) -> usize {
-        self.active_doc()
-            .engine_diagnostics
+        self.entry_engine_diagnostics()
             .iter()
             .filter(|d| d.severity == Severity::Error)
             .count()
@@ -1826,7 +2110,6 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.document_generation = self.document_generation.wrapping_add(1);
-        let root_dir = document_root(path.as_deref());
         {
             // Replacing in place mints a fresh untitled identity so the
             // document never shares a URI or label with another tab.
@@ -1860,19 +2143,12 @@ impl WorkspaceView {
             doc.cursor_history = CursorHistory::default();
             doc.compile_status = CompileStatus::Compiling;
         }
-        self.page_bounds.lock().unwrap().clear();
         // The follow state belongs to the old document; the viewport returns
         // to the top and the next caret move re-establishes the follow. A
         // pending reverse sync dies with the document too: its wheel gesture
         // must not scroll the editor onto a stale page.
-        self.preview_scroll
-            .set_offset(gpui::point(px(0.0), px(0.0)));
-        self.synced_cursor_byte = None;
-        self.scheduled_cursor_byte = None;
-        self.reverse_scroll_version += 1;
-        self.reverse_scroll_baseline_y = 0.0;
-        self.engine.set_root_dir(root_dir);
-        self.submit_engine(text.clone());
+        self.reset_preview_follow();
+        self.submit_entry(cx);
         self.lsp_sync_document_uri(self.active, &text, cx);
         self.apply_editor_diagnostics(&text, cx);
         self.focus_editor(window, cx);
@@ -1930,31 +2206,24 @@ impl WorkspaceView {
         self.activate_document(window, cx);
     }
 
-    /// Point every document-scoped surface at the active tab: the engine
-    /// root and compile queue, the language-server entry and editor
-    /// providers, the preview follow state and the cursor label. Called
-    /// after a tab switch or a freshly opened tab.
+    /// Point every document-scoped surface at the active tab: the compile
+    /// queue (at the current preview entry), the language-server entry and
+    /// editor providers, the preview follow state and the cursor label.
+    /// Called after a tab switch or a freshly opened tab. The compile entry
+    /// is not the active tab while a pin points elsewhere: the preview keeps
+    /// compiling the pinned document across tab switches.
     fn activate_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ix = self.active;
         let text = self.documents[ix].editor_text(cx);
-        {
-            let doc = &mut self.documents[ix];
-            doc.compile_status = CompileStatus::Compiling;
-            let root = document_root(doc.file_path.as_deref());
-            self.engine.set_root_dir(root);
-        }
-        self.submit_engine(text.clone());
+        self.documents[ix].compile_status = CompileStatus::Compiling;
+        self.submit_entry(cx);
         // Balanced per document: a switch never closes another tab's
         // server entry, so cross-file imports keep resolving.
         self.lsp_sync_document_uri(ix, &text, cx);
         // The follow state belongs to whatever was on screen before; the
         // viewport returns to the top and the next caret move or compile
         // re-establishes the follow.
-        self.page_bounds.lock().unwrap().clear();
-        self.preview_scroll
-            .set_offset(gpui::point(px(0.0), px(0.0)));
-        self.synced_cursor_byte = None;
-        self.scheduled_cursor_byte = None;
+        self.reset_preview_follow();
         self.cursor_status.update(cx, |status, cx| {
             let editor = self.documents[ix].editor.clone();
             status.set_editor(editor, cx);
@@ -1986,32 +2255,44 @@ impl WorkspaceView {
     /// Remove a document from the tab list once any confirmation is
     /// settled. `ix` must be re-resolved from the id by the caller.
     fn close_document_at(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        // A pinned tab can close while the pin survives: the entry then
+        // compiles from disk and its output moves into workspace slots.
+        let closed_pin = self.documents[ix].file_path.is_some()
+            && self.pinned_entry.as_deref() == self.documents[ix].file_path.as_deref();
         self.lsp_close_document(ix);
         self.documents.remove(ix);
         if self.documents.is_empty() {
             // The workspace never shows zero tabs: a fresh empty document
             // takes the closed one's place.
             self.open_document_tab(String::new(), None, window, cx);
-            return;
-        }
-        self.document_generation = self.document_generation.wrapping_add(1);
-        if ix < self.active {
-            // The closed tab sat before the active one: the visible
-            // document itself shifted one slot left.
-            self.active -= 1;
-            return;
-        }
-        if ix == self.active || self.active >= self.documents.len() {
-            // The visible tab is gone: its neighbour takes the screen.
-            if self.active >= self.documents.len() {
-                self.active = self.documents.len() - 1;
+        } else {
+            self.document_generation = self.document_generation.wrapping_add(1);
+            if ix < self.active {
+                // The closed tab sat before the active one: the visible
+                // document itself shifted one slot left.
+                self.active -= 1;
+            } else if ix == self.active || self.active >= self.documents.len() {
+                // The visible tab is gone: its neighbour takes the screen.
+                if self.active >= self.documents.len() {
+                    self.active = self.documents.len() - 1;
+                }
+                self.activate_document(window, cx);
+            } else {
+                // A background tab behind the active one closed: nothing
+                // moves.
+                self.focus_editor(window, cx);
+                cx.notify();
             }
-            self.activate_document(window, cx);
-            return;
         }
-        // A background tab behind the active one closed: nothing moves.
-        self.focus_editor(window, cx);
-        cx.notify();
+        if closed_pin {
+            // The pinned tab is gone; recompile from disk so the preview
+            // keeps showing the pinned document, now via the workspace
+            // slots.
+            self.clear_pinned_slots();
+            self.reset_preview_follow();
+            self.submit_entry(cx);
+            cx.notify();
+        }
     }
 
     /// Save document `ix` (through Save As when untitled), then close it.
@@ -2137,7 +2418,8 @@ impl WorkspaceView {
     fn save_document_to(&mut self, ix: usize, path: PathBuf, cx: &mut Context<Self>) -> bool {
         let path = absolute_path(path);
         let text = self.documents[ix].editor_text(cx);
-        let path_changed = self.documents[ix].file_path.as_deref() != Some(path.as_path());
+        let old_path = self.documents[ix].file_path.clone();
+        let path_changed = old_path.as_deref() != Some(path.as_path());
         match write_document_atomic(&path, &text) {
             Ok(()) => {
                 {
@@ -2146,13 +2428,16 @@ impl WorkspaceView {
                     doc.saved_digest = Some(digest(&text));
                     doc.dirty = false;
                 }
+                // A pinned entry follows its document through Save As: the
+                // pin names the document, not one particular path.
+                if self.pinned_entry.as_deref() == old_path.as_deref() {
+                    self.pinned_entry = Some(path.clone());
+                }
                 self.record_recent_file(&path, cx);
                 if path_changed {
                     self.documents[ix].compile_status = CompileStatus::Compiling;
                     if ix == self.active {
-                        self.engine
-                            .set_root_dir(document_root(Some(path.as_path())));
-                        self.submit_engine(text.clone());
+                        self.submit_entry(cx);
                         self.apply_editor_diagnostics(&text, cx);
                     }
                     self.lsp_sync_document_uri(ix, &text, cx);
@@ -2402,9 +2687,10 @@ impl WorkspaceView {
         if self.modal_open() {
             return;
         }
-        // Export must reflect the live editor even when automatic preview
-        // compilation is paused.
-        self.submit_engine(self.editor_text(cx));
+        // Export must reflect the current preview entry even when automatic
+        // preview compilation is paused, so the exported document is the one
+        // the user has been looking at.
+        self.submit_entry(cx);
         let engine = Arc::clone(&self.engine);
         let task = cx.background_spawn(async move { engine.export_pdf(Duration::from_secs(10)) });
         cx.spawn(async move |this, cx| {
@@ -2462,7 +2748,9 @@ impl WorkspaceView {
     ) {
         let document = self.active_doc().file_path.clone();
         let engine = Arc::clone(&self.engine);
-        self.submit_engine(self.editor_text(cx));
+        // Like the PDF path, PNG export follows the preview entry so the
+        // exported pages match what the preview shows.
+        self.submit_entry(cx);
         let task = cx.background_spawn(async move {
             let output = engine
                 .compile_blocking(Duration::from_secs(30))
@@ -2790,8 +3078,8 @@ impl WorkspaceView {
         self.settings.live_preview
     }
 
-    /// Toggle live preview and persist the choice. Re-enabling submits the
-    /// current text once so the preview catches up instead of waiting for
+    /// Toggle live preview and persist the choice. Re-enabling compiles the
+    /// preview entry once so the preview catches up instead of waiting for
     /// the next keystroke;「重新编译」keeps working either way.
     pub(crate) fn toggle_live_preview(&mut self, cx: &mut Context<Self>) {
         if self.modal_open() {
@@ -2799,7 +3087,7 @@ impl WorkspaceView {
         }
         self.settings.live_preview = !self.settings.live_preview;
         if self.settings.live_preview {
-            self.submit_engine(self.editor_text(cx));
+            self.submit_entry(cx);
         }
         self.save_settings();
         self.refresh_app_menus(cx);
@@ -2979,8 +3267,9 @@ impl WorkspaceView {
 
     /// The document tab strip at the top of the editor pane: one tab per
     /// open document, the active one highlighted, each with an unsaved dot
-    /// and a close button. Clicking a tab moves the whole document context
-    /// (editor, preview, diagnostics, language server) at once.
+    /// and a close button, the pinned entry's tab carrying a pin mark.
+    /// Clicking a tab moves the whole document context (editor, preview,
+    /// diagnostics, language server) at once.
     fn render_tab_strip(&self, cx: &Context<Self>) -> TabBar {
         let theme = cx.theme().clone();
         let workspace = cx.entity().downgrade();
@@ -2997,12 +3286,27 @@ impl WorkspaceView {
             let id = doc.id;
             let label: SharedString = tab_label(doc).into();
             let dirty = doc.dirty;
+            // The pinned entry's tab carries the pin mark so the entry stays
+            // identifiable while other tabs are on screen.
+            let pinned =
+                doc.file_path.is_some() && self.pinned_entry.as_deref() == doc.file_path.as_deref();
             bar = bar.child(
                 Tab::new()
                     .debug_selector(move || format!("doc-tab-{ix}"))
                     .aria_label(format!("标签 {label}"))
                     .label(label)
                     .selected(ix == self.active)
+                    .when(pinned, |tab| {
+                        tab.prefix(
+                            div().id(("tab-pin", ix)).flex_none().mr_1().child(
+                                crate::assets::Lucide::Pin
+                                    .svg()
+                                    .flex_none()
+                                    .size(px(12.0))
+                                    .text_color(theme.muted_foreground),
+                            ),
+                        )
+                    })
                     .when(dirty, |tab| {
                         tab.prefix(
                             div()
@@ -3219,48 +3523,34 @@ impl WorkspaceView {
     }
 
     pub(crate) fn effective_diagnostics(&self, cx: &App) -> Vec<DiagEntry> {
+        // The panel reports the preview entry's results, so its scope always
+        // matches what the preview compiled. Without a pin the entry is the
+        // active document and nothing changes.
+        if let Some(ix) = self.pinned_doc_index() {
+            let doc = &self.documents[ix];
+            if self.lsp_bridge_ready {
+                return doc.lsp_diagnostics.clone();
+            }
+            let text = doc.editor_text(cx);
+            return convert_engine_diagnostics(&doc.engine_diagnostics, &text);
+        }
+        if self.pinned_entry.is_some() {
+            // The pinned file compiles from disk; its text is re-read here
+            // for the byte-range conversion, mirroring what the compile was
+            // seeded with.
+            let text = self
+                .pinned_entry
+                .as_deref()
+                .and_then(|path| std::fs::read_to_string(path).ok())
+                .unwrap_or_default();
+            return convert_engine_diagnostics(&self.pinned_engine_diagnostics, &text);
+        }
         let doc = self.active_doc();
         if self.lsp_bridge_ready {
             doc.lsp_diagnostics.clone()
         } else {
             let text = doc.editor_text(cx);
-            doc.engine_diagnostics
-                .iter()
-                .filter_map(|d| {
-                    let (range, line_label) = if d.file.is_some() {
-                        // External-file byte ranges cannot be converted with
-                        // the main document's text. The row stays informative
-                        // and displays the originating path instead.
-                        (
-                            lsp_types::Range {
-                                start: lsp_types::Position {
-                                    line: 0,
-                                    character: 0,
-                                },
-                                end: lsp_types::Position {
-                                    line: 0,
-                                    character: 0,
-                                },
-                            },
-                            String::new(),
-                        )
-                    } else {
-                        let byte_range = d.range.clone()?;
-                        let range = bridge::byte_range_to_lsp_range(&text, byte_range)?;
-                        (range, (range.start.line + 1).to_string())
-                    };
-                    Some(DiagEntry {
-                        severity: match d.severity {
-                            Severity::Error => 1,
-                            Severity::Warning => 2,
-                        },
-                        message: d.message.clone(),
-                        range,
-                        line_label,
-                        file: d.file.clone(),
-                    })
-                })
-                .collect()
+            convert_engine_diagnostics(&doc.engine_diagnostics, &text)
         }
     }
 }
@@ -3455,6 +3745,10 @@ impl Render for WorkspaceView {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &RevealInFinder, _, _| this.reveal_current_document()))
+            .on_action(cx.listener(|this, _: &PinPreviewEntry, _, cx| this.pin_preview_entry(cx)))
+            .on_action(
+                cx.listener(|this, _: &UnpinPreviewEntry, _, cx| this.unpin_preview_entry(cx)),
+            )
             .on_action(cx.listener(|this, _: &Save, window, cx| this.handle_save(window, cx)))
             .on_action(cx.listener(|this, _: &SaveAs, window, cx| this.handle_save_as(window, cx)))
             .on_action(cx.listener(|this, _: &ExportPdf, _, cx| this.handle_export_pdf(cx)))
@@ -3469,8 +3763,14 @@ impl Render for WorkspaceView {
                 if this.modal_open() {
                     return;
                 }
-                this.submit_engine(this.editor_text(cx));
-                this.active_doc_mut().compile_status = CompileStatus::Compiling;
+                this.submit_entry(cx);
+                // The status surfaces report the entry; flip whichever slot
+                // currently carries it.
+                match this.pinned_doc_index() {
+                    Some(ix) => this.documents[ix].compile_status = CompileStatus::Compiling,
+                    None if this.pinned_entry.is_some() => this.clear_pinned_slots(),
+                    None => this.active_doc_mut().compile_status = CompileStatus::Compiling,
+                }
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &ZoomIn, window, cx| {
@@ -3963,6 +4263,23 @@ fn document_root(path: Option<&Path>) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+/// Virtual path of `path` under `root` in the engine's project form: a
+/// leading slash with forward-slash separators (`/chapters/b.typ`). `None`
+/// when `path` does not live inside `root` or is the root itself, and for
+/// paths with non-UTF-8 components.
+fn relative_vpath(root: &Path, path: &Path) -> Option<String> {
+    let relative = path.strip_prefix(root).ok()?;
+    if relative.as_os_str().is_empty() {
+        return None;
+    }
+    let mut vpath = String::new();
+    for component in relative.components() {
+        vpath.push('/');
+        vpath.push_str(component.as_os_str().to_str()?);
+    }
+    Some(vpath)
+}
+
 /// Resolve a user-supplied path against the current directory so LSP URIs and
 /// Typst resource roots are always absolute.
 fn absolute_path(path: PathBuf) -> PathBuf {
@@ -3981,6 +4298,60 @@ fn lsp_range(range: tw_lsp::LspRange) -> lsp_types::Range {
             character: range.end.character,
         },
     }
+}
+
+/// Accumulate engine diagnostics into the badge counts, with the same
+/// severity mapping the diagnostics panel uses.
+fn add_engine_counts(counts: &mut DiagnosticCounts, diagnostics: &[tw_typst_engine::Diagnostic]) {
+    for diagnostic in diagnostics {
+        counts.add(match diagnostic.severity {
+            Severity::Error => 1,
+            Severity::Warning => 2,
+        });
+    }
+}
+
+/// Convert the entry's engine diagnostics into panel rows against `text`.
+/// Byte ranges for diagnostics in other files cannot be converted with this
+/// text; those rows stay informative and display the originating path.
+fn convert_engine_diagnostics(
+    diagnostics: &[tw_typst_engine::Diagnostic],
+    text: &str,
+) -> Vec<DiagEntry> {
+    diagnostics
+        .iter()
+        .filter_map(|d| {
+            let (range, line_label) = if d.file.is_some() {
+                (
+                    lsp_types::Range {
+                        start: lsp_types::Position {
+                            line: 0,
+                            character: 0,
+                        },
+                        end: lsp_types::Position {
+                            line: 0,
+                            character: 0,
+                        },
+                    },
+                    String::new(),
+                )
+            } else {
+                let byte_range = d.range.clone()?;
+                let range = bridge::byte_range_to_lsp_range(text, byte_range)?;
+                (range, (range.start.line + 1).to_string())
+            };
+            Some(DiagEntry {
+                severity: match d.severity {
+                    Severity::Error => 1,
+                    Severity::Warning => 2,
+                },
+                message: d.message.clone(),
+                range,
+                line_label,
+                file: d.file.clone(),
+            })
+        })
+        .collect()
 }
 
 #[cfg(test)]

@@ -26,10 +26,12 @@ impl WorkspaceView {
         cx: &mut gpui::Context<Self>,
     ) -> gpui::Div {
         let theme = cx.theme().clone();
-        let doc = self.active_doc();
-        let footer_text = preview_footer_text(&doc.compile_status, doc.pages.len());
-        let failed = matches!(doc.compile_status, CompileStatus::Failed(_));
-        let pages = doc.pages.clone();
+        // The pane renders the preview entry: the pinned document while a
+        // pin is set, the active document otherwise.
+        let status = self.entry_status().clone();
+        let footer_text = preview_footer_text(&status, self.entry_pages().len());
+        let failed = matches!(status, CompileStatus::Failed(_));
+        let pages = self.entry_pages().to_vec();
         let bounds_store = Arc::clone(&self.page_bounds);
 
         v_flex()
@@ -136,7 +138,7 @@ impl WorkspaceView {
         // sensible default applies before the first measurement lands.
         let pane_w = self.preview_pane_content_width();
         let zoom = f64::from(self.settings.zoom);
-        let page_sizes = self.active_doc().page_sizes.clone();
+        let page_sizes = self.entry_page_sizes().to_vec();
 
         let mut items = Vec::new();
         for (i, image) in pages.iter().enumerate() {
@@ -229,8 +231,7 @@ impl WorkspaceView {
     pub(crate) fn preview_display_heights(&self) -> Vec<f64> {
         let pane_w = self.preview_pane_content_width();
         let zoom = f64::from(self.settings.zoom);
-        self.active_doc()
-            .page_sizes
+        self.entry_page_sizes()
             .iter()
             .map(|(w_pt, h_pt)| {
                 crate::bridge::display_page_size(pane_w, zoom as f32, *w_pt, *h_pt)
@@ -249,7 +250,13 @@ impl WorkspaceView {
         if !self.settings.scroll_sync {
             return;
         }
-        let Some(output) = self.active_doc().last_output.clone() else {
+        // While the entry is pinned to another file, caret bytes and the
+        // compiled output belong to different texts: the follow would map
+        // offsets across documents, so it stays off.
+        if !self.entry_on_active_tab() {
+            return;
+        }
+        let Some(output) = self.entry_output() else {
             return;
         };
         let Some(point) = output.jump_from_cursor(byte) else {
@@ -281,6 +288,11 @@ impl WorkspaceView {
     /// and cannot bounce the preview back to the caret's page.
     pub(crate) fn schedule_cursor_sync(&mut self, cx: &mut gpui::Context<Self>) {
         if !self.settings.scroll_sync {
+            return;
+        }
+        // Same scope rule as the follow itself: a pinned entry on another
+        // tab shares no byte space with the caret.
+        if !self.entry_on_active_tab() {
             return;
         }
         let byte = self.active_doc().editor.read(cx).cursor();
@@ -355,12 +367,17 @@ impl WorkspaceView {
         if !self.settings.scroll_sync {
             return;
         }
+        // The pinned-entry scope rule of the forward follow applies here
+        // too: without one text space there is no honest byte to scroll to.
+        if !self.entry_on_active_tab() {
+            return;
+        }
         // The viewport must actually have moved since the wheel burst
         // started (see `note_preview_user_scroll`).
         if self.preview_scroll.offset().y.to_f64() == self.reverse_scroll_baseline_y {
             return;
         }
-        let Some(output) = self.active_doc().last_output.clone() else {
+        let Some(output) = self.entry_output() else {
             return;
         };
         // The jump data must describe the newest submitted source: an older
@@ -647,7 +664,7 @@ fn handle_page_click(
     cx: &mut gpui::Context<WorkspaceView>,
 ) {
     let Some(bounds) = bounds else { return };
-    let Some(output) = this.active_doc().last_output.clone() else {
+    let Some(output) = this.entry_output() else {
         return;
     };
     let Some(page_image) = output.pages.get(page) else {
@@ -667,7 +684,9 @@ fn handle_page_click(
     };
     if let Some(range) = output.jump_from_click(page, x, y) {
         let start = range.start;
-        this.jump_to_byte(start, window, cx);
+        // The byte belongs to the preview entry's source; with a pin on a
+        // background tab, that tab comes forward first.
+        this.jump_to_entry_byte(start, window, cx);
     }
 }
 

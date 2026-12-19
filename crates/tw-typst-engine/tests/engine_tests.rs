@@ -670,3 +670,93 @@ fn set_root_dir_redirects_sibling_imports() {
     );
     assert_eq!(resolved.pages.len(), 1, "the imported content renders");
 }
+
+// A pinned-entry compile: the entry imports a sibling whose editor buffer
+// differs from disk. The buffer must win, and clearing the buffers (a plain
+// submit) must fall back to the disk content again.
+#[test]
+fn buffers_override_imported_files_until_cleared() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("util.typ"), "= 磁盘版本\n正文\n").unwrap();
+
+    let engine = Engine::new(EngineConfig {
+        root_dir: Some(dir.path().to_path_buf()),
+        ..EngineConfig::default()
+    })
+    .expect("engine creation succeeds");
+
+    let entry = "#set page(width: 200pt, height: 400pt, margin: 8pt)\n#include \"util.typ\"\n";
+    // The buffer turns the included file into two pages; the disk copy stays
+    // at one, so the page count tells which content the compile saw.
+    let edited = "= 缓冲版本\n\n#pagebreak()\n第二页\n".to_owned();
+    engine.submit_with_buffers(
+        entry.to_owned(),
+        vec![("util.typ".to_owned(), edited.clone())],
+    );
+    let output = engine.compile_blocking(TIMEOUT).expect("compile succeeds");
+    assert!(
+        errors(&output).is_empty(),
+        "unexpected compile errors: {:?}",
+        errors(&output)
+            .iter()
+            .map(|diag| &diag.message)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        output.pages.len(),
+        2,
+        "the edited buffer, not the disk file, must be compiled"
+    );
+
+    // A plain submit carries no buffers: the disk content compiles again.
+    engine.submit(entry.to_owned());
+    let output = engine.compile_blocking(TIMEOUT).expect("compile succeeds");
+    assert!(
+        errors(&output).is_empty(),
+        "unexpected compile errors: {:?}",
+        errors(&output)
+            .iter()
+            .map(|diag| &diag.message)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(output.pages.len(), 1, "the disk content is back");
+}
+
+// Compiling a file that is not the previously submitted one as the entry
+// works, and the jump data of the output resolves against that entry text:
+// the cursor byte round-trips through the page position back to the same
+// source line.
+#[test]
+fn pinned_entry_jump_data_matches_the_entry_source() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("util.typ"), "= 附页\n附页内容\n").unwrap();
+
+    let engine = Engine::new(EngineConfig {
+        root_dir: Some(dir.path().to_path_buf()),
+        ..EngineConfig::default()
+    })
+    .expect("engine creation succeeds");
+
+    // Some other document compiles first, like an active tab would.
+    engine.submit("= 别的文档\n".to_owned());
+    engine.compile_blocking(TIMEOUT).expect("compile succeeds");
+
+    let entry = "#set page(width: 200pt, height: 400pt, margin: 8pt)\n= 入口标题\n入口正文\n\n#pagebreak()\n#include \"util.typ\"\n";
+    engine.submit(entry.to_owned());
+    let output = engine.compile_blocking(TIMEOUT).expect("compile succeeds");
+    assert!(errors(&output).is_empty(), "{:?}", output.diagnostics);
+    assert_eq!(output.pages.len(), 2, "the entry plus the included page");
+
+    let marker = entry.find("入口标题").expect("marker in the entry text");
+    let point = output
+        .jump_from_cursor(marker)
+        .expect("the entry cursor maps onto a page");
+    let range = output
+        .jump_from_click(point.page, point.x_px, point.y_px)
+        .expect("the rendered position maps back into the entry source");
+
+    assert!(
+        range.start <= marker && marker <= range.end,
+        "the click must land back on the entry's marker node, got {range:?}"
+    );
+}

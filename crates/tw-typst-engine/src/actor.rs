@@ -22,9 +22,15 @@ use crate::world::{FontStore, TwWorld};
 pub(crate) const EVENT_CAPACITY: usize = 16;
 
 pub(crate) enum Cmd {
-    /// Replace the main source. Multiple pending submits collapse into one
-    /// compile of the newest source.
-    Submit { source: String, submission: u64 },
+    /// Replace the main source. `buffers` are in-memory replacements for
+    /// project files (virtual path, text), letting unsaved editor buffers
+    /// take part in the compile. Multiple pending submits collapse into one
+    /// compile of the newest source and its buffers.
+    Submit {
+        source: String,
+        buffers: Vec<(String, String)>,
+        submission: u64,
+    },
     /// Change the disk root used to resolve includes, images and other
     /// relative resources.
     SetRoot { root_dir: Option<PathBuf> },
@@ -55,6 +61,10 @@ pub(crate) fn spawn(actor: Actor) {
         .spawn(move || run(actor));
 }
 
+/// A queued compile request: submission token, entry source, and the shadow
+/// buffers overlaying the entry's project files.
+type PendingSubmit = (u64, String, Vec<(String, String)>);
+
 fn run(actor: Actor) {
     let Actor {
         fonts,
@@ -67,20 +77,24 @@ fn run(actor: Actor) {
     } = actor;
 
     let mut world = TwWorld::new(fonts, root_dir, package_cache_dirs, String::new());
-    let mut pending: Option<(u64, String)> = None;
+    let mut pending: Option<PendingSubmit> = None;
     let mut pending_root: Option<Option<PathBuf>> = None;
     let mut waiters: Vec<Sender<Arc<CompileOutput>>> = Vec::new();
     let mut pdf_replies: Vec<Sender<Result<Vec<u8>, EngineError>>> = Vec::new();
     let mut version: u64 = 0;
     let mut current_submission: u64 = 0;
 
-    let drain = |pending: &mut Option<(u64, String)>,
+    let drain = |pending: &mut Option<PendingSubmit>,
                  pending_root: &mut Option<Option<PathBuf>>,
                  waiters: &mut Vec<Sender<Arc<CompileOutput>>>,
                  pdf_replies: &mut Vec<Sender<Result<Vec<u8>, EngineError>>>,
                  cmd: Cmd| {
         match cmd {
-            Cmd::Submit { source, submission } => *pending = Some((submission, source)),
+            Cmd::Submit {
+                source,
+                buffers,
+                submission,
+            } => *pending = Some((submission, source, buffers)),
             Cmd::SetRoot { root_dir } => *pending_root = Some(root_dir),
             Cmd::Compile { reply } => waiters.push(reply),
             Cmd::ExportPdf { reply } => pdf_replies.push(reply),
@@ -112,8 +126,9 @@ fn run(actor: Actor) {
         }
 
         let has_source = pending.is_some();
-        if let Some((submission, source)) = pending.take() {
+        if let Some((submission, source, buffers)) = pending.take() {
             world.set_source(source);
+            world.set_overrides(buffers.into_iter().collect());
             current_submission = submission;
         }
 

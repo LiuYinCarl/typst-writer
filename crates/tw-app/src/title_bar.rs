@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
+    Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::badge::Badge;
@@ -84,6 +84,30 @@ impl WorkspaceView {
                                 .bg(theme.muted_foreground)
                                 .tooltip(|window, cx| {
                                     Tooltip::new("已编辑，尚未存储").build(window, cx)
+                                }),
+                        )
+                    })
+                    // The pinned-entry mark: shown while any document is
+                    // pinned as the preview compile entry. The title bar
+                    // names the active document, which is not necessarily
+                    // the pinned one, so the tooltip carries the pinned
+                    // file's name.
+                    .when_some(self.pinned_entry.clone(), |this, pinned| {
+                        let label: SharedString =
+                            format!("预览入口：{}", document_title(Some(&pinned))).into();
+                        this.child(
+                            div()
+                                .id("pin-marker")
+                                .flex_none()
+                                .child(
+                                    Lucide::Pin
+                                        .svg()
+                                        .flex_none()
+                                        .size(px(14.0))
+                                        .text_color(theme.muted_foreground),
+                                )
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(label.clone()).build(window, cx)
                                 }),
                         )
                     }),
