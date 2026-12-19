@@ -1809,6 +1809,36 @@ fn insert_link_opens_the_dialog_overlay_and_closes(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn insert_link_uses_the_edited_display_text_for_a_selection(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.editor_entity().update(cx, |editor, cx| {
+                editor.set_value("旧文字".to_string(), window, cx);
+                editor.set_selections(vec![(0..9, false)], cx);
+            });
+        });
+    });
+    let _ = draw(vcx);
+
+    vcx.dispatch_action(tw_app::InsertLink);
+    let _ = draw(vcx);
+    vcx.simulate_input("https://example.com");
+    let text_input = vcx
+        .debug_bounds("link-text-input")
+        .expect("link text input");
+    vcx.simulate_click(text_input.center(), Modifiers::none());
+    vcx.simulate_keystrokes("cmd-a");
+    vcx.simulate_input("新文字");
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+
+    let text = vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)));
+    assert_eq!(text, "#link(\"https://example.com\")[新文字]");
+}
+
+#[gpui::test]
 fn insert_table_opens_the_dialog_overlay_and_closes(cx: &mut TestAppContext) {
     let (view, vcx) = setup(cx);
     vcx.simulate_resize(size(px(1200.), px(800.)));

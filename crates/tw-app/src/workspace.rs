@@ -1137,22 +1137,14 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let range = self.primary_selection(cx);
-        if range.is_empty() {
-            let snippet = crate::link_dialog::link_snippet(&url, &text);
-            self.apply_format(
-                |t, r| crate::insert::insert_literal(t, r, &snippet),
-                window,
-                cx,
-            );
-        } else {
-            let opener = format!("#link(\"{}\")[", crate::insert::escape_typst_string(&url));
-            self.apply_format(
-                move |t, r| crate::insert::wrap_selection_with(t, r, &opener, "]"),
-                window,
-                cx,
-            );
-        }
+        // The confirmed display text is authoritative for both an empty caret
+        // and an existing selection. An empty label falls back to the URL.
+        let snippet = crate::link_dialog::link_snippet(&url, &text);
+        self.apply_format(
+            |t, r| crate::insert::insert_literal(t, r, &snippet),
+            window,
+            cx,
+        );
         // The dialog held focus; typing belongs back in the document.
         self.focus_editor(window, cx);
         cx.notify();
@@ -1257,16 +1249,6 @@ impl WorkspaceView {
             .ok();
         })
         .detach();
-    }
-
-    /// The editor's primary selection as a byte range.
-    fn primary_selection(&self, cx: &App) -> std::ops::Range<usize> {
-        self.editor
-            .read(cx)
-            .selections()
-            .first()
-            .map(|(range, _)| range.clone())
-            .unwrap_or_default()
     }
 
     /// Show or hide the outline sidebar. Opening re-parses the live text so
