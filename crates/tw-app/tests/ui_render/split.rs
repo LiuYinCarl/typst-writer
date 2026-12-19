@@ -775,6 +775,19 @@ fn tab_drag_gesture_moves_a_document_between_groups(cx: &mut TestAppContext) {
         Some((beta_id, false, None)),
         "the drag lifted with no group hovered yet"
     );
+    // The lifted tab dims in its own strip, and no group is receptive yet
+    // (no hover claim, so no edge highlight either).
+    assert!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view
+            .tab_drag_source_for_testing(beta_id, false))),
+        "the primary strip's beta tab is the drag source"
+    );
+    assert!(
+        !vcx.update(|_, cx| view.read_with(cx, |view, _| view.tab_drag_receptive_for_testing(true))),
+        "no hovered group yet, so none is receptive"
+    );
+    assert!(vcx.debug_bounds("tab-drag-highlight").is_none());
+    assert!(vcx.debug_bounds("tab-drag-highlight-secondary").is_none());
 
     // Move over the secondary group: it claims the hover.
     vcx.simulate_mouse_move(target, MouseButton::Left, Modifiers::none());
@@ -784,6 +797,26 @@ fn tab_drag_gesture_moves_a_document_between_groups(cx: &mut TestAppContext) {
         vcx.update(|_, cx| view.read_with(cx, |view, _| view.tab_drag_for_testing())),
         Some((beta_id, false, Some(true))),
         "the secondary group claims the hover"
+    );
+    // The hovered target group shows the edge highlight; the source group
+    // stays unreceptive while the document still lives there.
+    assert!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.tab_drag_receptive_for_testing(true))),
+        "the secondary group would receive the drop"
+    );
+    assert!(
+        !vcx.update(
+            |_, cx| view.read_with(cx, |view, _| view.tab_drag_receptive_for_testing(false))
+        ),
+        "the source group never highlights"
+    );
+    assert!(
+        vcx.debug_bounds("tab-drag-highlight-secondary").is_some(),
+        "the target group's edge highlight renders"
+    );
+    assert!(
+        vcx.debug_bounds("tab-drag-highlight").is_none(),
+        "the source group carries no highlight"
     );
 
     // Release over the secondary group: beta migrates, the pointers swap,
@@ -796,6 +829,9 @@ fn tab_drag_gesture_moves_a_document_between_groups(cx: &mut TestAppContext) {
             .is_none()),
         "the release clears the drag state"
     );
+    let _ = draw(vcx);
+    assert!(vcx.debug_bounds("tab-drag-highlight-secondary").is_none());
+    assert!(vcx.debug_bounds("tab-drag-highlight").is_none());
     assert_eq!(
         vcx.update(|_, cx| view.read_with(cx, |view, _| view.secondary_active_for_testing())),
         Some(2),

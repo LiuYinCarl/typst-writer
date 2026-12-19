@@ -30,7 +30,7 @@ use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
     AnyElement, App, AppContext as _, Context, Div, DragMoveEvent, ElementId, Entity, EventEmitter,
-    Focusable as _, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
+    Focusable as _, FontWeight, Hsla, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, Pixels, PromptButton, PromptLevel, Render, Role, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, hsla,
     prelude::FluentBuilder as _, px,
@@ -89,7 +89,7 @@ use self::cursor_history::CursorHistory;
 use self::external_change::DiskSnapshot;
 #[cfg(test)]
 use self::external_change::{disk_differs, snapshot_differs};
-use self::tab_drag::{draggable_tab, drop_target_pane};
+use self::tab_drag::{draggable_tab, drop_target_pane, tab_drag_highlight};
 
 /// Document shown for a new/empty workspace.
 pub const DEFAULT_DOC: &str = r#"#set page(width: 600pt, height: 848.5pt, margin: 2cm)
@@ -2530,7 +2530,12 @@ impl WorkspaceView {
                     .size_full()
                     .relative()
                     .bg(theme.background)
-                    .child(content),
+                    .child(content)
+                    // The highlight paints last, so it stays visible over
+                    // the pane's own surfaces.
+                    .when(self.tab_drag_receptive(PaneFocus::Primary), |pane| {
+                        pane.child(tab_drag_highlight(theme.accent, "tab-drag-highlight"))
+                    }),
                 PaneFocus::Primary,
                 cx,
             ),
@@ -2566,11 +2571,14 @@ impl WorkspaceView {
             // identifiable while other tabs are on screen.
             let pinned =
                 doc.file_path.is_some() && self.pinned_entry.as_deref() == doc.file_path.as_deref();
+            // The lifted tab of this strip dims until the drag resolves.
+            let dragging = self.is_tab_drag_source(doc.id, PaneFocus::Primary);
             let tab = Tab::new()
                 .debug_selector(move || format!("doc-tab-{ix}"))
                 .aria_label(format!("标签 {label}"))
                 .label(label.clone())
                 .selected(ix == self.active)
+                .when(dragging, |tab| tab.opacity(0.45))
                 .when(pinned, |tab| {
                     tab.prefix(
                         div().id(("tab-pin", ix)).flex_none().mr_1().child(

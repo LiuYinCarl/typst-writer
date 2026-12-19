@@ -102,13 +102,24 @@ pub(crate) fn drop_target_pane(
     }))
 }
 
+/// The edge highlight drawn over a group pane while it would receive the
+/// dragged tab: an accent border laid over the pane's edge as an overlay,
+/// so the pane's own layout never shifts with the highlight.
+pub(crate) fn tab_drag_highlight(color: Hsla, selector: &'static str) -> Div {
+    div()
+        .debug_selector(move || selector.to_string())
+        .absolute()
+        .inset_0()
+        .border_2()
+        .border_color(color)
+}
+
 impl WorkspaceView {
     /// Begin a tab drag: remember which document left which strip. The
-    /// hover set starts empty until the pointer moves over a group.
+    /// hover set starts empty until the pointer moves over a group. The
+    /// lift callback runs exactly once per gesture, so a stale state from
+    /// a release the panes never saw cannot survive a fresh drag either.
     pub(crate) fn begin_tab_drag(&mut self, doc_id: u64, from: PaneFocus, cx: &mut Context<Self>) {
-        if self.tab_drag.as_ref().map(|drag| drag.doc_id) == Some(doc_id) {
-            return;
-        }
         self.tab_drag = Some(TabDragMove {
             doc_id,
             from,
@@ -180,6 +191,49 @@ impl WorkspaceView {
                 drag.hovered.map(|hovered| hovered == PaneFocus::Secondary),
             )
         })
+    }
+
+    /// Whether `doc_id` is the tab lifted from the `from_secondary` strip;
+    /// that strip renders it dimmed while the drag is in flight.
+    pub(crate) fn is_tab_drag_source(&self, doc_id: u64, from: PaneFocus) -> bool {
+        self.tab_drag
+            .as_ref()
+            .is_some_and(|drag| drag.doc_id == doc_id && drag.from == from)
+    }
+
+    /// Whether the `target_secondary` group would receive the document if
+    /// the drag released right now: the group is hovered and the document
+    /// lives in the other group. Drives the target group's edge highlight.
+    pub(crate) fn tab_drag_receptive(&self, target: PaneFocus) -> bool {
+        let Some(drag) = self.tab_drag.as_ref() else {
+            return false;
+        };
+        drag.hovered == Some(target)
+            && self
+                .document_index(drag.doc_id)
+                .is_some_and(|ix| self.document_group(ix) != target)
+    }
+
+    /// [`Self::is_tab_drag_source`] for UI verification.
+    #[doc(hidden)]
+    pub fn tab_drag_source_for_testing(&self, doc_id: u64, from_secondary: bool) -> bool {
+        let from = if from_secondary {
+            PaneFocus::Secondary
+        } else {
+            PaneFocus::Primary
+        };
+        self.is_tab_drag_source(doc_id, from)
+    }
+
+    /// [`Self::tab_drag_receptive`] for UI verification.
+    #[doc(hidden)]
+    pub fn tab_drag_receptive_for_testing(&self, target_secondary: bool) -> bool {
+        let target = if target_secondary {
+            PaneFocus::Secondary
+        } else {
+            PaneFocus::Primary
+        };
+        self.tab_drag_receptive(target)
     }
 }
 

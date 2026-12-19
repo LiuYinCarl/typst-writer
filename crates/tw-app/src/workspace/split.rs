@@ -228,6 +228,7 @@ impl WorkspaceView {
                 .id("editor-pane-secondary")
                 .debug_selector(|| "editor-pane-secondary".into())
                 .size_full()
+                .relative()
                 .bg(theme.background)
                 // Focus follows the press, exactly as in the left group.
                 .on_mouse_down(
@@ -238,7 +239,15 @@ impl WorkspaceView {
                 )
                 .child(self.render_secondary_tab_strip(cx))
                 .child(content)
-                .child(footer),
+                .child(footer)
+                // The highlight paints last, so it stays visible over the
+                // group's own surfaces.
+                .when(self.tab_drag_receptive(PaneFocus::Secondary), |pane| {
+                    pane.child(super::tab_drag::tab_drag_highlight(
+                        theme.accent,
+                        "tab-drag-highlight-secondary",
+                    ))
+                }),
             PaneFocus::Secondary,
             cx,
         );
@@ -278,11 +287,14 @@ impl WorkspaceView {
             // identifiable while other tabs are on screen.
             let pinned =
                 doc.file_path.is_some() && self.pinned_entry.as_deref() == doc.file_path.as_deref();
+            // The lifted tab of this strip dims until the drag resolves.
+            let dragging = self.is_tab_drag_source(id, PaneFocus::Secondary);
             let tab = Tab::new()
                 .debug_selector(move || format!("secondary-tab-{ix}"))
                 .aria_label(format!("分屏标签 {label}"))
                 .label(label.clone())
                 .selected(selected == Some(ix))
+                .when(dragging, |tab| tab.opacity(0.45))
                 .when(pinned, |tab| {
                     tab.prefix(
                         div()
