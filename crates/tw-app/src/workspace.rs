@@ -529,6 +529,9 @@ impl WorkspaceView {
     /// that follows, seeds the query from the selection, and hands focus
     /// back to the editor when it closes with Escape.
     fn open_editor_search(&mut self, replace_mode: bool, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
         self.editor
             .update(cx, |editor, cx| editor.open_search(replace_mode, cx));
     }
@@ -767,6 +770,14 @@ impl WorkspaceView {
         let submission = self.engine.submit(text);
         self.latest_submission = submission;
         submission
+    }
+
+    fn modal_open(&self) -> bool {
+        self.template_picker.is_some()
+            || self.color_palette.is_some()
+            || self.goto_dialog.is_some()
+            || self.link_dialog.is_some()
+            || self.table_dialog.is_some()
     }
 
     /// Error and warning counts for whichever diagnostics source is live.
@@ -1088,6 +1099,9 @@ impl WorkspaceView {
 
     /// The cursor-back command: return to the position the last jump left.
     fn handle_cursor_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
         let current = self.editor.read(cx).cursor_position();
         let Some(pos) = self.cursor_history.back(current) else {
             return;
@@ -1097,6 +1111,9 @@ impl WorkspaceView {
 
     /// The cursor-forward command: re-apply the most recent back step.
     fn handle_cursor_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
         let current = self.editor.read(cx).cursor_position();
         let Some(pos) = self.cursor_history.forward(current) else {
             return;
@@ -1118,6 +1135,9 @@ impl WorkspaceView {
     /// Open the「跳转到行」dialog over the workspace. It clamps against the
     /// current line count; confirming jumps and closes, cancelling closes.
     fn open_goto_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
         let workspace = cx.entity().downgrade();
         let line_count = tw_text::line_count(&self.editor_text(cx));
         let ws_confirm = workspace.clone();
@@ -1153,6 +1173,9 @@ impl WorkspaceView {
     /// starts as the current selection when one exists; confirming wraps or
     /// replaces it (see `insert_link`), cancelling closes.
     fn open_link_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
         let workspace = cx.entity().downgrade();
         let text = self.editor_text(cx);
         let initial_text = self
@@ -1219,6 +1242,9 @@ impl WorkspaceView {
     /// Open the「插入表格」dialog over the workspace; confirming inserts a
     /// `table_skeleton` at the caret as one undoable step, cancelling closes.
     fn open_table_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
         let workspace = cx.entity().downgrade();
         let ws_insert = workspace.clone();
         let ws_cancel = workspace;
@@ -1263,6 +1289,9 @@ impl WorkspaceView {
     /// scatter images the document can not reliably find again -- so an
     /// unsaved document aborts with a status-bar hint instead.
     fn insert_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
         let Some(document) = self.file_path.clone() else {
             self.compile_status = CompileStatus::Failed("请先保存文档后再插入图像".to_string());
             cx.notify();
@@ -1385,6 +1414,9 @@ impl WorkspaceView {
     /// Show or hide the outline sidebar. Opening re-parses the live text so
     /// the panel never shows stale headings.
     fn toggle_outline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
         self.outline_open = !self.outline_open;
         if self.outline_open {
             let text = self.editor_text(cx);
@@ -1526,6 +1558,9 @@ impl WorkspaceView {
     }
 
     pub fn handle_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
         match self.file_path.clone() {
             Some(path) => {
                 let _ = self.write_to_path(path, window, cx);
@@ -1536,6 +1571,9 @@ impl WorkspaceView {
     }
 
     pub fn handle_save_as(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
         let task = cx.prompt_for_new_path(std::path::Path::new(""), None);
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(path))) = task.await else {
@@ -1552,6 +1590,9 @@ impl WorkspaceView {
     }
 
     pub fn handle_open(&mut self, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
         let task = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
             directories: false,
@@ -1585,6 +1626,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.modal_open() && !matches!(action, PendingFileAction::Quit) {
+            return;
+        }
         if !self.dirty {
             self.perform_pending_file_action(action, window, cx);
             return;
@@ -1670,6 +1714,9 @@ impl WorkspaceView {
     }
 
     pub fn handle_export_pdf(&mut self, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
         // Export must reflect the live editor even when automatic preview
         // compilation is paused.
         self.submit_engine(self.editor_text(cx));
@@ -1701,6 +1748,9 @@ impl WorkspaceView {
     /// Compiles the editor snapshot first, so exports always reflect the
     /// current source even when live preview is paused.
     pub fn handle_export_png(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
         let task = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: false,
             directories: true,
@@ -1790,6 +1840,9 @@ impl WorkspaceView {
     /// upstream (see `export::html_export_supported`), so this currently
     /// only reports the limitation; the real path lands with engine support.
     pub fn handle_export_html(&mut self, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
         if !export::html_export_supported() {
             self.compile_status = CompileStatus::Failed("HTML 导出暂未支持".to_string());
             cx.notify();
@@ -1804,6 +1857,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.modal_open() {
+            return;
+        }
         let text = self.editor_text(cx);
         let Some((range, _reversed)) = self
             .editor
@@ -1828,6 +1884,9 @@ impl WorkspaceView {
     /// Open the「新建自模板」picker and prefetch its thumbnails off the UI
     /// thread; the existing picker is updated in place once they are ready.
     fn open_template_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
         let workspace = cx.entity().downgrade();
         self.template_picker = Some(build_template_picker(workspace.clone(), HashMap::new(), cx));
         let handle = self
@@ -1868,6 +1927,9 @@ impl WorkspaceView {
     /// picker there is no background phase: the palette is built and focused
     /// synchronously, seeded with the recently used colors from settings.
     fn open_color_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
         let workspace = cx.entity().downgrade();
         let recent = self.settings.recent_colors.clone();
         self.color_palette = Some(build_color_palette(workspace, recent, window, cx));
@@ -1939,6 +2001,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.modal_open() {
+            return;
+        }
         if self.settings.symbols_visible == visible {
             return;
         }
@@ -2019,6 +2084,9 @@ impl WorkspaceView {
     }
 
     pub(crate) fn toggle_diagnostics(&mut self, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
         self.settings.diagnostics_visible = !self.settings.diagnostics_visible;
         self.save_settings();
         cx.notify();
@@ -2033,6 +2101,9 @@ impl WorkspaceView {
     /// current text once so the preview catches up instead of waiting for
     /// the next keystroke;「重新编译」keeps working either way.
     pub(crate) fn toggle_live_preview(&mut self, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
         self.settings.live_preview = !self.settings.live_preview;
         if self.settings.live_preview {
             self.submit_engine(self.editor_text(cx));
@@ -2613,6 +2684,9 @@ impl Render for WorkspaceView {
                 cx.listener(|this, _: &ToggleDiagnostics, _, cx| this.toggle_diagnostics(cx)),
             )
             .on_action(cx.listener(|this, _: &RefreshPreview, _, cx| {
+                if this.modal_open() {
+                    return;
+                }
                 this.submit_engine(this.editor_text(cx));
                 this.compile_status = CompileStatus::Compiling;
                 cx.notify();

@@ -2217,6 +2217,59 @@ fn insert_link_uses_the_edited_display_text_for_a_selection(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+fn modal_dialog_blocks_background_actions_and_other_dialogs(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.editor_entity().update(cx, |editor, cx| {
+                editor.set_value("abc".to_string(), window, cx);
+                editor.set_selections(vec![(0..3, false)], cx);
+            });
+        });
+    });
+    let _ = draw(vcx);
+
+    vcx.dispatch_action(tw_app::InsertLink);
+    let _ = draw(vcx);
+    assert!(vcx.debug_bounds("link-dialog-overlay").is_some());
+    let before = vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)));
+
+    vcx.dispatch_action(tw_app::ToggleBold);
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx))),
+        before,
+        "formatting shortcuts must not edit the document behind a modal"
+    );
+
+    vcx.dispatch_action(tw_app::GotoLine);
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    assert!(
+        vcx.debug_bounds("goto-line-overlay").is_none(),
+        "a second modal must not stack over the first"
+    );
+    assert!(vcx.debug_bounds("link-dialog-overlay").is_some());
+
+    vcx.dispatch_action(tw_app::New);
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx))),
+        before,
+        "file actions must not replace the document behind a modal"
+    );
+    assert!(vcx.debug_bounds("link-dialog-overlay").is_some());
+
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    assert!(vcx.debug_bounds("link-dialog-overlay").is_none());
+    assert!(editor_focused(&view, vcx));
+}
+
+#[gpui::test]
 fn stale_image_copy_cannot_modify_a_switched_document(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let doc_a = dir.path().join("a.typ");
