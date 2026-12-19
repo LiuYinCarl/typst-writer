@@ -45,6 +45,21 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// Switch the shape of the two split groups: `true` stacks them
+    /// vertically (the primary group on top), `false` puts them side by
+    /// side. The tree keeps anchoring the left edge either way, and the
+    /// preview keeps its own side setting. Persisted like the preview side;
+    /// rebuilding the menus reports the choice on the direction submenu.
+    pub(crate) fn set_split_direction(&mut self, vertical: bool, cx: &mut Context<Self>) {
+        if self.settings.split_vertical == vertical {
+            return;
+        }
+        self.settings.split_vertical = vertical;
+        self.save_settings();
+        self.refresh_app_menus(cx);
+        cx.notify();
+    }
+
     /// Make `pane` the focused group and point the entry-following surfaces
     /// at its document. The split closed, there is only the primary group.
     pub(crate) fn set_focused_pane(
@@ -208,13 +223,11 @@ impl WorkspaceView {
             )
             .child(div().flex_1());
 
-        v_flex()
+        let pane = v_flex()
             .id("editor-pane-secondary")
             .debug_selector(|| "editor-pane-secondary".into())
             .size_full()
             .bg(theme.background)
-            .border_l_1()
-            .border_color(theme.border)
             // Focus follows the press, exactly as in the left group.
             .on_mouse_down(
                 MouseButton::Left,
@@ -224,7 +237,16 @@ impl WorkspaceView {
             )
             .child(self.render_secondary_tab_strip(cx))
             .child(content)
-            .child(footer)
+            .child(footer);
+        // The group separator follows the split direction: a vertical rule
+        // between side-by-side groups, a horizontal one above the stacked
+        // group.
+        let pane = if self.settings.split_vertical {
+            pane.border_t_1()
+        } else {
+            pane.border_l_1()
+        };
+        pane.border_color(theme.border)
     }
 
     /// The secondary group's tab strip: every open document, the group's

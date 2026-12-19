@@ -522,3 +522,96 @@ fn split_tab_and_close_chains_stay_on_their_group(cx: &mut TestAppContext) {
         "no state was lost across the split lifecycle"
     );
 }
+
+/// The「分屏方向」commands shape the two group containers only: vertical
+/// stacks them (the left group on top, the right group below) at the
+/// editor area's full width, horizontal keeps them side by side sharing
+/// the height. The directory tree stays a left column in both directions.
+#[gpui::test]
+fn split_direction_switches_between_side_by_side_and_stacked(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1400.), px(900.)));
+    let _ = draw(vcx);
+
+    // The direction starts horizontal and the split closed.
+    assert!(!vcx.update(|_, cx| view.read_with(cx, |view, _| view.split_vertical_for_testing())));
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.set_split_view_for_testing(true, window, cx)
+        });
+    });
+    vcx.run_until_parked();
+
+    // Switch to vertical through the menu command's action.
+    vcx.dispatch_action(tw_app::SplitVertical);
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    assert!(vcx.update(|_, cx| view.read_with(cx, |view, _| view.split_vertical_for_testing())));
+
+    let primary = vcx
+        .debug_bounds("editor-pane")
+        .expect("primary pane bounds");
+    let secondary = vcx
+        .debug_bounds("editor-pane-secondary")
+        .expect("secondary pane bounds");
+    assert!(
+        secondary.origin.y >= primary.origin.y + primary.size.height - px(2.0),
+        "vertical: the right group sits below the left one: primary {primary:?}, secondary {secondary:?}"
+    );
+    assert!(
+        (secondary.size.width - primary.size.width).abs() < px(2.0),
+        "vertical: the groups share the full width: primary {primary:?}, secondary {secondary:?}"
+    );
+    // The right group's footer rides along at its bottom edge.
+    let footer = vcx
+        .debug_bounds("editor-footer-secondary")
+        .expect("secondary footer bounds");
+    assert!(
+        (footer.bottom() - secondary.bottom()).abs() < px(4.0),
+        "vertical: the right footer hugs its group's bottom edge: pane {secondary:?}, footer {footer:?}"
+    );
+
+    // The tree still anchors the left edge and spans the stacked groups'
+    // combined height.
+    open_tree_panel(&view, vcx);
+    let tree = vcx.debug_bounds("tree-panel").expect("tree panel bounds");
+    let primary = vcx
+        .debug_bounds("editor-pane")
+        .expect("primary pane bounds");
+    let secondary = vcx
+        .debug_bounds("editor-pane-secondary")
+        .expect("secondary pane bounds");
+    assert!(
+        tree.origin.x < primary.origin.x,
+        "vertical: the tree stays left of the groups: tree {tree:?}, primary {primary:?}"
+    );
+    assert!(
+        tree.size.height >= primary.size.height + secondary.size.height - px(4.0),
+        "vertical: the tree spans the full editor height: tree {tree:?}"
+    );
+
+    // Back to horizontal: the groups line up side by side again.
+    vcx.dispatch_action(tw_app::SplitHorizontal);
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    assert!(!vcx.update(|_, cx| view.read_with(cx, |view, _| view.split_vertical_for_testing())));
+    let primary = vcx
+        .debug_bounds("editor-pane")
+        .expect("primary pane bounds");
+    let secondary = vcx
+        .debug_bounds("editor-pane-secondary")
+        .expect("secondary pane bounds");
+    assert!(
+        secondary.origin.x >= primary.origin.x + primary.size.width - px(2.0),
+        "horizontal: the right group sits beside the left one: primary {primary:?}, secondary {secondary:?}"
+    );
+    assert!(
+        (secondary.size.height - primary.size.height).abs() < px(2.0),
+        "horizontal: the groups share the height: primary {primary:?}, secondary {secondary:?}"
+    );
+    let tree = vcx.debug_bounds("tree-panel").expect("tree panel bounds");
+    assert!(
+        tree.origin.x < primary.origin.x,
+        "horizontal: the tree stays left of the groups"
+    );
+}

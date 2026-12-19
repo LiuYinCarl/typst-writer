@@ -61,11 +61,11 @@ use crate::{
     HeadingPromote, InlineMath, InsertHorizontalRule, InsertImage, InsertLink, InsertOutline,
     InsertTable, New, NewFromTemplate, Open, OpenRecent, OpenTypstDocs, OrderedList,
     PinPreviewEntry, PinTreeRoot, Quit, RefreshPreview, Replace, RevealInFinder, Save, SaveAs,
-    SetThemeDark, SetThemeLight, SetThemeSystem, TextColor, ToggleAutoSave, ToggleBold,
-    ToggleDiagnostics, ToggleHighlight, ToggleItalic, ToggleLineNumbers, ToggleLivePreview,
-    TogglePreviewSide, ToggleScrollSync, ToggleSoftWrap, ToggleSplit, ToggleStrike, ToggleSymbols,
-    ToggleTree, ToggleUnderline, UnpinPreviewEntry, UnpinTreeRoot, ViewSwitches, ZoomIn, ZoomOut,
-    ZoomReset,
+    SetThemeDark, SetThemeLight, SetThemeSystem, SplitHorizontal, SplitVertical, TextColor,
+    ToggleAutoSave, ToggleBold, ToggleDiagnostics, ToggleHighlight, ToggleItalic,
+    ToggleLineNumbers, ToggleLivePreview, TogglePreviewSide, ToggleScrollSync, ToggleSoftWrap,
+    ToggleSplit, ToggleStrike, ToggleSymbols, ToggleTree, ToggleUnderline, UnpinPreviewEntry,
+    UnpinTreeRoot, ViewSwitches, ZoomIn, ZoomOut, ZoomReset,
 };
 use tw_markup::outline::OutlineEntry;
 
@@ -391,10 +391,11 @@ pub struct WorkspaceView {
     pub(crate) documents: Vec<OpenDocument>,
     /// Index into [`Self::documents`] of the tab on screen.
     pub(crate) active: usize,
-    /// Whether the editor is split into two horizontal groups. The
+    /// Whether the editor is split into two groups. The
     /// secondary group is window-session state like the pin: it names
     /// documents of one editing session, and restoring it across launches
-    /// would point at tabs that no longer exist.
+    /// would point at tabs that no longer exist. The groups' arrangement
+    /// follows the persisted `split_vertical` setting.
     pub(crate) split_open: bool,
     /// Index into [`Self::documents`] of the tab the secondary (right)
     /// group shows; `None` while the split is closed or while the group
@@ -1652,6 +1653,13 @@ impl WorkspaceView {
         self.split_open
     }
 
+    /// Whether the split groups stack vertically, exposed for UI
+    /// verification.
+    #[doc(hidden)]
+    pub fn split_vertical_for_testing(&self) -> bool {
+        self.settings.split_vertical
+    }
+
     /// The secondary group's document index, exposed for UI verification.
     #[doc(hidden)]
     pub fn secondary_active_for_testing(&self) -> Option<usize> {
@@ -2379,35 +2387,54 @@ impl WorkspaceView {
     ) -> gpui::AnyElement {
         let pane = self.render_primary_editor_pane(window, cx);
         let tree = self.render_tree_panel(window, cx);
+        let vertical = self.settings.split_vertical;
 
         // The tree is a real column beside the pane, not a layer over it:
         // an overlay would hide the gutter and the starts of every line.
         // Opening it pushes the editor aside with the same slide motion.
-        // The secondary group sits to the right of the left group, so the
-        // tree keeps anchoring the far edge.
-        let row = |column: Option<AnyElement>, extra: Option<AnyElement>| {
+        // The secondary group sits beside the left group, so the tree keeps
+        // anchoring the far edge.
+        //
+        // Only the pair of group containers follows the split direction:
+        // side by side horizontally, stacked vertically with the left group
+        // on top, while the tree stays put. The main axis decides which
+        // dimension `flex_1` distributes -- width in a row, height in a
+        // column.
+        let row = |column: Option<AnyElement>, extra: Option<Stateful<Div>>| {
             let mut row = h_flex().size_full();
             if let Some(column) = column {
                 row = row.child(column);
             }
-            row = row.child(pane.flex_1().min_w_0());
-            if let Some(extra) = extra {
-                row = row.child(extra);
+            match extra {
+                Some(secondary) if vertical => {
+                    row = row.child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .child(pane.flex_1().min_h_0())
+                            .child(secondary.flex_1().min_h_0())
+                            .into_any_element(),
+                    );
+                }
+                _ => {
+                    row = row.child(pane.flex_1().min_w_0());
+                    if let Some(extra) = extra {
+                        row = row.child(extra.flex_1().min_w_0());
+                    }
+                }
             }
             row.into_any_element()
         };
         match (tree, self.split_open) {
             (Some(column), true) => {
                 let secondary = self.render_secondary_editor_pane(cx);
-                row(
-                    Some(column),
-                    Some(secondary.flex_1().min_w_0().into_any_element()),
-                )
+                row(Some(column), Some(secondary))
             }
             (Some(column), false) => row(Some(column), None),
             (None, true) => {
                 let secondary = self.render_secondary_editor_pane(cx);
-                row(None, Some(secondary.flex_1().min_w_0().into_any_element()))
+                row(None, Some(secondary))
             }
             (None, false) => row(None, None),
         }

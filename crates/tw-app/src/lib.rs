@@ -67,6 +67,10 @@ actions!(
         // Real: split the editor into two groups over one document pool
         // (see workspace.rs).
         ToggleSplit,
+        // Real: shape the split's two groups as side-by-side or stacked
+        // (see workspace.rs).
+        SplitHorizontal,
+        SplitVertical,
         ToggleSymbols,
         ToggleTree,
         // Real: fix the directory tree root to a chosen folder (see
@@ -316,12 +320,17 @@ impl From<&Settings> for ViewSwitches {
 /// The complete top-level menu bar. The「打开最近」submenu is built from
 /// `settings.recent_files` (empty before the workspace loads its settings)
 /// and the checkable items report the current switch states: the view
-/// switches come from `view` (the focused tab), `split_open` reports the
-/// split view, the rest from `settings`.
+/// switches come from `view` (the focused tab), `split_open` and
+/// `split_vertical` report the split view, the rest from `settings`.
 /// Items whose features are not implemented yet are bound to placeholder
 /// actions so the skeleton and shortcuts are stable while later issues
 /// fill them in.
-pub fn app_menus(settings: &Settings, view: ViewSwitches, split_open: bool) -> Vec<Menu> {
+pub fn app_menus(
+    settings: &Settings,
+    view: ViewSwitches,
+    split_open: bool,
+    split_vertical: bool,
+) -> Vec<Menu> {
     let reveal_label = reveal_menu_label();
     vec![
         Menu {
@@ -446,6 +455,14 @@ pub fn app_menus(settings: &Settings, view: ViewSwitches, split_open: bool) -> V
             items: vec![
                 MenuItem::action("切换预览位置", TogglePreviewSide),
                 MenuItem::action("分屏", ToggleSplit).checked(split_open),
+                MenuItem::submenu(Menu {
+                    name: "分屏方向".into(),
+                    disabled: false,
+                    items: vec![
+                        MenuItem::action("水平", SplitHorizontal).checked(!split_vertical),
+                        MenuItem::action("垂直", SplitVertical).checked(split_vertical),
+                    ],
+                }),
                 MenuItem::separator(),
                 MenuItem::action("符号面板", ToggleSymbols),
                 MenuItem::action("目录树", ToggleTree).checked(settings.tree_visible),
@@ -604,7 +621,12 @@ pub fn run(on_started: impl FnOnce(&mut App) + 'static) {
             // list and switch states) and the active tab once its window is
             // up; these defaults only cover the moments before that.
             let defaults = Settings::default();
-            cx.set_menus(app_menus(&defaults, ViewSwitches::from(&defaults), false));
+            cx.set_menus(app_menus(
+                &defaults,
+                ViewSwitches::from(&defaults),
+                false,
+                defaults.split_vertical,
+            ));
             cx.on_action(|_: &Quit, cx| cx.quit());
             on_started(cx);
 
@@ -698,6 +720,7 @@ mod tests {
             &Settings::default(),
             ViewSwitches::default(),
             false,
+            false,
         ));
 
         for (id, keys) in &shortcuts {
@@ -725,7 +748,7 @@ mod tests {
 
     #[test]
     fn menus_cover_the_top_level_skeleton() {
-        let menus = app_menus(&Settings::default(), ViewSwitches::default(), false);
+        let menus = app_menus(&Settings::default(), ViewSwitches::default(), false, false);
         let names: Vec<_> = menus.iter().map(|menu| menu.name.to_string()).collect();
         assert_eq!(
             names,
@@ -794,6 +817,9 @@ mod tests {
             "分隔线",
             "切换预览位置",
             "分屏",
+            "分屏方向",
+            "水平",
+            "垂直",
             "符号面板",
             "目录树",
             "固定目录树根…",
@@ -824,7 +850,7 @@ mod tests {
     #[test]
     fn switch_menu_items_carry_the_current_checkmarks() {
         // Defaults: every switch reports checked.
-        let menus = app_menus(&Settings::default(), ViewSwitches::default(), false);
+        let menus = app_menus(&Settings::default(), ViewSwitches::default(), false, false);
         let item_checked = |menus: &[Menu], menu_name: &str, label: &str| {
             menus
                 .iter()
@@ -847,23 +873,48 @@ mod tests {
         assert!(!item_checked(&menus, "视图", "目录树"));
         // The split starts closed too.
         assert!(!item_checked(&menus, "视图", "分屏"));
+        // The direction submenu reports the horizontal default.
+        let submenu_checked = |menus: &[Menu], submenu_name: &str, label: &str| {
+            menus
+                .iter()
+                .find(|menu| menu.name == "视图")
+                .expect("view menu")
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    MenuItem::Submenu(menu) if menu.name == submenu_name => Some(menu),
+                    _ => None,
+                })
+                .expect("submenu")
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    MenuItem::Action { name, .. } if name == label => Some(item.is_checked()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{label} menu item missing"))
+        };
+        assert!(submenu_checked(&menus, "分屏方向", "水平"));
+        assert!(!submenu_checked(&menus, "分屏方向", "垂直"));
 
         // The persisted switches (auto-save, live preview, scroll sync)
         // come back unchecked, while the per-tab view switches follow the
         // active tab the caller reports, independent of the settings. The
-        // split checkmark follows the split state the caller reports.
+        // split checkmark follows the split state the caller reports, and
+        // the direction submenu follows the split direction.
         let settings = Settings {
             auto_save: false,
             live_preview: false,
             scroll_sync: false,
             tree_visible: true,
+            split_vertical: true,
             ..Settings::default()
         };
         let view = ViewSwitches {
             line_numbers: false,
             soft_wrap: true,
         };
-        let menus = app_menus(&settings, view, true);
+        let menus = app_menus(&settings, view, true, settings.split_vertical);
         assert!(!item_checked(&menus, "文件", "自动保存"));
         assert!(!item_checked(&menus, "视图", "实时预览"));
         assert!(!item_checked(&menus, "视图", "滚动联动"));
@@ -871,6 +922,8 @@ mod tests {
         assert!(item_checked(&menus, "视图", "软换行"));
         assert!(item_checked(&menus, "视图", "目录树"));
         assert!(item_checked(&menus, "视图", "分屏"));
+        assert!(!submenu_checked(&menus, "分屏方向", "水平"));
+        assert!(submenu_checked(&menus, "分屏方向", "垂直"));
     }
 
     #[test]
@@ -885,6 +938,7 @@ mod tests {
                 ..Settings::default()
             },
             ViewSwitches::default(),
+            false,
             false,
         );
         let file_menu = menus
@@ -942,7 +996,7 @@ mod tests {
 
     #[test]
     fn empty_recent_list_keeps_the_submenu_with_a_disabled_clear_entry() {
-        let menus = app_menus(&Settings::default(), ViewSwitches::default(), false);
+        let menus = app_menus(&Settings::default(), ViewSwitches::default(), false, false);
         let file_menu = menus
             .iter()
             .find(|menu| menu.name == "文件")
@@ -993,7 +1047,7 @@ mod tests {
     fn edit_menu_reuses_the_editor_action_types() {
         // Menu and editor keystrokes must share one channel: the items bind
         // the very types gpui-base's input registered.
-        let edit = app_menus(&Settings::default(), ViewSwitches::default(), false)
+        let edit = app_menus(&Settings::default(), ViewSwitches::default(), false, false)
             .into_iter()
             .find(|menu| menu.name == "编辑")
             .expect("edit menu");
