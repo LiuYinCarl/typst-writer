@@ -27,7 +27,7 @@ mod mock;
 mod transport;
 mod types;
 
-pub use client::{ClientConfig, ClientHandle, LspEvent, ServerCommand, spawn};
+pub use client::{ClientConfig, ClientHandle, LspEvent, LspStderr, ServerCommand, spawn};
 pub use error::LspError;
 pub use framing::{FrameDecoder, MAX_FRAME_SIZE, frame_message};
 pub use types::{

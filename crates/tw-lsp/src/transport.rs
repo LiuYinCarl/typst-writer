@@ -42,13 +42,15 @@ pub(crate) struct StdioTransport {
 }
 
 impl StdioTransport {
-    /// Spawn `program` with `args`, piping stdin/stdout and inheriting stderr.
-    pub(crate) fn spawn(program: &str, args: &[String]) -> io::Result<Self> {
+    /// Spawn `program` with `args`, piping stdin/stdout. The server's
+    /// stderr — the channel LSP servers use for their own logs — goes
+    /// wherever `stderr` points, keeping the host process's terminal clean.
+    pub(crate) fn spawn(program: &str, args: &[String], stderr: Stdio) -> io::Result<Self> {
         let mut child = Command::new(program)
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(stderr)
             .spawn()?;
         let stdin = child.stdin.take().expect("stdin was configured as piped");
         let stdout = child.stdout.take().expect("stdout was configured as piped");
@@ -120,11 +122,12 @@ mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     use super::*;
+    use crate::client::LspStderr;
 
     /// Spawn a helper program, or return `None` when it is unavailable so the
     /// test degrades to a no-op on minimal systems instead of failing.
     fn spawn_or_skip(program: &str, args: &[String]) -> Option<StdioTransport> {
-        match StdioTransport::spawn(program, args) {
+        match StdioTransport::spawn(program, args, Stdio::null()) {
             Ok(transport) => Some(transport),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => panic!("unexpected spawn failure: {error}"),
@@ -147,7 +150,9 @@ mod tests {
 
     #[test]
     fn spawn_reports_io_error_for_a_missing_program() {
-        let Err(error) = StdioTransport::spawn("/nonexistent/tw-lsp-missing-program", &[]) else {
+        let Err(error) =
+            StdioTransport::spawn("/nonexistent/tw-lsp-missing-program", &[], Stdio::null())
+        else {
             panic!("missing programs cannot spawn");
         };
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
@@ -245,5 +250,34 @@ mod tests {
             describe_exit_status(stopped).as_deref(),
             Some("server process terminated")
         );
+    }
+    /// File-mode stderr: the server's own log channel lands in the file,
+    /// keeping the host terminal clean — the behavior graphical hosts use.
+    #[test]
+    fn file_stderr_captures_the_server_log_channel() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_path = dir.path().join("logs").join("lsp-stderr.log");
+        let stderr = LspStderr::File(log_path.clone()).to_stdio();
+        let Ok(transport) = StdioTransport::spawn(
+            "sh",
+            &[
+                "-c".to_owned(),
+                "echo tw-lsp-noise >&2; exec cat".to_owned(),
+            ],
+            stderr,
+        ) else {
+            return;
+        };
+        transport.send(b"ping").expect("write to the live server");
+        transport.close_send();
+        while !transport.read().expect("read until eof").is_empty() {}
+
+        let captured = std::fs::read_to_string(&log_path).expect("stderr file written");
+        assert!(
+            captured.contains("tw-lsp-noise"),
+            "the server's stderr must land in the log file: {captured:?}"
+        );
+
+        // The nested logs directory is created on demand.
     }
 }
