@@ -399,26 +399,39 @@ fn delimited_candidate(text: &str, range: Range<usize>, delim: u8) -> Option<Enc
     // must sit on the lines the selection touches.
     let line_start = text[..start].rfind('\n').map_or(0, |i| i + 1);
     let line_end = text[end..].find('\n').map_or(text.len(), |i| end + i);
-    for p in (line_start..start).rev() {
-        if bytes[p] != delim {
+    let mut opener: Option<usize> = None;
+    for (p, &byte) in bytes.iter().enumerate().take(line_end).skip(line_start) {
+        if byte != delim || is_escaped(bytes, p) {
             continue;
         }
-        // The nearer opener wins, so the first closer found at or after the
-        // selection end completes the pair; without any closer there is no
-        // candidate for this delimiter at all.
-        let q = (end..line_end).find(|&q| bytes[q] == delim)?;
-        // Balance guard: an odd marker count inside the span means the pair
-        // does not actually enclose the selection; try an earlier opener.
-        let markers = bytes[p..=q].iter().filter(|&&b| b == delim).count();
-        if markers % 2 == 0 {
-            return Some(EnclosingWrap {
-                span_start: p,
-                span_end: q + 1,
-                opener_len: 1,
-            });
+        match opener.take() {
+            None => opener = Some(p),
+            Some(open) => {
+                // Delimiters pair left-to-right as sibling spans. Pairing the
+                // nearest marker before the selection with the nearest marker
+                // after it would join unrelated spans such as `*a* and *b*`.
+                if open < start && p >= end {
+                    return Some(EnclosingWrap {
+                        span_start: open,
+                        span_end: p + 1,
+                        opener_len: 1,
+                    });
+                }
+            }
         }
     }
     None
+}
+
+/// Whether the byte at `index` is escaped by an odd number of backslashes.
+fn is_escaped(bytes: &[u8], index: usize) -> bool {
+    let mut backslashes = 0;
+    let mut i = index;
+    while i > 0 && bytes[i - 1] == b'\\' {
+        backslashes += 1;
+        i -= 1;
+    }
+    backslashes % 2 == 1
 }
 
 /// Nearest enclosing call wrap for one style, or `None`.
@@ -439,6 +452,13 @@ fn called_candidate(
             if let Some(c) = match_call_closer(text, p + opener.len(), closer)
                 && c >= end
             {
+                // `#underline(你好)` is a simple wrapper, but a call with
+                // named or multiple arguments is real code whose parentheses
+                // must stay intact when formatting is cleared.
+                if closer == ")" && has_top_level_argument_separator(&text[p + opener.len()..c]) {
+                    search_end = p;
+                    continue;
+                }
                 let candidate = EnclosingWrap {
                     span_start: p,
                     span_end: c + 1,
@@ -457,6 +477,35 @@ fn called_candidate(
         }
     }
     best
+}
+
+/// Whether a parenthesized call body contains a top-level comma or colon.
+fn has_top_level_argument_separator(args: &str) -> bool {
+    let mut stack = Vec::new();
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in args.chars() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '(' | '[' | '{' => stack.push(ch),
+            ')' | ']' | '}' => {
+                stack.pop();
+            }
+            ',' | ':' if stack.is_empty() => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Find the closer balancing an opener that ends at `from`.
@@ -707,7 +756,7 @@ fn match_text_fill_opener(text: &str, start: usize) -> Option<usize> {
     Some(open - 5)
 }
 
-// ── Edit plans: the minimal span a transform replaces ───────────────────────
+// Edit plans: the minimal span a transform replaces.
 
 /// The minimal edit a format operation performs on the source text: replace
 /// `replaced` with `replacement`, then select `selection` (offsets in the
@@ -729,6 +778,13 @@ pub struct EditPlan {
 /// edits one localized region, so the trimmed middle is exactly the span
 /// that changed.
 fn plan_from_result(text: &str, new_text: &str, new_selection: std::ops::Range<usize>) -> EditPlan {
+    if text == new_text {
+        return EditPlan {
+            replaced: new_selection.start..new_selection.start,
+            replacement: String::new(),
+            selection: new_selection,
+        };
+    }
     let old = text.as_bytes();
     let new = new_text.as_bytes();
     let max = old.len().min(new.len());
@@ -986,6 +1042,34 @@ mod tests {
     }
 
     #[test]
+    fn clear_does_not_pair_delimiters_from_adjacent_spans() {
+        assert_eq!(
+            clear_formatting("*a* and *b*", 4..7),
+            ("*a* and *b*".to_string(), 4..7)
+        );
+        assert_eq!(
+            clear_formatting("*a* and *b*", 3..8),
+            ("*a* and *b*".to_string(), 3..8)
+        );
+        // Each real span still unwraps independently.
+        assert_eq!(
+            clear_formatting("*a* and *b*", 1..2),
+            ("a and *b*".to_string(), 0..1)
+        );
+        assert_eq!(
+            clear_formatting("*a* and *b*", 9..10),
+            ("*a* and b".to_string(), 8..9)
+        );
+    }
+
+    #[test]
+    fn clear_ignores_escaped_delimiters() {
+        assert_eq!(clear_formatting(r"\*a*", 2..3), (r"\*a*".to_string(), 2..3));
+        // Two backslashes leave the delimiter unescaped.
+        assert_eq!(clear_formatting(r"\\*a*", 3..4), (r"\\a".to_string(), 2..3));
+    }
+
+    #[test]
     fn clear_removes_delimiter_around_subrange() {
         // The selection sits inside the wrap; the returned range covers the
         // whole unwrapped content.
@@ -1076,6 +1160,18 @@ mod tests {
             clear_formatting("#underline(你好)", 11..17),
             ("你好".to_string(), 0..6)
         );
+    }
+
+    #[test]
+    fn clear_leaves_calls_with_named_or_multiple_arguments_alone() {
+        for source in ["#underline(stroke: 1pt, 你好)", "#underline(1pt, 你好)"] {
+            let start = source.find("你好").expect("CJK argument");
+            let range = start..start + "你好".len();
+            assert_eq!(
+                clear_formatting(source, range.clone()),
+                (source.to_string(), range)
+            );
+        }
     }
 
     #[test]
@@ -1471,5 +1567,13 @@ mod tests {
         let plan = transform_lines_plan(text, 6..12, LineOp::Heading(1));
         assert_eq!(plan.replaced, 6..6);
         assert_eq!(plan.replacement, "= ");
+    }
+
+    #[test]
+    fn noop_plan_stays_at_the_original_selection() {
+        let plan = clear_formatting_plan("plain text", 2..7);
+        assert_eq!(plan.replaced, 2..2);
+        assert_eq!(plan.replacement, "");
+        assert_eq!(plan.selection, 2..7);
     }
 }
