@@ -22,6 +22,7 @@ pub mod table_dialog;
 pub mod template_dialog;
 pub mod templates;
 pub mod title_bar;
+pub mod tree_panel;
 pub mod workspace;
 
 use std::path::{Path, PathBuf};
@@ -64,6 +65,7 @@ actions!(
         // View and preview commands.
         TogglePreviewSide,
         ToggleSymbols,
+        ToggleTree,
         ToggleDiagnostics,
         RefreshPreview,
         ZoomIn,
@@ -193,6 +195,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         "cmd-shift-e" => ExportPdf,
         "cmd-shift-r" => TogglePreviewSide,
         "cmd-shift-y" => ToggleSymbols,
+        "cmd-shift-t" => ToggleTree,
         "cmd-shift-m" => ToggleDiagnostics,
         "cmd-alt-r" => RefreshPreview,
         // `+` is `shift-=`, so zoom-in answers to either spelling.
@@ -228,6 +231,7 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         "ctrl-shift-e" => ExportPdf,
         "ctrl-shift-r" => TogglePreviewSide,
         "ctrl-shift-y" => ToggleSymbols,
+        "ctrl-shift-t" => ToggleTree,
         "ctrl-shift-m" => ToggleDiagnostics,
         "ctrl-alt-r" => RefreshPreview,
         "ctrl-=" => ZoomIn,
@@ -422,6 +426,7 @@ pub fn app_menus(settings: &Settings, view: ViewSwitches) -> Vec<Menu> {
                 MenuItem::action("切换预览位置", TogglePreviewSide),
                 MenuItem::separator(),
                 MenuItem::action("符号面板", ToggleSymbols),
+                MenuItem::action("目录树", ToggleTree).checked(settings.tree_visible),
                 MenuItem::action("诊断面板", ToggleDiagnostics),
                 MenuItem::action("重新编译", RefreshPreview),
                 MenuItem::separator(),
@@ -761,6 +766,7 @@ mod tests {
             "分隔线",
             "切换预览位置",
             "符号面板",
+            "目录树",
             "诊断面板",
             "重新编译",
             "外观",
@@ -806,6 +812,8 @@ mod tests {
         assert!(item_checked(&menus, "视图", "滚动联动"));
         assert!(item_checked(&menus, "视图", "行号"));
         assert!(item_checked(&menus, "视图", "软换行"));
+        // Panels start closed, so their entries report unchecked.
+        assert!(!item_checked(&menus, "视图", "目录树"));
 
         // The persisted switches (auto-save, live preview, scroll sync)
         // come back unchecked, while the per-tab view switches follow the
@@ -814,6 +822,7 @@ mod tests {
             auto_save: false,
             live_preview: false,
             scroll_sync: false,
+            tree_visible: true,
             ..Settings::default()
         };
         let view = ViewSwitches {
@@ -826,6 +835,7 @@ mod tests {
         assert!(!item_checked(&menus, "视图", "滚动联动"));
         assert!(!item_checked(&menus, "视图", "行号"));
         assert!(item_checked(&menus, "视图", "软换行"));
+        assert!(item_checked(&menus, "视图", "目录树"));
     }
 
     #[test]

@@ -48,7 +48,8 @@ use crate::{
     RefreshPreview, Replace, RevealInFinder, Save, SaveAs, SetThemeDark, SetThemeLight,
     SetThemeSystem, TextColor, ToggleAutoSave, ToggleBold, ToggleDiagnostics, ToggleHighlight,
     ToggleItalic, ToggleLineNumbers, ToggleLivePreview, TogglePreviewSide, ToggleScrollSync,
-    ToggleSoftWrap, ToggleStrike, ToggleSymbols, ToggleUnderline, ViewSwitches, ZoomIn, ZoomOut,
+    ToggleSoftWrap, ToggleStrike, ToggleSymbols, ToggleTree, ToggleUnderline, ViewSwitches,
+    ZoomIn, ZoomOut,
     ZoomReset,
 };
 
@@ -425,6 +426,13 @@ pub struct WorkspaceView {
     pub(crate) link_dialog: Option<Entity<crate::link_dialog::LinkDialog>>,
     /// Mounted「插入表格」dialog, `None` while closed.
     pub(crate) table_dialog: Option<Entity<crate::table_dialog::TableDialog>>,
+    /// Shared interaction state of the directory tree sidebar.
+    pub(crate) tree_state: Entity<gpui_component::tree::TreeState>,
+    /// The directory tree's own scan model, mirrored into [`Self::tree_state`].
+    pub(crate) tree_model: crate::tree_panel::TreeModel,
+    /// Path the tree currently highlights (the active document); `None`
+    /// after a root change so the next sync re-applies it.
+    pub(crate) tree_highlight: Option<PathBuf>,
     /// Whether the outline sidebar shows over the editor pane.
     pub(crate) outline_open: bool,
     /// Window title last handed to the platform, to avoid resetting it.
@@ -475,6 +483,7 @@ impl WorkspaceView {
         let editor = Self::create_editor_state(&app_settings, DEFAULT_DOC, window, cx);
         let symbol_query = cx.new(|cx| InputState::new(window, cx).placeholder("搜索符号"));
         let cursor_status = cx.new(|cx| CursorStatus::new(editor.clone(), cx));
+        let tree_state = cx.new(|cx| gpui_component::tree::TreeState::new(cx));
 
         let engine = Arc::new(Engine::new(Default::default()).expect("engine init"));
         let default_submission = engine.submit(DEFAULT_DOC.to_string());
@@ -484,6 +493,15 @@ impl WorkspaceView {
                 cx.notify();
             }
         })
+        .detach();
+
+        // Folder expansions lazy-load their directory listings.
+        cx.subscribe(
+            &tree_state,
+            |this, _, event: &gpui_component::tree::TreeEvent, cx| {
+                this.on_tree_event(event, cx);
+            },
+        )
         .detach();
 
         let mut this = Self {
@@ -543,6 +561,9 @@ impl WorkspaceView {
             goto_dialog: None,
             link_dialog: None,
             table_dialog: None,
+            tree_state,
+            tree_model: crate::tree_panel::TreeModel::default(),
+            tree_highlight: None,
             outline_open: false,
             window_title: String::new(),
             latest_submission: default_submission,
@@ -986,7 +1007,7 @@ impl WorkspaceView {
         submission
     }
 
-    fn modal_open(&self) -> bool {
+    pub(crate) fn modal_open(&self) -> bool {
         self.template_picker.is_some()
             || self.color_palette.is_some()
             || self.goto_dialog.is_some()
@@ -1780,6 +1801,23 @@ impl WorkspaceView {
             .map(|doc| (doc.line_numbers, doc.soft_wrap))
     }
 
+    /// The path id the directory tree currently highlights, exposed for UI
+    /// verification that tab switches move the tree highlight.
+    #[doc(hidden)]
+    pub fn tree_selected_path_for_testing(&self, cx: &App) -> Option<String> {
+        self.tree_state
+            .read(cx)
+            .selected_item()
+            .map(|item| item.id.to_string())
+    }
+
+    /// The entry ids the directory tree would show right now, in display
+    /// order, exposed for UI verification of the lazy folder expansion.
+    #[doc(hidden)]
+    pub fn tree_visible_paths_for_testing(&self) -> Vec<String> {
+        self.tree_model.visible_ids()
+    }
+
     /// Page count of the active document's last compile, exposed for UI
     /// verification that the preview follows tab switches.
     #[doc(hidden)]
@@ -2098,7 +2136,7 @@ impl WorkspaceView {
         self.documents.iter().position(|doc| doc.id == id)
     }
 
-    fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let path = absolute_path(path);
         // An already-open document reuses its tab instead of duplicating.
         if let Some(ix) = self
@@ -2985,6 +3023,7 @@ impl WorkspaceView {
             .text_size(theme.mono_font_size * editor_zoom);
         let symbols = self.render_symbols_panel(window, cx);
         let outline = self.render_outline_panel(window, cx);
+        let tree = self.render_tree_panel(window, cx);
         let tab_strip = self.render_tab_strip(cx);
 
         let footer = pane_footer(cx)
@@ -3014,6 +3053,7 @@ impl WorkspaceView {
         )
         .children(symbols)
         .children(outline)
+        .children(tree)
     }
 
     /// The document tab strip at the top of the editor pane: one tab per
@@ -3501,6 +3541,7 @@ impl Render for WorkspaceView {
             .on_action(
                 cx.listener(|this, _: &ToggleSymbols, window, cx| this.toggle_symbols(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &ToggleTree, window, cx| this.toggle_tree(window, cx)))
             .on_action(
                 cx.listener(|this, _: &ToggleDiagnostics, _, cx| this.toggle_diagnostics(cx)),
             )

@@ -75,6 +75,8 @@ lucide_icons! {
     Clock => "clock.svg",
     FileDown => "file-down.svg",
     FileText => "file-text.svg",
+    Folder => "folder.svg",
+    FolderTree => "folder-tree.svg",
     Info => "info.svg",
     LoaderCircle => "loader-circle.svg",
     Minus => "minus.svg",

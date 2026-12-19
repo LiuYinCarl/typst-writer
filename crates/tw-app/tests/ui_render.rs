@@ -3108,3 +3108,180 @@ fn close_command_closes_the_active_tab(cx: &mut TestAppContext) {
         "the command closed the active tab"
     );
 }
+
+/// The directory tree sidebar: toggling, clicking a file to open it in a
+/// tab, lazy folder expansion, and highlight / dirty-dot sync with the
+/// active tab.
+#[gpui::test]
+fn tree_panel_toggles_from_the_menu_shortcut(cx: &mut TestAppContext) {
+    let (_view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    let _ = draw(vcx);
+    assert!(vcx.debug_bounds("tree-panel").is_none());
+
+    vcx.simulate_keystrokes(&toggle_shortcut('t'));
+    let _ = draw(vcx);
+    assert!(
+        vcx.debug_bounds("tree-panel").is_some(),
+        "the shortcut opens the directory tree"
+    );
+
+    vcx.simulate_keystrokes(&toggle_shortcut('t'));
+    let _ = draw(vcx);
+    assert!(
+        vcx.debug_bounds("tree-panel").is_none(),
+        "the shortcut closes the directory tree"
+    );
+}
+
+fn open_tree_panel(view: &gpui::Entity<WorkspaceView>, vcx: &mut gpui::VisualTestContext) {
+    let toggle = vcx.debug_bounds("btn-tree").expect("tree toolbar button");
+    vcx.simulate_click(toggle.center(), Modifiers::none());
+    vcx.run_until_parked();
+    wait_for_bounds(vcx, "tree-panel");
+    let _ = view;
+}
+
+#[gpui::test]
+fn tree_click_opens_the_file_in_a_tab_and_reuses_existing_tabs(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let alpha = dir.path().join("alpha.typ");
+    let beta = dir.path().join("beta.typ");
+    std::fs::write(&alpha, "= alpha\n").unwrap();
+    std::fs::write(&beta, "= beta\n").unwrap();
+
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    // Opening alpha roots the tree at the document's folder.
+    open_recent(vcx, alpha.clone());
+    open_tree_panel(&view, vcx);
+
+    let beta_row = vcx.debug_bounds("tree-item-beta.typ").expect("beta row");
+    vcx.simulate_click(beta_row.center(), Modifiers::none());
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.active_tab_for_testing())),
+        2,
+        "the clicked file opens in a new, active tab"
+    );
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx))),
+        "= beta\n",
+        "the new tab shows the clicked file's content"
+    );
+    let beta_path = beta.to_string_lossy().into_owned();
+    assert_eq!(
+        vcx.update(|_, cx| {
+            view.read_with(cx, |view, cx| view.tree_selected_path_for_testing(cx))
+        }),
+        Some(beta_path.clone()),
+        "the tree highlights the opened file"
+    );
+
+    // Clicking the same row again reuses the open tab.
+    let beta_row = vcx.debug_bounds("tree-item-beta.typ").expect("beta row");
+    vcx.simulate_click(beta_row.center(), Modifiers::none());
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.document_count_for_testing())),
+        3,
+        "no duplicate tab appears"
+    );
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.active_tab_for_testing())),
+        2,
+        "the existing tab is focused"
+    );
+}
+
+#[gpui::test]
+fn tree_lazy_expand_reads_a_folder_only_when_clicked(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let alpha = dir.path().join("alpha.typ");
+    std::fs::write(&alpha, "= alpha\n").unwrap();
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    let nested = dir.path().join("sub/nested.typ");
+    std::fs::write(&nested, "= nested\n").unwrap();
+
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    open_recent(vcx, alpha.clone());
+    open_tree_panel(&view, vcx);
+
+    let visible =
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.tree_visible_paths_for_testing()));
+    assert_eq!(visible.len(), 2, "root level only before expanding");
+    assert!(
+        !visible.iter().any(|path| path.ends_with("nested.typ")),
+        "lazy: nested entries stay unread"
+    );
+
+    // Expanding the folder lists its children.
+    let sub_row = vcx.debug_bounds("tree-item-sub").expect("sub folder row");
+    vcx.simulate_click(sub_row.center(), Modifiers::none());
+    vcx.run_until_parked();
+    let nested_row = vcx
+        .debug_bounds("tree-item-nested.typ")
+        .expect("nested row");
+    let visible =
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.tree_visible_paths_for_testing()));
+    assert!(visible.iter().any(|path| path.ends_with("nested.typ")));
+
+    // Clicking the nested file opens it with its content.
+    vcx.simulate_click(nested_row.center(), Modifiers::none());
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx))),
+        "= nested\n",
+    );
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.active_tab_for_testing())),
+        2
+    );
+}
+
+#[gpui::test]
+fn tree_highlight_and_dirty_dot_follow_the_active_tab(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let alpha = dir.path().join("alpha.typ");
+    let beta = dir.path().join("beta.typ");
+    std::fs::write(&alpha, "= alpha\n").unwrap();
+    std::fs::write(&beta, "= beta\n").unwrap();
+
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    open_recent(vcx, alpha.clone());
+    open_recent(vcx, beta.clone());
+    open_tree_panel(&view, vcx);
+
+    let selected = |view: &gpui::Entity<WorkspaceView>, vcx: &mut gpui::VisualTestContext| {
+        vcx.update(|_, cx| view.read_with(cx, |view, cx| view.tree_selected_path_for_testing(cx)))
+    };
+    assert_eq!(
+        selected(&view, vcx),
+        Some(beta.to_string_lossy().into_owned()),
+        "the tree highlights the active tab"
+    );
+
+    // Editing beta marks its row with the unsaved dot; alpha stays clean.
+    vcx.update(|window, cx| view.update(cx, |view, cx| view.focus_editor(window, cx)));
+    vcx.simulate_keystrokes("X");
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    assert!(vcx.debug_bounds("tree-dirty-beta.typ").is_some());
+    assert!(vcx.debug_bounds("tree-dirty-alpha.typ").is_none());
+
+    // Switching tabs moves the highlight, and beta keeps its dot.
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| view.switch_to_tab_for_testing(1, window, cx))
+    });
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    assert_eq!(
+        selected(&view, vcx),
+        Some(alpha.to_string_lossy().into_owned()),
+        "the highlight follows the tab switch"
+    );
+    assert!(vcx.debug_bounds("tree-dirty-beta.typ").is_some());
+    assert!(vcx.debug_bounds("tree-dirty-alpha.typ").is_none());
+}
