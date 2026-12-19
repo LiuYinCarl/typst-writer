@@ -1887,7 +1887,7 @@ impl WorkspaceView {
 
     /// Reveal the current document in the platform file manager. Untitled
     /// documents have no file to reveal and do nothing.
-    fn reveal_current_document(&self) {
+    fn reveal_current_document(&mut self, cx: &mut Context<Self>) {
         let Some(path) = self.active_doc().file_path.as_deref() else {
             return;
         };
@@ -1913,6 +1913,11 @@ impl WorkspaceView {
             log::warn!(
                 "tw-app: failed to reveal {} in the file manager: {error}",
                 path.display()
+            );
+            self.show_command_notice(
+                format!("无法在文件管理器中打开：{error}"),
+                NoticeKind::Error,
+                cx,
             );
         }
     }

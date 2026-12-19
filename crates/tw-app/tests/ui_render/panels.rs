@@ -213,20 +213,21 @@ fn tree_panel_toggles_from_the_menu_shortcut(cx: &mut TestAppContext) {
     let (_view, vcx) = setup(cx);
     vcx.simulate_resize(size(px(1200.), px(800.)));
     let _ = draw(vcx);
-    assert!(vcx.debug_bounds("tree-panel").is_none());
-
-    vcx.simulate_keystrokes(&toggle_shortcut('t'));
-    let _ = draw(vcx);
-    assert!(
-        vcx.debug_bounds("tree-panel").is_some(),
-        "the shortcut opens the directory tree"
-    );
+    // The tree ships open by default.
+    assert!(vcx.debug_bounds("tree-panel").is_some());
 
     vcx.simulate_keystrokes(&toggle_shortcut('t'));
     let _ = draw(vcx);
     assert!(
         vcx.debug_bounds("tree-panel").is_none(),
         "the shortcut closes the directory tree"
+    );
+
+    vcx.simulate_keystrokes(&toggle_shortcut('t'));
+    let _ = draw(vcx);
+    assert!(
+        vcx.debug_bounds("tree-panel").is_some(),
+        "the shortcut reopens the directory tree"
     );
 }
 
@@ -237,6 +238,9 @@ fn tree_panel_toggles_from_the_menu_shortcut(cx: &mut TestAppContext) {
 fn tree_panel_pushes_the_editor_instead_of_covering_it(cx: &mut TestAppContext) {
     let (view, vcx) = setup(cx);
     vcx.simulate_resize(size(px(1200.), px(800.)));
+    // Measure the no-tree baseline first: the tree ships open, so closing
+    // it is what establishes the "covered nothing" starting point.
+    close_tree_panel(&view, vcx);
     let before = vcx.debug_bounds("editor-pane").expect("editor pane bounds");
 
     open_tree_panel(&view, vcx);

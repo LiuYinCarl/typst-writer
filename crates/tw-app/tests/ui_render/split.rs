@@ -737,6 +737,7 @@ fn tab_drag_gesture_moves_a_document_between_groups(cx: &mut TestAppContext) {
 
     let (view, vcx) = setup(cx);
     vcx.simulate_resize(size(px(1400.), px(800.)));
+    close_tree_panel(&view, vcx);
     open_recent(vcx, alpha.clone());
     open_recent(vcx, beta.clone());
     // documents: 0 = demo, 1 = alpha, 2 = beta (active).
@@ -939,6 +940,7 @@ fn group_of(
 fn split_direction_switches_between_side_by_side_and_stacked(cx: &mut TestAppContext) {
     let (view, vcx) = setup(cx);
     vcx.simulate_resize(size(px(1400.), px(900.)));
+    close_tree_panel(&view, vcx);
     let _ = draw(vcx);
 
     // The direction starts horizontal and the split closed.

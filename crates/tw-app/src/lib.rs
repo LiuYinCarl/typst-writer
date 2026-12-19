@@ -869,8 +869,8 @@ mod tests {
         assert!(item_checked(&menus, "视图", "滚动联动"));
         assert!(item_checked(&menus, "视图", "行号"));
         assert!(item_checked(&menus, "视图", "软换行"));
-        // Panels start closed, so their entries report unchecked.
-        assert!(!item_checked(&menus, "视图", "目录树"));
+        // The directory tree ships open; the other panels start closed.
+        assert!(item_checked(&menus, "视图", "目录树"));
         // The split starts closed too.
         assert!(!item_checked(&menus, "视图", "分屏"));
         // The direction submenu reports the horizontal default.

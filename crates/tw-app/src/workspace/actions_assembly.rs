@@ -70,7 +70,9 @@ impl WorkspaceView {
                 this.refresh_app_menus(cx);
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &RevealInFinder, _, _| this.reveal_current_document()))
+            .on_action(
+                cx.listener(|this, _: &RevealInFinder, _, cx| this.reveal_current_document(cx)),
+            )
             .on_action(cx.listener(|this, _: &PinPreviewEntry, _, cx| this.pin_preview_entry(cx)))
             .on_action(
                 cx.listener(|this, _: &UnpinPreviewEntry, _, cx| this.unpin_preview_entry(cx)),
