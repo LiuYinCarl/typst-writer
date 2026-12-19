@@ -111,7 +111,7 @@ impl Default for Settings {
             zoom: 1.0,
             editor_zoom: 1.0,
             symbols_visible: false,
-            tree_visible: false,
+            tree_visible: true,
             split_vertical: false,
             theme_mode: ThemeModeSetting::System,
             live_preview: true,
@@ -300,7 +300,7 @@ mod tests {
         assert_eq!(s.zoom, 1.0);
         assert_eq!(s.editor_zoom, 1.0);
         assert!(!s.symbols_visible);
-        assert!(!s.tree_visible);
+        assert!(s.tree_visible);
         assert!(!s.split_vertical);
         assert_eq!(s.theme_mode, ThemeModeSetting::System);
         assert!(s.live_preview);

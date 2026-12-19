@@ -456,10 +456,37 @@ fn document_text(
 }
 
 fn open_tree_panel(view: &gpui::Entity<WorkspaceView>, vcx: &mut gpui::VisualTestContext) {
+    // The tree ships open by default; a click would close it.
+    if vcx.debug_bounds("tree-panel").is_some() {
+        let _ = view;
+        return;
+    }
     let toggle = vcx.debug_bounds("btn-tree").expect("tree toolbar button");
     vcx.simulate_click(toggle.center(), Modifiers::none());
     vcx.run_until_parked();
     wait_for_bounds(vcx, "tree-panel");
+    let _ = view;
+}
+
+/// Close the tree when a test needs the editor at full width (geometry
+/// assertions that predate the always-visible default).
+fn close_tree_panel(view: &gpui::Entity<WorkspaceView>, vcx: &mut gpui::VisualTestContext) {
+    if vcx.debug_bounds("tree-panel").is_none() {
+        let _ = view;
+        return;
+    }
+    let toggle = vcx.debug_bounds("btn-tree").expect("tree toolbar button");
+    vcx.simulate_click(toggle.center(), Modifiers::none());
+    vcx.run_until_parked();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while vcx.debug_bounds("tree-panel").is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the tree to close"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+        let _ = draw(vcx);
+    }
     let _ = view;
 }
 
