@@ -3306,7 +3306,7 @@ impl WorkspaceView {
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
+    ) -> gpui::AnyElement {
         let theme = cx.theme().clone();
         let editor_zoom = self.settings.editor_zoom;
         let editor = Editor::new(&self.active_doc().editor)
@@ -3329,7 +3329,7 @@ impl WorkspaceView {
                 cx,
             ));
 
-        with_zoom_gestures(
+        let pane = with_zoom_gestures(
             v_flex()
                 .id("editor-pane")
                 .debug_selector(|| "editor-pane".into())
@@ -3343,8 +3343,19 @@ impl WorkspaceView {
             cx,
         )
         .children(symbols)
-        .children(outline)
-        .children(tree)
+        .children(outline);
+
+        // The tree is a real column beside the pane, not a layer over it:
+        // an overlay would hide the gutter and the starts of every line.
+        // Opening it pushes the editor aside with the same slide motion.
+        match tree {
+            Some(column) => h_flex()
+                .size_full()
+                .child(column)
+                .child(pane.flex_1().min_w_0())
+                .into_any_element(),
+            None => pane.into_any_element(),
+        }
     }
 
     /// The document tab strip at the top of the editor pane: one tab per
