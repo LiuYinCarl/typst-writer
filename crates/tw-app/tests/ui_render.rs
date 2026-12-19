@@ -1534,6 +1534,85 @@ fn auto_save_skips_untitled_documents(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn unsaved_changes_guard_new_and_quit(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let doc = dir.path().join("doc.typ");
+    std::fs::write(&doc, "= original\n").unwrap();
+
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    open_recent(vcx, doc.clone());
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.editor_entity()
+                .update(cx, |editor, cx| editor.insert("x".to_string(), window, cx));
+        });
+    });
+    vcx.run_until_parked();
+    let dirty_text = vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)));
+
+    vcx.dispatch_action(tw_app::New);
+    assert!(vcx.has_pending_prompt(), "dirty New must ask first");
+    vcx.simulate_prompt_answer("取消");
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx))),
+        dirty_text,
+        "cancel must keep the current document"
+    );
+    assert!(editor_focused(&view, vcx));
+
+    vcx.dispatch_action(tw_app::New);
+    assert!(vcx.has_pending_prompt());
+    vcx.simulate_prompt_answer("不存储");
+    vcx.run_until_parked();
+    assert!(
+        vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)))
+            .is_empty(),
+        "discard should continue to the new document"
+    );
+    assert_eq!(std::fs::read_to_string(&doc).unwrap(), "= original\n");
+
+    open_recent(vcx, doc.clone());
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.editor_entity()
+                .update(cx, |editor, cx| editor.insert("y".to_string(), window, cx));
+        });
+    });
+    vcx.run_until_parked();
+    let text_to_save = vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)));
+    vcx.dispatch_action(tw_app::New);
+    assert!(vcx.has_pending_prompt());
+    vcx.simulate_prompt_answer("存储");
+    vcx.run_until_parked();
+    assert_eq!(std::fs::read_to_string(&doc).unwrap(), text_to_save);
+    assert!(
+        vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)))
+            .is_empty(),
+        "save should continue to the new document after writing"
+    );
+
+    open_recent(vcx, doc.clone());
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.editor_entity()
+                .update(cx, |editor, cx| editor.insert("z".to_string(), window, cx));
+        });
+    });
+    vcx.run_until_parked();
+    vcx.dispatch_action(tw_app::Quit);
+    assert!(vcx.has_pending_prompt(), "dirty quit must ask first");
+    vcx.simulate_prompt_answer("取消");
+    vcx.run_until_parked();
+    assert!(
+        vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)))
+            .contains('z'),
+        "cancelling quit must leave the app and document open"
+    );
+}
+
+#[gpui::test]
 fn persisted_switches_apply_at_startup(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let settings_path = dir.path().join("settings.json");

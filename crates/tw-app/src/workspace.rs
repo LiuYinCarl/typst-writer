@@ -15,8 +15,8 @@ use futures::channel::mpsc;
 use gpui::{
     AnyElement, App, AppContext as _, Context, ElementId, Entity, EventEmitter, Focusable as _,
     FontWeight, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels,
-    Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
-    div, hsla, prelude::FluentBuilder as _, px,
+    PromptButton, PromptLevel, Render, Role, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Window, div, hsla, prelude::FluentBuilder as _, px,
 };
 use gpui_base::motion::{Presence, Transition};
 use gpui_component::button::ButtonVariants as _;
@@ -42,7 +42,7 @@ use crate::{
     ClearRecentFiles, CodeBlock, CursorBack, CursorForward, ExportHtml, ExportPdf, ExportPng, Find,
     GotoLine, GotoOutline, Heading1, Heading2, Heading3, HeadingDemote, HeadingPromote, InlineMath,
     InsertHorizontalRule, InsertImage, InsertLink, InsertOutline, InsertTable, New,
-    NewFromTemplate, Open, OpenRecent, OpenTypstDocs, OrderedList, RefreshPreview, Replace,
+    NewFromTemplate, Open, OpenRecent, OpenTypstDocs, OrderedList, Quit, RefreshPreview, Replace,
     RevealInFinder, Save, SaveAs, SetThemeDark, SetThemeLight, SetThemeSystem, TextColor,
     ToggleAutoSave, ToggleBold, ToggleDiagnostics, ToggleHighlight, ToggleItalic,
     ToggleLineNumbers, ToggleLivePreview, TogglePreviewSide, ToggleScrollSync, ToggleSoftWrap,
@@ -142,6 +142,16 @@ impl ZoomTarget {
             Self::Preview
         }
     }
+}
+
+/// A file or app action waiting behind the unsaved-changes confirmation.
+#[derive(Clone, Debug)]
+enum PendingFileAction {
+    New,
+    NewFromTemplate,
+    Open,
+    OpenRecent(PathBuf),
+    Quit,
 }
 
 /// Confirmation mark left on a freshly inserted symbol tile.
@@ -1482,7 +1492,12 @@ impl WorkspaceView {
         }
     }
 
-    fn write_to_path(&mut self, path: PathBuf, _window: &mut Window, cx: &mut Context<Self>) {
+    fn write_to_path(
+        &mut self,
+        path: PathBuf,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let path = absolute_path(path);
         let text = self.editor_text(cx);
         let path_changed = self.file_path.as_deref() != Some(path.as_path());
@@ -1501,17 +1516,21 @@ impl WorkspaceView {
                     self.reset_lsp_document(uri, &text, cx);
                     self.apply_editor_diagnostics(&text, cx);
                 }
+                true
             }
             Err(e) => {
                 self.compile_status = CompileStatus::Failed(format!("保存失败：{e}"));
+                false
             }
         }
-        cx.notify();
     }
 
     pub fn handle_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.file_path.clone() {
-            Some(path) => self.write_to_path(path, window, cx),
+            Some(path) => {
+                let _ = self.write_to_path(path, window, cx);
+                cx.notify();
+            }
             None => self.handle_save_as(window, cx),
         }
     }
@@ -1555,6 +1574,99 @@ impl WorkspaceView {
             .ok();
         })
         .detach();
+    }
+
+    /// Ask before replacing or closing a dirty document. Clean documents run
+    /// the queued action immediately; dirty ones require save, discard or
+    /// cancel so edits are never silently lost.
+    fn guard_unsaved_changes(
+        &mut self,
+        action: PendingFileAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.dirty {
+            self.perform_pending_file_action(action, window, cx);
+            return;
+        }
+        let prompt = window.prompt(
+            PromptLevel::Warning,
+            "当前文档有未保存的更改",
+            Some("继续前请选择是否保存。"),
+            &[
+                PromptButton::ok("存储"),
+                PromptButton::cancel("取消"),
+                PromptButton::new("不存储"),
+            ],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(choice) = prompt.await else {
+                return;
+            };
+            this.update_in(cx, |this, window, cx| match choice {
+                0 => this.save_then_perform(action, window, cx),
+                2 => this.perform_pending_file_action(action, window, cx),
+                _ => {
+                    this.focus_editor(window, cx);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn save_then_perform(
+        &mut self,
+        action: PendingFileAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(path) = self.file_path.clone() {
+            if self.write_to_path(path, window, cx) {
+                self.perform_pending_file_action(action, window, cx);
+            } else {
+                cx.notify();
+            }
+            return;
+        }
+        let task = cx.prompt_for_new_path(Path::new(""), None);
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(path))) = task.await else {
+                this.update_in(cx, |this, window, cx| {
+                    this.focus_editor(window, cx);
+                    cx.notify();
+                })
+                .ok();
+                return;
+            };
+            this.update_in(cx, |this, window, cx| {
+                if this.write_to_path(path, window, cx) {
+                    this.perform_pending_file_action(action, window, cx);
+                } else {
+                    this.focus_editor(window, cx);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn perform_pending_file_action(
+        &mut self,
+        action: PendingFileAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            PendingFileAction::New => self.load_document(String::new(), None, window, cx),
+            PendingFileAction::NewFromTemplate => self.open_template_picker(window, cx),
+            PendingFileAction::Open => self.handle_open(cx),
+            PendingFileAction::OpenRecent(path) => self.open_recent(path, window, cx),
+            PendingFileAction::Quit => cx.quit(),
+        }
     }
 
     pub fn handle_export_pdf(&mut self, cx: &mut Context<Self>) {
@@ -1775,7 +1887,8 @@ impl WorkspaceView {
             self.open_path(path, window, cx);
         }
         if let Some(path) = self.pending_save_as.take() {
-            self.write_to_path(path, window, cx);
+            let _ = self.write_to_path(path, window, cx);
+            cx.notify();
         }
         if let Some(bytes) = self.pending_pdf.take() {
             let task = cx.prompt_for_new_path(std::path::Path::new(""), None);
@@ -2467,11 +2580,20 @@ impl Render for WorkspaceView {
             .size_full()
             .text_color(theme.foreground)
             .on_action(cx.listener(|this, _: &New, window, cx| {
-                this.load_document(String::new(), None, window, cx);
+                this.guard_unsaved_changes(PendingFileAction::New, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &Open, _, cx| this.handle_open(cx)))
+            .on_action(cx.listener(|this, _: &Open, window, cx| {
+                this.guard_unsaved_changes(PendingFileAction::Open, window, cx);
+            }))
             .on_action(cx.listener(|this, action: &OpenRecent, window, cx| {
-                this.open_recent(action.path.clone(), window, cx)
+                this.guard_unsaved_changes(
+                    PendingFileAction::OpenRecent(action.path.clone()),
+                    window,
+                    cx,
+                );
+            }))
+            .on_action(cx.listener(|this, _: &Quit, window, cx| {
+                this.guard_unsaved_changes(PendingFileAction::Quit, window, cx);
             }))
             .on_action(cx.listener(|this, _: &ClearRecentFiles, _, cx| {
                 this.settings.recent_files.clear();
@@ -2606,7 +2728,7 @@ impl Render for WorkspaceView {
             }))
             // Wired to the format primitives module and overlay pickers.
             .on_action(cx.listener(|this, _: &NewFromTemplate, window, cx| {
-                this.open_template_picker(window, cx)
+                this.guard_unsaved_changes(PendingFileAction::NewFromTemplate, window, cx);
             }))
             .on_action(
                 cx.listener(|this, _: &TextColor, window, cx| this.open_color_palette(window, cx)),
