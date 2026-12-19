@@ -14,7 +14,9 @@ use serde_json::{Value, json};
 use crate::error::LspError;
 use crate::framing::{FrameDecoder, frame_message};
 use crate::transport::{StdioTransport, Transport, lock};
-use crate::types::{LspDiagnostic, LspTextEdit, file_uri_from_path};
+use crate::types::{
+    LspDiagnostic, LspTextEdit, SemanticToken, file_uri_from_path, semantic_tokens_from_result,
+};
 
 /// How to launch the tinymist server process.
 #[derive(Debug, Clone)]
@@ -355,7 +357,10 @@ fn handle_server_request(inner: &Inner, id: &Value, method: &str, params: Value)
         }
         "client/registerCapability"
         | "client/unregisterCapability"
-        | "window/workDoneProgress/create" => Value::Null,
+        | "window/workDoneProgress/create"
+        // The editor refetches semantic tokens on every text change, so a
+        // server-driven refresh needs no action beyond acknowledging it.
+        | "workspace/semanticTokens/refresh" => Value::Null,
         _ => {
             let response = json!({
                 "jsonrpc": "2.0",
@@ -525,6 +530,30 @@ impl ClientHandle {
             .map_err(|error| LspError::Protocol(format!("invalid text edits from server: {error}")))
     }
 
+    /// Request the full semantic token set for a document, decoded into
+    /// absolute positions (see [`SemanticToken`]).
+    ///
+    /// The result is `Ok(None)` whenever there is nothing to apply, so
+    /// callers can fall back to the built-in highlighting on one path:
+    /// a `null` server result, a delta-shaped result that cannot be
+    /// reconstructed, or the server rejecting the method as unknown
+    /// (`MethodNotFound`, the way a server without semantic token support
+    /// answers). Connection failures and timeouts stay errors.
+    pub fn semantic_tokens_full(&self, uri: &str) -> Result<Option<Vec<SemanticToken>>, LspError> {
+        let result = self.request(
+            "textDocument/semanticTokens/full",
+            json!({ "textDocument": { "uri": uri } }),
+        );
+        match result {
+            Ok(result) => Ok(semantic_tokens_from_result(&result)),
+            Err(LspError::Server {
+                code: METHOD_NOT_FOUND,
+                ..
+            }) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Shut the server down: `shutdown` request, `exit` notification, wait
     /// for the writer to flush, close the client-to-server pipe, then wait
     /// for the reader thread to finish. Safe to call more than once.
@@ -620,6 +649,40 @@ impl ClientHandle {
     }
 }
 
+/// JSON-RPC error code for an unknown method; a server without semantic
+/// token support answers `textDocument/semanticTokens/full` with it.
+const METHOD_NOT_FOUND: i64 = -32601;
+
+/// The standard LSP semantic token types, declared so servers advertise
+/// their semanticTokensProvider (tinymist rejects the handshake when the
+/// declaration is missing). The server's own legend governs the meaning of
+/// token type indexes; see [`crate::types::semantic_token_legend`].
+const SEMANTIC_TOKEN_TYPES: [&str; 23] = [
+    "namespace",
+    "type",
+    "class",
+    "enum",
+    "interface",
+    "struct",
+    "typeParameter",
+    "parameter",
+    "variable",
+    "property",
+    "enumMember",
+    "event",
+    "function",
+    "method",
+    "macro",
+    "label",
+    "comment",
+    "string",
+    "keyword",
+    "number",
+    "regexp",
+    "operator",
+    "decorator",
+];
+
 /// Client capabilities matching what tw-lsp actually implements.
 fn client_capabilities() -> Value {
     json!({
@@ -634,7 +697,15 @@ fn client_capabilities() -> Value {
                     "documentationFormat": ["markdown", "plaintext"]
                 }
             },
-            "formatting": { "dynamicRegistration": true }
+            "formatting": { "dynamicRegistration": true },
+            "semanticTokens": {
+                "tokenTypes": SEMANTIC_TOKEN_TYPES,
+                "tokenModifiers": ["declaration", "documentation", "readonly", "static"],
+                "formats": ["relative"],
+                "requests": { "range": false, "full": true },
+                "multilineTokenSupport": false,
+                "overlappingTokenSupport": false
+            }
         }
     })
 }
@@ -1041,6 +1112,116 @@ mod tests {
         reply(&mock, messages[0]["id"].clone(), json!(["not-an-edit"]));
         let error = bad_format.join().unwrap().unwrap_err();
         assert!(matches!(error, LspError::Protocol(_)));
+    }
+
+    #[test]
+    fn semantic_tokens_full_round_trips_and_decodes() {
+        let (handle, _events, mock) = start_mock(ClientConfig::default());
+
+        let handle_for_tokens = handle.clone();
+        let tokens =
+            thread::spawn(move || handle_for_tokens.semantic_tokens_full("file:///w/doc.typ"));
+        let messages = wait_for_sent(&mock, 1);
+        assert_eq!(messages[0]["method"], "textDocument/semanticTokens/full");
+        assert_eq!(
+            messages[0]["params"]["textDocument"]["uri"],
+            "file:///w/doc.typ"
+        );
+        reply(
+            &mock,
+            messages[0]["id"].clone(),
+            // The last quintuple element is the modifier bitmask; the second
+            // token carries strong+emph (0b11) and must pass through as-is.
+            json!({ "resultId": "1", "data": [0, 0, 1, 16, 0, 1, 0, 3, 2, 3] }),
+        );
+        let tokens = tokens.join().unwrap().unwrap().expect("tokens");
+        assert_eq!(
+            tokens,
+            vec![
+                SemanticToken {
+                    line: 0,
+                    start_char: 0,
+                    length: 1,
+                    token_type: 16,
+                    token_modifiers: 0
+                },
+                SemanticToken {
+                    line: 1,
+                    start_char: 0,
+                    length: 3,
+                    token_type: 2,
+                    token_modifiers: 3
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn semantic_tokens_full_null_result_is_none() {
+        let (handle, _events, mock) = start_mock(ClientConfig::default());
+        let handle_for_tokens = handle.clone();
+        let tokens =
+            thread::spawn(move || handle_for_tokens.semantic_tokens_full("file:///w/doc.typ"));
+        let messages = wait_for_sent(&mock, 1);
+        reply(&mock, messages[0]["id"].clone(), Value::Null);
+        assert_eq!(tokens.join().unwrap().unwrap(), None);
+    }
+
+    #[test]
+    fn semantic_tokens_full_method_not_found_is_none() {
+        // A server without semantic token support answers MethodNotFound;
+        // that is a capability gap, not a failure to surface.
+        let (handle, _events, mock) = start_mock(ClientConfig::default());
+        let handle_for_tokens = handle.clone();
+        let tokens =
+            thread::spawn(move || handle_for_tokens.semantic_tokens_full("file:///w/doc.typ"));
+        let messages = wait_for_sent(&mock, 1);
+        mock.server_push(&frame_message(&json!({
+            "jsonrpc": "2.0",
+            "id": messages[0]["id"],
+            "error": { "code": -32601, "message": "method not found" }
+        })));
+        assert_eq!(tokens.join().unwrap().unwrap(), None);
+    }
+
+    #[test]
+    fn semantic_tokens_full_other_server_errors_stay_errors() {
+        let (handle, _events, mock) = start_mock(ClientConfig::default());
+        let handle_for_tokens = handle.clone();
+        let tokens =
+            thread::spawn(move || handle_for_tokens.semantic_tokens_full("file:///w/doc.typ"));
+        let messages = wait_for_sent(&mock, 1);
+        mock.server_push(&frame_message(&json!({
+            "jsonrpc": "2.0",
+            "id": messages[0]["id"],
+            "error": { "code": -32603, "message": "internal error" }
+        })));
+        let error = tokens.join().unwrap().unwrap_err();
+        assert!(matches!(error, LspError::Server { code: -32603, .. }));
+    }
+
+    #[test]
+    fn initialize_declares_semantic_token_capability() {
+        let (handle, _events, mock) = start_mock(ClientConfig::default());
+        let handle_for_init = handle.clone();
+        let initialize = thread::spawn(move || handle_for_init.initialize(None));
+        let messages = wait_for_sent(&mock, 1);
+        let semantic_tokens =
+            &messages[0]["params"]["capabilities"]["textDocument"]["semanticTokens"];
+        assert!(
+            semantic_tokens["tokenTypes"]
+                .as_array()
+                .is_some_and(|types| !types.is_empty()),
+            "tinymist rejects an initialize without declared token types"
+        );
+        assert_eq!(semantic_tokens["requests"]["full"], json!(true));
+        assert_eq!(semantic_tokens["formats"], json!(["relative"]));
+        reply(
+            &mock,
+            messages[0]["id"].clone(),
+            json!({ "capabilities": {} }),
+        );
+        initialize.join().unwrap().unwrap();
     }
 
     #[test]

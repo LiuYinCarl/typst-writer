@@ -757,6 +757,7 @@ impl WorkspaceView {
             lsp.completion_provider = Some(bridge.clone());
             lsp.hover_provider = Some(bridge.clone());
             lsp.definition_provider = Some(bridge.clone());
+            lsp.semantic_tokens_provider = Some(bridge.clone());
             ed.refresh(cx);
         });
     }
@@ -767,6 +768,7 @@ impl WorkspaceView {
             lsp.completion_provider = None;
             lsp.hover_provider = None;
             lsp.definition_provider = None;
+            lsp.semantic_tokens_provider = None;
             ed.refresh(cx);
         });
     }
