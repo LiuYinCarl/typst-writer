@@ -2138,6 +2138,60 @@ fn insert_link_uses_the_edited_display_text_for_a_selection(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+fn stale_image_copy_cannot_modify_a_switched_document(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let doc_a = dir.path().join("a.typ");
+    let doc_b = dir.path().join("b.typ");
+    std::fs::write(&doc_a, "= A\n").unwrap();
+    std::fs::write(&doc_b, "= B\n").unwrap();
+    let destination = dir.path().join("assets/pic.png");
+
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    open_recent(vcx, doc_a.clone());
+    let old_generation =
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.document_generation_for_testing()));
+
+    open_recent(vcx, doc_b.clone());
+    let before = vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)));
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.finish_image_insert_for_testing(
+                old_generation,
+                &doc_a,
+                destination.clone(),
+                window,
+                cx,
+            );
+        });
+    });
+    let after_stale = vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)));
+    assert_eq!(
+        after_stale, before,
+        "a copy started for an old document must not edit the new one"
+    );
+
+    let current_generation =
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.document_generation_for_testing()));
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.finish_image_insert_for_testing(
+                current_generation,
+                &doc_b,
+                destination,
+                window,
+                cx,
+            );
+        });
+    });
+    let after_current = vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)));
+    assert!(
+        after_current.contains("#image(\"assets/pic.png\""),
+        "the active document still accepts its completed image copy: {after_current}"
+    );
+}
+
+#[gpui::test]
 fn insert_table_opens_the_dialog_overlay_and_closes(cx: &mut TestAppContext) {
     let (view, vcx) = setup(cx);
     vcx.simulate_resize(size(px(1200.), px(800.)));

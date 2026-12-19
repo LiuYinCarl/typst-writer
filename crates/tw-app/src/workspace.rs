@@ -303,6 +303,7 @@ pub struct WorkspaceView {
     changed_version: u64,
     compiled_version: u64,
     latest_submission: u64,
+    document_generation: u64,
     pending_open: Option<PathBuf>,
     pending_save_as: Option<PathBuf>,
     pending_pdf: Option<Vec<u8>>,
@@ -419,6 +420,7 @@ impl WorkspaceView {
             changed_version: 1,
             compiled_version: 0,
             latest_submission: default_submission,
+            document_generation: 0,
             pending_open: None,
             pending_save_as: None,
             pending_pdf: None,
@@ -1233,6 +1235,7 @@ impl WorkspaceView {
             cx.notify();
             return;
         };
+        let generation = self.document_generation;
         let task = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
             directories: false,
@@ -1255,32 +1258,95 @@ impl WorkspaceView {
                 .ok();
                 return;
             }
+            let still_current = this
+                .update(cx, |this, cx| {
+                    if this.document_matches(generation, &document) {
+                        true
+                    } else {
+                        this.cancel_stale_image_insert(cx);
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if !still_current {
+                return;
+            }
             // The copy runs off the UI thread; slow volumes must not freeze
             // the window while the file streams across.
+            let copy_document = document.clone();
+            let copy_image = image.clone();
             let copied = cx
-                .background_spawn(
-                    async move { crate::insert::copy_image_to_assets(&document, &image) },
-                )
+                .background_spawn(async move {
+                    crate::insert::copy_image_to_assets(&copy_document, &copy_image)
+                })
                 .await;
             this.update_in(cx, |this, window, cx| match copied {
                 Ok(destination) => {
-                    let reference = crate::insert::asset_reference(&destination);
-                    let snippet = crate::insert::image_snippet(&reference);
-                    this.apply_format(
-                        |t, r| crate::insert::insert_literal(t, r, &snippet),
-                        window,
-                        cx,
-                    );
-                    this.focus_editor(window, cx);
+                    if this.document_matches(generation, &document) {
+                        this.finish_image_insert(destination, window, cx);
+                    } else {
+                        this.cancel_stale_image_insert(cx);
+                    }
                 }
                 Err(error) => {
-                    this.compile_status = CompileStatus::Failed(format!("复制图像失败：{error}"));
-                    cx.notify();
+                    if this.document_matches(generation, &document) {
+                        this.compile_status =
+                            CompileStatus::Failed(format!("复制图像失败：{error}"));
+                        cx.notify();
+                    } else {
+                        this.cancel_stale_image_insert(cx);
+                    }
                 }
             })
             .ok();
         })
         .detach();
+    }
+
+    fn document_matches(&self, generation: u64, document: &Path) -> bool {
+        self.document_generation == generation && self.file_path.as_deref() == Some(document)
+    }
+
+    fn cancel_stale_image_insert(&mut self, cx: &mut Context<Self>) {
+        self.compile_status = CompileStatus::Failed("文档已切换，已取消插入图像".to_string());
+        cx.notify();
+    }
+
+    fn finish_image_insert(
+        &mut self,
+        destination: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let reference = crate::insert::asset_reference(&destination);
+        let snippet = crate::insert::image_snippet(&reference);
+        self.apply_format(
+            |t, r| crate::insert::insert_literal(t, r, &snippet),
+            window,
+            cx,
+        );
+        self.focus_editor(window, cx);
+    }
+
+    #[doc(hidden)]
+    pub fn document_generation_for_testing(&self) -> u64 {
+        self.document_generation
+    }
+
+    #[doc(hidden)]
+    pub fn finish_image_insert_for_testing(
+        &mut self,
+        generation: u64,
+        document: &Path,
+        destination: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.document_matches(generation, document) {
+            self.finish_image_insert(destination, window, cx);
+        } else {
+            self.cancel_stale_image_insert(cx);
+        }
     }
 
     /// Show or hide the outline sidebar. Opening re-parses the live text so
@@ -1303,6 +1369,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.document_generation = self.document_generation.wrapping_add(1);
         let root_dir = document_root(path.as_deref());
         self.file_path = path;
         let uri = document_uri(self.file_path.as_deref());
