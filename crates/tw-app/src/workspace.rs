@@ -291,6 +291,14 @@ pub struct WorkspaceView {
     /// Bumped on every observed caret move; the debounce timer only acts
     /// when its captured version is still the newest one.
     pub(crate) scroll_sync_version: u64,
+    /// Bumped on every observed preview wheel scroll; the reverse follow's
+    /// debounce timer only acts when its captured version is still the
+    /// newest one.
+    pub(crate) reverse_scroll_version: u64,
+    /// Preview scroll offset when the current wheel burst started, so a
+    /// burst that never moved the viewport (wheeling at a scroll edge, a
+    /// horizontal swipe) does not scroll the editor when its debounce fires.
+    pub(crate) reverse_scroll_baseline_y: f64,
     pub(crate) engine_diagnostics: Vec<tw_typst_engine::Diagnostic>,
     pub(crate) lsp_diagnostics: Vec<DiagEntry>,
     pub(crate) last_output: Option<Arc<tw_typst_engine::CompileOutput>>,
@@ -335,7 +343,9 @@ pub struct WorkspaceView {
     window_title: String,
     changed_version: u64,
     compiled_version: u64,
-    latest_submission: u64,
+    /// Engine submission token the newest compile request carries; the
+    /// reverse follow only consumes jump data of this newest submission.
+    pub(crate) latest_submission: u64,
     document_generation: u64,
     pending_open: Option<PathBuf>,
     pending_save_as: Option<PathBuf>,
@@ -423,6 +433,8 @@ impl WorkspaceView {
             preview_scroll: gpui::ScrollHandle::new(),
             synced_cursor_byte: None,
             scroll_sync_version: 0,
+            reverse_scroll_version: 0,
+            reverse_scroll_baseline_y: 0.0,
             page_sizes: Vec::new(),
             preview_width: Arc::new(Mutex::new(None)),
             engine_diagnostics: Vec::new(),
@@ -629,6 +641,10 @@ impl WorkspaceView {
                         this.apply_editor_diagnostics(&text, cx);
                     }
                     let cursor = this.editor.read(cx).cursor();
+                    // The reverse follow acknowledges the caret into
+                    // `synced_cursor_byte` (see `sync_editor_to_preview`), so
+                    // a recompile never yanks the preview away from a page
+                    // the user scrolled to.
                     if this.settings.scroll_sync && this.synced_cursor_byte != Some(cursor) {
                         this.sync_preview_to_cursor(cx);
                     }
@@ -1541,10 +1557,14 @@ impl WorkspaceView {
         self.page_sizes.clear();
         self.page_bounds.lock().unwrap().clear();
         // The follow state belongs to the old document; the viewport returns
-        // to the top and the next caret move re-establishes the follow.
+        // to the top and the next caret move re-establishes the follow. A
+        // pending reverse sync dies with the document too: its wheel gesture
+        // must not scroll the editor onto a stale page.
         self.preview_scroll
             .set_offset(gpui::point(px(0.0), px(0.0)));
         self.synced_cursor_byte = None;
+        self.reverse_scroll_version += 1;
+        self.reverse_scroll_baseline_y = 0.0;
         self.compile_status = CompileStatus::Compiling;
         self.engine.set_root_dir(root_dir);
         self.submit_engine(text.clone());
@@ -2233,6 +2253,10 @@ impl WorkspaceView {
     /// of waiting for the next cursor move.
     pub(crate) fn toggle_scroll_sync(&mut self, cx: &mut Context<Self>) {
         self.settings.scroll_sync = !self.settings.scroll_sync;
+        // A toggle kills any pending reverse sync: while sync is off the
+        // wheel listener does not schedule one, and re-enabling follows the
+        // caret instead of a burst that was already in flight.
+        self.reverse_scroll_version += 1;
         if self.settings.scroll_sync {
             self.synced_cursor_byte = None;
             self.sync_preview_to_cursor(cx);

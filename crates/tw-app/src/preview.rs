@@ -5,12 +5,12 @@ use std::sync::Arc;
 
 use gpui::{
     Bounds, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, canvas, div, hsla,
-    point, px,
+    ScrollEvent, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, canvas,
+    div, hsla, point, px,
 };
 use gpui_component::{ActiveTheme, v_flex};
 
-use crate::controls::{SMALL_TEXT, pane_footer, with_zoom_gestures, zoom_stepper};
+use crate::controls::{SMALL_TEXT, is_zoom_scroll, pane_footer, with_zoom_gestures, zoom_stepper};
 use crate::workspace::{CompileStatus, WorkspaceView, ZoomTarget};
 
 /// Space around and between pages, in logical pixels.
@@ -41,18 +41,31 @@ impl WorkspaceView {
                 // the img element's auto-height behaviour. The zoom gestures
                 // (Command-scroll, pinch) scale the pages in place. The
                 // tracked handle owns the scroll offset, so the cursor
-                // follow (`scroll_to_page`) and wheel scrolling share one
-                // source of truth.
+                // follow (`scroll_to_page`), wheel scrolling and the reverse
+                // follow all share one source of truth.
                 with_zoom_gestures(
                     div()
                         .id("preview-scroll")
+                        .debug_selector(|| "preview-scroll".into())
                         .relative()
                         .flex_1()
                         .min_h_0()
                         // Zoomed pages can exceed the pane width; both axes must
                         // remain reachable instead of clipping the right side.
                         .overflow_scroll()
-                        .track_scroll(&self.preview_scroll),
+                        .track_scroll(&self.preview_scroll)
+                        // User wheel scrolling feeds the reverse follow: once
+                        // the preview settles, the editor scrolls to the
+                        // source that rendered at the viewport center. The
+                        // Command-scroll zoom gesture is excluded here --
+                        // zooming must never read as scrolling, and the zoom
+                        // handler below stops it from scrolling the pane.
+                        .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+                            if is_zoom_scroll(event) {
+                                return;
+                            }
+                            this.note_preview_user_scroll(cx);
+                        })),
                     ZoomTarget::Preview,
                     cx,
                 )
@@ -258,6 +271,11 @@ impl WorkspaceView {
     /// once the caret settles; a newer move supersedes the pending timer.
     /// No-ops while scroll sync is off, so nothing is scheduled and the
     /// viewport stays wherever the user left it.
+    ///
+    /// The reverse follow acknowledges the caret byte into
+    /// `synced_cursor_byte` before it scrolls the editor viewport, so a
+    /// reverse-driven viewport move is not mistaken for a caret move here
+    /// and cannot bounce the preview back to the caret's page.
     pub(crate) fn schedule_cursor_sync(&mut self, cx: &mut gpui::Context<Self>) {
         if !self.settings.scroll_sync {
             return;
@@ -279,12 +297,129 @@ impl WorkspaceView {
         })
         .detach();
     }
+
+    /// A wheel scroll over the preview schedules one reverse follow once the
+    /// preview settles; a newer scroll supersedes the pending timer. The
+    /// offset at event time is remembered and re-checked when the timer
+    /// fires, so a burst that never moved the viewport (wheeling at a scroll
+    /// edge, a horizontal swipe) never moves the editor. No-ops while scroll
+    /// sync is off, mirroring the forward direction.
+    pub(crate) fn note_preview_user_scroll(&mut self, cx: &mut gpui::Context<Self>) {
+        if !self.settings.scroll_sync {
+            return;
+        }
+        self.reverse_scroll_baseline_y = self.preview_scroll.offset().y.to_f64();
+        self.reverse_scroll_version += 1;
+        let version = self.reverse_scroll_version;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(PREVIEW_SETTLE_DEBOUNCE)
+                .await;
+            this.update(cx, |this, cx| {
+                if this.reverse_scroll_version == version {
+                    this.sync_editor_to_preview(cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Reverse follow: scroll the editor viewport so the source that
+    /// rendered at the preview viewport's center becomes visible, centered
+    /// on its buffer line. The viewport moves only -- the cursor and the
+    /// selection are never touched, unlike the click-to-source jump.
+    ///
+    /// Anti-ping-pong guard: the forward follow observes editor
+    /// notifications and compares the live caret byte against
+    /// `synced_cursor_byte`. This method acknowledges the caret byte BEFORE
+    /// scrolling the editor, so the reverse-driven scroll reads as "already
+    /// in sync" on both forward triggers (`schedule_cursor_sync` and the
+    /// compile-landing follow) and no follow is scheduled back onto the page
+    /// the user just scrolled away from. A genuine caret move changes the
+    /// byte and resumes the forward follow. In the other direction, a
+    /// programmatic preview move (`scroll_to_page`) emits no wheel event, so
+    /// the forward follow cannot re-trigger this reverse path either.
+    pub(crate) fn sync_editor_to_preview(&mut self, cx: &mut gpui::Context<Self>) {
+        if !self.settings.scroll_sync {
+            return;
+        }
+        // The viewport must actually have moved since the wheel burst
+        // started (see `note_preview_user_scroll`).
+        if self.preview_scroll.offset().y.to_f64() == self.reverse_scroll_baseline_y {
+            return;
+        }
+        let Some(output) = self.last_output.clone() else {
+            return;
+        };
+        // The jump data must describe the newest submitted source: an older
+        // output would resolve to byte offsets of a text that no longer
+        // exists.
+        if output.submission != self.latest_submission {
+            return;
+        }
+        let viewport = self.preview_scroll.bounds().size.height.to_f64();
+        if !viewport.is_finite() || viewport <= 0.0 {
+            return;
+        }
+        let heights = self.preview_display_heights();
+        // gpui scroll offsets run negative going down; the content-space y
+        // of the viewport's center is the flipped offset plus half the
+        // viewport height.
+        let center_y = -self.preview_scroll.offset().y.to_f64() + viewport / 2.0;
+        let (page, fraction) = page_at_content_y(&heights, center_y);
+        let Some(byte) = reverse_jump_target(&output, page, fraction) else {
+            return;
+        };
+        // Acknowledge the caret before the editor scroll notifies its
+        // observers (see the guard above).
+        let cursor = self.editor.read(cx).cursor();
+        self.synced_cursor_byte = Some(cursor);
+        self.scroll_editor_to_byte(byte, cx);
+    }
+
+    /// Scroll the editor viewport so the buffer line holding `byte` sits at
+    /// the viewport's center, without touching the cursor or selection. The
+    /// byte-to-line step goes through the tw-text coordinate tools; the
+    /// line-to-row step asks the editor's display map so soft wraps and
+    /// folds are respected.
+    fn scroll_editor_to_byte(&mut self, byte: usize, cx: &mut gpui::Context<Self>) {
+        let text = self.editor_text(cx);
+        let Some(line) = tw_text::byte_to_line_col(&text, byte).map(|pos| pos.line as usize) else {
+            return;
+        };
+        self.editor.update(cx, |editor, cx| {
+            let Some(line_height) = editor.line_height() else {
+                return;
+            };
+            let viewport = editor.input_bounds().size.height.to_f64();
+            if !viewport.is_finite() || viewport <= 0.0 {
+                return;
+            }
+            let row = editor.display_map().buffer_line_to_display_row(line);
+            let row_center = row as f64 * f64::from(line_height) + f64::from(line_height) / 2.0;
+            // Center the line. The floor keeps the content top reachable;
+            // the offset is clamped into the valid range on the next layout.
+            let target = -(row_center - viewport / 2.0).max(0.0);
+            // Setting the same offset would still wake the editor for a
+            // relayout, so skip a no-op scroll.
+            if (editor.scroll_y_f64() - target).abs() < 0.5 {
+                return;
+            }
+            editor.set_scroll_y_f64(target, cx);
+        });
+    }
 }
 
 /// How long the caret must stay still before the preview follows it onto
 /// its page. Longer than the compile debounce (`workspace::COMPILE_DEBOUNCE`)
 /// so the follow usually sees the output of the keystroke that moved it.
 const CURSOR_SYNC_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// How long the preview must sit still after a wheel scroll before the
+/// editor follows it. Matches the cursor-side debounce so both directions
+/// react on the same human timescale.
+const PREVIEW_SETTLE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// Top edge of each page in the scroll content's coordinates: the top
 /// padding plus the stacked display heights separated by the inter-page gap.
@@ -346,6 +481,89 @@ pub fn target_scroll_offset(
     };
     let anchor = top + fraction * stride;
     (anchor - viewport / 3.0).max(0.0)
+}
+
+/// Content-space page lookup for the reverse follow: which page holds the
+/// content-space point `center_y`, and how far down that page the point
+/// sits, as a fraction of the page's display height. The inverse of the
+/// layout that [`preview_page_tops`] describes.
+///
+/// `page_heights` are the on-screen display heights in logical pixels, as
+/// laid out by `render_pages`. A point inside the inter-page gap resolves
+/// to the nearest page edge, ties going to the later page; a point above
+/// the first page or below the last one clamps to that edge page at
+/// fraction 0 or 1. Empty input yields page 0 at fraction 0; an infinitely
+/// negative or unparseable point reads as the very top, an infinitely
+/// positive one as the last page's bottom edge.
+pub fn page_at_content_y(page_heights: &[f64], center_y: f64) -> (usize, f64) {
+    let tops = preview_page_tops(page_heights);
+    if tops.is_empty() {
+        return (0, 0.0);
+    }
+    if !center_y.is_finite() {
+        return if center_y > 0.0 {
+            (tops.len() - 1, 1.0)
+        } else {
+            (0, 0.0)
+        };
+    }
+    let mut best = (0usize, 0.0f64);
+    let mut best_distance = f64::INFINITY;
+    for (i, &height) in page_heights.iter().enumerate() {
+        let top = tops[i];
+        let height = if height.is_finite() {
+            height.max(0.0)
+        } else {
+            0.0
+        };
+        let bottom = top + height;
+        let (distance, fraction) = if center_y < top {
+            (top - center_y, 0.0)
+        } else if center_y > bottom {
+            (center_y - bottom, 1.0)
+        } else if height > 0.0 {
+            (0.0, (center_y - top) / height)
+        } else {
+            (0.0, 0.0)
+        };
+        if distance <= best_distance {
+            best_distance = distance;
+            best = (i, fraction);
+        }
+    }
+    best
+}
+
+/// Resolve the source byte that produced the point `fraction` down `page`
+/// of the compiled output, reusing the click-to-source jump data. The
+/// vertical fraction is what matters (it comes from the viewport center);
+/// the horizontal probe walks a few positions across the page because short
+/// lines end before the page center, and a point past the line end resolves
+/// to nothing. Returns `None` when nothing source-backed sits at the point.
+fn reverse_jump_target(
+    output: &tw_typst_engine::CompileOutput,
+    page: usize,
+    fraction: f64,
+) -> Option<usize> {
+    let image = output.pages.get(page)?;
+    if image.width_px == 0 || image.height_px == 0 {
+        return None;
+    }
+    // The display scale cancels: a fraction of the display height is the
+    // same fraction of the bitmap height.
+    let fraction = if fraction.is_finite() {
+        fraction.clamp(0.0, 1.0)
+    } else {
+        return None;
+    };
+    let y_px = fraction * f64::from(image.height_px);
+    for x_fraction in [0.5, 0.3, 0.7, 0.15, 0.85] {
+        let x_px = x_fraction * f64::from(image.width_px);
+        if let Some(range) = output.jump_from_click(page, x_px, y_px) {
+            return Some(range.start);
+        }
+    }
+    None
 }
 
 /// Scroll the preview viewport so the followed position on `page_index`
@@ -535,5 +753,98 @@ mod tests {
             target_scroll_offset(&tops, 600.0, 1, -1.0),
             target_scroll_offset(&tops, 600.0, 1, 0.0)
         );
+    }
+
+    #[test]
+    fn reverse_lookup_finds_the_page_under_the_content_point() {
+        let heights = three_page_heights();
+        // Same three-page layout as three_page_tops: tops 24 / 886 / 1748,
+        // page extent 842 plus a 20 gap. The fraction runs over the page
+        // extent, not over the top-to-top stride.
+        let (page, fraction) = page_at_content_y(&heights, 886.0 + 421.0);
+        assert_eq!(page, 1);
+        assert!((fraction - 0.5).abs() < 1e-9);
+        // The page's top edge belongs to that page at fraction zero.
+        assert_eq!(page_at_content_y(&heights, 1748.0), (2, 0.0));
+        // So does its bottom edge, at fraction one.
+        assert_eq!(page_at_content_y(&heights, 1748.0 + 842.0), (2, 1.0));
+    }
+
+    #[test]
+    fn reverse_lookup_resolves_gaps_and_out_of_range_points() {
+        let heights = three_page_heights();
+        // Page 1 bottom is 866 and page 2 top is 886; a point in the gap
+        // resolves to the nearer edge, ties going to the later page.
+        assert_eq!(page_at_content_y(&heights, 870.0), (0, 1.0));
+        assert_eq!(page_at_content_y(&heights, 882.0), (1, 0.0));
+        assert_eq!(page_at_content_y(&heights, 876.0), (1, 0.0));
+        // Above the first page clamps to its top.
+        assert_eq!(page_at_content_y(&heights, -50.0), (0, 0.0));
+        // Below the last page clamps to its bottom.
+        assert_eq!(page_at_content_y(&heights, 100_000.0), (2, 1.0));
+        // Empty input stays safe.
+        assert_eq!(page_at_content_y(&[], 50.0), (0, 0.0));
+        // A point below a zero-height page reads as its bottom edge; the
+        // fraction is moot there since the caller maps any fraction of a
+        // zero-extent page to its top pixel.
+        assert_eq!(page_at_content_y(&[0.0], 50.0), (0, 1.0));
+        // Non-finite points read as the very top, or the last page's
+        // bottom edge when they sit infinitely far down.
+        assert_eq!(page_at_content_y(&heights, f64::NAN), (0, 0.0));
+        assert_eq!(page_at_content_y(&heights, f64::INFINITY), (2, 1.0));
+        assert_eq!(page_at_content_y(&heights, f64::NEG_INFINITY), (0, 0.0));
+    }
+
+    /// Three pages of display height 842, matching `three_page_tops`.
+    fn three_page_heights() -> Vec<f64> {
+        vec![842.0, 842.0, 842.0]
+    }
+
+    /// Compile a real three-page document through the engine and check that
+    /// the reverse jump resolves the page fraction back to the source line
+    /// that rendered there, decoded through the tw-text coordinate tools.
+    #[test]
+    fn reverse_jump_resolves_the_source_line_at_a_page_fraction() {
+        let mut text = String::from("#set page(width: 200pt, height: 120pt, margin: 8pt)\n");
+        for i in 1..=3 {
+            if i > 1 {
+                text.push_str("#pagebreak()\n\n");
+            }
+            text.push_str(&format!("第 {i} 页的正文行\n\n"));
+        }
+        let engine = tw_typst_engine::Engine::new(Default::default()).expect("engine init");
+        engine.submit(text.clone());
+        let output = engine
+            .compile_blocking(std::time::Duration::from_secs(60))
+            .expect("compile succeeds");
+        assert_eq!(output.pages.len(), 3);
+
+        fn line_of(text: &str, byte: usize) -> usize {
+            tw_text::byte_to_line_col(text, byte)
+                .unwrap_or_else(|| panic!("byte {byte} must decode to a line"))
+                .line as usize
+        }
+
+        // Near the top of page 2 (zero-based 1) sits that page's body line.
+        let byte = reverse_jump_target(&output, 1, 0.1).expect("jump at the top of page 2");
+        let expected = text.find("第 2 页的正文行").expect("marker line");
+        assert_eq!(line_of(&text, byte), line_of(&text, expected));
+
+        // The same conversion at a different fraction finds the other page.
+        let byte = reverse_jump_target(&output, 2, 0.1).expect("jump at the top of page 3");
+        let expected = text.find("第 3 页的正文行").expect("marker line");
+        assert_eq!(line_of(&text, byte), line_of(&text, expected));
+
+        // Nothing source-backed sits past the last text of the last page:
+        // the very bottom edge resolves to nothing and the caller skips.
+        assert!(
+            reverse_jump_target(&output, 0, 0.999).is_none(),
+            "the page bottom margin has no source-backed content"
+        );
+
+        // Out-of-range pages and degenerate fractions stay safe.
+        assert_eq!(reverse_jump_target(&output, 99, 0.5), None);
+        assert_eq!(reverse_jump_target(&output, 0, f64::NAN), None);
+        assert_eq!(reverse_jump_target(&output, 0, f64::INFINITY), None);
     }
 }
