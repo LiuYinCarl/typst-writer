@@ -1991,6 +1991,212 @@ fn preview_follow_retries_when_compile_finishes_after_the_cursor_timer(cx: &mut 
     );
 }
 
+/// The editor viewport's authoritative vertical scroll offset (negative
+/// when scrolled down), read through the live entity.
+fn editor_scroll_y(view: &gpui::Entity<WorkspaceView>, vcx: &mut gpui::VisualTestContext) -> f64 {
+    vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_entity().read(cx).scroll_y_f64()))
+}
+
+/// The editor caret's byte offset, read through the live entity.
+fn editor_cursor_byte(
+    view: &gpui::Entity<WorkspaceView>,
+    vcx: &mut gpui::VisualTestContext,
+) -> usize {
+    vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_entity().read(cx).cursor()))
+}
+
+/// Wheel-scroll the preview pane by `dy` pixel units (negative scrolls
+/// toward the later pages). The pointer is parked over the pane first so
+/// the hit test routes the event there, and the offset is left clamped by
+/// the paint pass.
+fn wheel_preview(vcx: &mut gpui::VisualTestContext, dy: f32) {
+    use gpui::{ScrollDelta, ScrollEvent, ScrollSource, TouchPhase};
+
+    let bounds = vcx
+        .debug_bounds("preview-scroll")
+        .expect("preview pane bounds");
+    let position = point(bounds.center().x, bounds.center().y);
+    vcx.simulate_mouse_move(position, None, Modifiers::default());
+    let _ = draw(vcx);
+    vcx.simulate_event(ScrollEvent {
+        position,
+        delta: ScrollDelta::Pixels(point(px(0.0), px(dy))),
+        modifiers: Modifiers::default(),
+        touch_phase: TouchPhase::Moved,
+        source: ScrollSource::default(),
+    });
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+}
+
+/// An eight-page document whose late pages sit far enough down that both
+/// sync directions must actually scroll their viewports. Every page is
+/// filled edge to edge with body lines, so the preview viewport's center
+/// always lands on rendered text: a center in heading or paragraph spacing
+/// would legitimately resolve to no source position.
+fn eight_page_document(path: &std::path::Path) -> String {
+    const ROWS: [&str; 14] = [
+        "甲", "乙", "丙", "丁", "戊", "己", "庚", "辛", "壬", "癸", "子", "丑", "寅", "卯",
+    ];
+    let mut text = String::from("#set page(width: 400pt, height: 300pt, margin: 10pt)\n");
+    for i in 1..=8 {
+        let last = ROWS.len() - 1;
+        for (r, name) in ROWS.iter().enumerate() {
+            text.push_str(&format!("第 {i} 页{name}行正文。"));
+            if r < last {
+                text.push_str("\\\n");
+            } else {
+                text.push('\n');
+            }
+        }
+        if i < 8 {
+            text.push_str("#pagebreak()\n");
+        }
+    }
+    std::fs::write(path, &text).unwrap();
+    text
+}
+
+#[gpui::test]
+fn preview_scroll_reverse_syncs_the_editor_without_moving_the_caret(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let doc = dir.path().join("reverse.typ");
+    eight_page_document(&doc);
+
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    open_recent(vcx, doc);
+    // The startup document compiles first with timing-dependent ordering;
+    // page-7 bounds exist only once the opened eight-page output landed.
+    wait_for_version(&view, vcx, 1);
+    wait_for_bounds(vcx, "page-7");
+    let _ = draw(vcx);
+
+    let caret_before = editor_cursor_byte(&view, vcx);
+    let editor_before = editor_scroll_y(&view, vcx);
+    let preview_before = preview_scroll_y(&view, vcx);
+
+    // Wheel the preview toward the last page: the offset must move right
+    // away, while the editor stays put until the preview has settled.
+    wheel_preview(vcx, -3000.0);
+    let preview_after_wheel = preview_scroll_y(&view, vcx);
+    assert!(
+        preview_after_wheel < preview_before - 100.0,
+        "the wheel must scroll the preview: {preview_before} -> {preview_after_wheel}"
+    );
+    assert_eq!(
+        editor_scroll_y(&view, vcx),
+        editor_before,
+        "the editor must not move before the preview settles"
+    );
+
+    // Once the preview settles, the editor scrolls to the source line that
+    // rendered at the viewport center -- viewport only, caret byte intact.
+    vcx.executor().advance_clock(Duration::from_millis(250));
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    let editor_after = editor_scroll_y(&view, vcx);
+    assert!(
+        editor_after < editor_before - 10.0,
+        "the settled preview must scroll the editor: {editor_before} -> {editor_after}"
+    );
+    assert_eq!(
+        editor_cursor_byte(&view, vcx),
+        caret_before,
+        "the reverse follow must never move the caret"
+    );
+
+    // Anti-ping-pong guard: the reverse-driven editor scroll must not
+    // schedule a forward follow that drags the preview back to the caret's
+    // page. One more settle period leaves the preview where the user put it.
+    vcx.executor().advance_clock(Duration::from_millis(250));
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    assert_eq!(
+        preview_scroll_y(&view, vcx),
+        preview_after_wheel,
+        "the reverse follow must not bounce the preview back to the caret page"
+    );
+}
+
+#[gpui::test]
+fn preview_reverse_sync_respects_the_toggle(cx: &mut TestAppContext) {
+    use tw_app::ToggleScrollSync;
+
+    let dir = tempfile::tempdir().unwrap();
+    let doc = dir.path().join("reverse-toggle.typ");
+    eight_page_document(&doc);
+
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    open_recent(vcx, doc);
+    wait_for_version(&view, vcx, 1);
+    wait_for_bounds(vcx, "page-7");
+    let _ = draw(vcx);
+
+    // Sync off: wheeling still scrolls the preview, but the editor viewport
+    // stays where it is even after the settle debounce lapses.
+    vcx.dispatch_action(ToggleScrollSync);
+    vcx.run_until_parked();
+    assert!(
+        !vcx.update(|_, cx| view.read_with(cx, |view, _| view.scroll_sync_enabled())),
+        "the toggle should turn scroll sync off"
+    );
+    let editor_before = editor_scroll_y(&view, vcx);
+    wheel_preview(vcx, -600.0);
+    let preview_after_wheel = preview_scroll_y(&view, vcx);
+    assert!(
+        preview_after_wheel < -100.0,
+        "wheeling must still scroll the preview itself: {preview_after_wheel}"
+    );
+    vcx.executor().advance_clock(Duration::from_millis(250));
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    assert_eq!(
+        editor_scroll_y(&view, vcx),
+        editor_before,
+        "scroll sync off must not scroll the editor"
+    );
+
+    // Sync back on: the next wheel burst scrolls the editor again. The
+    // caret keeps its byte throughout, and the preview never bounces back
+    // to the caret's page within the settle window.
+    vcx.dispatch_action(ToggleScrollSync);
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    assert!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.scroll_sync_enabled())),
+        "the toggle should turn scroll sync back on"
+    );
+    let caret_before = editor_cursor_byte(&view, vcx);
+    wheel_preview(vcx, -2400.0);
+    let preview_on = preview_scroll_y(&view, vcx);
+    assert!(
+        preview_on < preview_after_wheel - 100.0,
+        "the second burst must move the preview further down: {preview_after_wheel} -> {preview_on}"
+    );
+    vcx.executor().advance_clock(Duration::from_millis(250));
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    assert!(
+        editor_scroll_y(&view, vcx) < editor_before - 10.0,
+        "scroll sync on must scroll the editor to the preview's source"
+    );
+    assert_eq!(
+        editor_cursor_byte(&view, vcx),
+        caret_before,
+        "the reverse follow must never move the caret"
+    );
+    vcx.executor().advance_clock(Duration::from_millis(250));
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    assert_eq!(
+        preview_scroll_y(&view, vcx),
+        preview_on,
+        "no forward follow may bounce the preview back after the reverse scroll"
+    );
+}
+
 /// End-to-end proof for PNG export, without a window: a real engine compile
 /// renders page bitmaps, `export::png_bytes` encodes them, and the files
 /// written to a temp directory carry the PNG signature, decode to the exact
