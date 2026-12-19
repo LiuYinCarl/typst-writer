@@ -161,13 +161,13 @@ mod tests {
 
     #[test]
     fn font_dirs_cover_macos_windows_and_linux_locations() {
-        let mac = font_dirs_for("macos", &env(&[("HOME", "/Users/me")]));
+        let mac = font_dirs_for("macos", env(&[("HOME", "/Users/me")]));
         assert!(mac.contains(&PathBuf::from("/System/Library/Fonts")));
         assert!(mac.contains(&PathBuf::from("/Users/me/Library/Fonts")));
 
         let windows = font_dirs_for(
             "windows",
-            &env(&[
+            env(&[
                 ("WINDIR", "C:/Windows"),
                 ("LOCALAPPDATA", "C:/Users/me/AppData/Local"),
             ]),
@@ -184,7 +184,7 @@ mod tests {
 
         let linux = font_dirs_for(
             "linux",
-            &env(&[("XDG_DATA_HOME", "/home/me/.data"), ("HOME", "/home/me")]),
+            env(&[("XDG_DATA_HOME", "/home/me/.data"), ("HOME", "/home/me")]),
         );
         assert!(linux.contains(&PathBuf::from("/usr/share/fonts")));
         assert!(linux.contains(&PathBuf::from("/home/me/.data/fonts")));
@@ -193,7 +193,7 @@ mod tests {
 
     #[test]
     fn package_dirs_match_each_platform_standard() {
-        let mac = package_cache_dirs_for("macos", &env(&[("HOME", "/Users/me")]));
+        let mac = package_cache_dirs_for("macos", env(&[("HOME", "/Users/me")]));
         assert_eq!(
             mac,
             vec![
@@ -204,7 +204,7 @@ mod tests {
 
         let windows = package_cache_dirs_for(
             "windows",
-            &env(&[
+            env(&[
                 ("APPDATA", "C:/Users/me/AppData/Roaming"),
                 ("LOCALAPPDATA", "C:/Users/me/AppData/Local"),
             ]),
@@ -219,7 +219,7 @@ mod tests {
 
         let linux = package_cache_dirs_for(
             "linux",
-            &env(&[("XDG_DATA_HOME", "/data"), ("XDG_CACHE_HOME", "/cache")]),
+            env(&[("XDG_DATA_HOME", "/data"), ("XDG_CACHE_HOME", "/cache")]),
         );
         assert_eq!(
             linux,
@@ -233,7 +233,7 @@ mod tests {
     #[test]
     fn package_dirs_fall_back_to_home_on_linux() {
         assert_eq!(
-            package_cache_dirs_for("linux", &env(&[("HOME", "/home/me")])),
+            package_cache_dirs_for("linux", env(&[("HOME", "/home/me")])),
             vec![
                 PathBuf::from("/home/me/.local/share/typst/packages"),
                 PathBuf::from("/home/me/.cache/typst/packages"),
