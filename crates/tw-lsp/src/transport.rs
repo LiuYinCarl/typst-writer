@@ -114,3 +114,136 @@ fn describe_exit_status(status: std::process::ExitStatus) -> Option<String> {
     }
     Some("server process terminated".to_owned())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use super::*;
+
+    /// Spawn a helper program, or return `None` when it is unavailable so the
+    /// test degrades to a no-op on minimal systems instead of failing.
+    fn spawn_or_skip(program: &str, args: &[String]) -> Option<StdioTransport> {
+        match StdioTransport::spawn(program, args) {
+            Ok(transport) => Some(transport),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => panic!("unexpected spawn failure: {error}"),
+        }
+    }
+
+    #[test]
+    fn lock_recovers_the_inner_value_from_a_poisoned_mutex() {
+        let mutex = Mutex::new(vec![1u8, 2, 3]);
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let _guard = lock(&mutex);
+            panic!("poison the mutex while holding the guard");
+        }));
+        assert_eq!(
+            *lock(&mutex),
+            vec![1, 2, 3],
+            "the panicked sibling's data must survive the poisoning"
+        );
+    }
+
+    #[test]
+    fn spawn_reports_io_error_for_a_missing_program() {
+        let Err(error) = StdioTransport::spawn("/nonexistent/tw-lsp-missing-program", &[]) else {
+            panic!("missing programs cannot spawn");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn send_after_close_send_reports_a_broken_pipe() {
+        let Some(transport) = spawn_or_skip("cat", &[]) else {
+            return;
+        };
+        transport.close_send();
+        let error = transport
+            .send(b"x")
+            .expect_err("writes to a closed stdin must fail");
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn read_echoes_bytes_then_reports_a_clean_exit_once() {
+        let Some(transport) = spawn_or_skip("cat", &[]) else {
+            return;
+        };
+        // No exit information is available before the stream ended.
+        assert_eq!(transport.exit_reason(), None);
+
+        transport.send(b"ping").expect("write to the live server");
+        let mut received = Vec::new();
+        while !received.starts_with(b"ping") {
+            let chunk = transport.read().expect("read while the server is alive");
+            assert!(!chunk.is_empty(), "server stream ended before the echo");
+            received.extend_from_slice(&chunk);
+        }
+        assert_eq!(received, b"ping");
+
+        // Closing the write half ends cat's stdin; the next read reports end
+        // of stream and reaps the child.
+        transport.close_send();
+        assert_eq!(transport.read().expect("final read").len(), 0);
+        assert_eq!(
+            transport.exit_reason().as_deref(),
+            Some("server exited with code 0")
+        );
+        // Reads after the end of stream stay at EOF without re-waiting on the
+        // already reaped child, and the recorded reason is preserved.
+        assert_eq!(transport.read().expect("post-eof read").len(), 0);
+        assert_eq!(
+            transport.exit_reason().as_deref(),
+            Some("server exited with code 0")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_reports_signal_termination() {
+        let Some(transport) = spawn_or_skip("sh", &["-c".to_owned(), "kill -TERM $$".to_owned()])
+        else {
+            return;
+        };
+        loop {
+            let chunk = transport.read().expect("read until the stream ends");
+            if chunk.is_empty() {
+                break;
+            }
+        }
+        let reason = transport
+            .exit_reason()
+            .expect("a signal death always has a reason");
+        assert!(
+            reason.contains("terminated by signal 15"),
+            "SIGTERM must be reported as such, got: {reason}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn describe_exit_status_covers_code_signal_and_other_terminations() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let exited = std::process::ExitStatus::from_raw(0);
+        assert_eq!(
+            describe_exit_status(exited).as_deref(),
+            Some("server exited with code 0")
+        );
+        // Raw wait status 3: terminated by signal 3.
+        let signaled = std::process::ExitStatus::from_raw(3);
+        assert_eq!(
+            describe_exit_status(signaled).as_deref(),
+            Some("server terminated by signal 3")
+        );
+        // A stopped status carries neither an exit code nor a signal; the
+        // generic description keeps the client informed instead of returning
+        // nothing.
+        let stopped = std::process::ExitStatus::from_raw(0x7f);
+        assert_eq!(
+            describe_exit_status(stopped).as_deref(),
+            Some("server process terminated")
+        );
+    }
+}
