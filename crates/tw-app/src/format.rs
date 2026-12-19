@@ -676,6 +676,7 @@ fn apply_code_fence(
     if covered
         .iter()
         .any(|&(start, end)| text[start..end].starts_with(fence))
+        || surrounded_by_fences(text, group_start, group_end)
     {
         return (text.to_string(), range);
     }
@@ -689,6 +690,26 @@ fn apply_code_fence(
     out.push_str(&text[group_end..]);
     let inner_start = group_start + fence.len() + 1;
     (out, inner_start..(inner_start + group_end - group_start))
+}
+
+/// Whether `group_start..group_end` is immediately enclosed by two fence
+/// lines. The selection returned by the first application excludes the fence
+/// lines themselves, so checking only covered lines would allow a second
+/// application to nest another block.
+fn surrounded_by_fences(text: &str, group_start: usize, group_end: usize) -> bool {
+    if group_start == 0 || group_end >= text.len() || text.as_bytes()[group_end] != b'\n' {
+        return false;
+    }
+    let previous_end = group_start - 1;
+    let previous_start = text[..previous_end].rfind('\n').map_or(0, |i| i + 1);
+    if !text[previous_start..previous_end].starts_with("```") {
+        return false;
+    }
+    let next_start = group_end + 1;
+    let next_end = text[next_start..]
+        .find('\n')
+        .map_or(text.len(), |i| next_start + i);
+    text[next_start..next_end].starts_with("```")
 }
 
 /// Recognize a `#text(fill: value)[` opener ending exactly at `start`, with
@@ -1449,6 +1470,17 @@ mod tests {
         assert_eq!(plan.replaced, 6..12);
         assert_eq!(plan.replacement, "```\n代码\n```");
         assert_eq!(plan.selection, 10..16);
+    }
+
+    #[test]
+    fn applying_code_fence_twice_to_the_returned_selection_is_a_noop() {
+        let input = "a\nb";
+        let (fenced, selection) = transform_lines(input, 0..1, LineOp::CodeFence);
+        assert_eq!(fenced, "```\na\n```\nb");
+        assert_eq!(
+            transform_lines(&fenced, selection.clone(), LineOp::CodeFence),
+            (fenced, selection)
+        );
     }
 
     // ------------------------------------------------------------------
