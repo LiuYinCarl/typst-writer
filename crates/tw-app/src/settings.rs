@@ -417,8 +417,9 @@ mod tests {
         assert_eq!(loaded.zoom, 1.5);
         assert_eq!(loaded.editor_zoom, 1.0);
         assert!(!loaded.symbols_visible);
-        // The directory tree switch written before it existed loads closed.
-        assert!(!loaded.tree_visible);
+        // The directory tree switch written before it existed loads open
+        // (the shipped default).
+        assert!(loaded.tree_visible);
         // Settings written before the split direction existed load
         // horizontal.
         assert!(!loaded.split_vertical);
