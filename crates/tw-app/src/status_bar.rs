@@ -37,12 +37,13 @@ impl WorkspaceView {
             .as_ref()
             .filter(|notice| notice.until > cx.background_executor().now())
             .map(|notice| (notice.kind, notice.message.clone()));
-        // The external-change note acts on the active document: its reload
-        // and keep buttons must never be ambiguous about which file they
-        // touch, so a background tab's notice only appears with its tab.
-        let external_changed =
-            self.active_doc().external_changed && self.active_doc().file_path.is_some();
-        let external_dirty = self.active_doc().dirty;
+        // The external-change note acts on the focused group's document: its
+        // reload and keep buttons must never be ambiguous about which file
+        // they touch, so a document shown in the other group's tab only
+        // carries its note there.
+        let focused_doc = self.focus_doc();
+        let external_changed = focused_doc.external_changed && focused_doc.file_path.is_some();
+        let external_dirty = focused_doc.dirty;
 
         h_flex()
             .flex_none()
@@ -176,9 +177,7 @@ impl WorkspaceView {
                     .debug_selector(|| "doc-stats".into())
                     .child(SharedString::from(format!(
                         "{} 字 · {} 词 · {} 行",
-                        self.active_doc().stats.chars,
-                        self.active_doc().stats.words,
-                        self.active_doc().stats.lines
+                        focused_doc.stats.chars, focused_doc.stats.words, focused_doc.stats.lines
                     ))),
             )
     }

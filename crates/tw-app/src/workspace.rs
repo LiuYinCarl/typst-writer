@@ -13,10 +13,11 @@ use std::time::{Duration, Instant, SystemTime};
 use futures::StreamExt;
 use futures::channel::mpsc;
 use gpui::{
-    AnyElement, App, AppContext as _, Context, ElementId, Entity, EventEmitter, Focusable as _,
-    FontWeight, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels,
-    PromptButton, PromptLevel, Render, Role, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window, div, hsla, prelude::FluentBuilder as _, px,
+    AnyElement, App, AppContext as _, Context, Div, ElementId, Entity, EventEmitter,
+    Focusable as _, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, Pixels, PromptButton, PromptLevel, Render, Role, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, hsla,
+    prelude::FluentBuilder as _, px,
 };
 use gpui_base::motion::{Presence, Transition};
 use gpui_component::button::{Button, ButtonVariants as _};
@@ -48,8 +49,9 @@ use crate::{
     PinPreviewEntry, PinTreeRoot, Quit, RefreshPreview, Replace, RevealInFinder, Save, SaveAs,
     SetThemeDark, SetThemeLight, SetThemeSystem, TextColor, ToggleAutoSave, ToggleBold,
     ToggleDiagnostics, ToggleHighlight, ToggleItalic, ToggleLineNumbers, ToggleLivePreview,
-    TogglePreviewSide, ToggleScrollSync, ToggleSoftWrap, ToggleStrike, ToggleSymbols, ToggleTree,
-    ToggleUnderline, UnpinPreviewEntry, UnpinTreeRoot, ViewSwitches, ZoomIn, ZoomOut, ZoomReset,
+    TogglePreviewSide, ToggleScrollSync, ToggleSoftWrap, ToggleSplit, ToggleStrike,
+    ToggleSymbols, ToggleTree, ToggleUnderline, UnpinPreviewEntry, UnpinTreeRoot, ViewSwitches,
+    ZoomIn, ZoomOut, ZoomReset,
 };
 
 /// Document shown for a new/empty workspace.
@@ -143,6 +145,16 @@ impl DiagnosticCounts {
     pub fn total(self) -> usize {
         self.errors + self.warns
     }
+}
+
+/// Which editor group owns the keyboard and the entry-following surfaces.
+/// The split view starts closed, where the primary group answers
+/// everything; opening the split adds a secondary group whose pointer is
+/// described by [`WorkspaceView::secondary_active`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PaneFocus {
+    Primary,
+    Secondary,
 }
 
 /// Which pane a zoom command applies to.
@@ -375,6 +387,21 @@ pub struct WorkspaceView {
     pub(crate) documents: Vec<OpenDocument>,
     /// Index into [`Self::documents`] of the tab on screen.
     pub(crate) active: usize,
+    /// Whether the editor is split into two horizontal groups. The
+    /// secondary group is window-session state like the pin: it names
+    /// documents of one editing session, and restoring it across launches
+    /// would point at tabs that no longer exist.
+    pub(crate) split_open: bool,
+    /// Index into [`Self::documents`] of the tab the secondary (right)
+    /// group shows; `None` while the split is closed or while the group
+    /// has no document of its own to show (its empty placeholder). The
+    /// document pool is shared: both groups draw from
+    /// [`Self::documents`], and while the split is open the two pointers
+    /// never name the same document, since one editor state must not be
+    /// mounted twice in one window.
+    pub(crate) secondary_active: Option<usize>,
+    /// Which group owns the keyboard and the entry-following surfaces.
+    pub(crate) focused_pane: PaneFocus,
     /// How many untitled documents have been created; mints unique
     /// synthetic URIs and tab labels.
     untitled_count: usize,
@@ -565,6 +592,9 @@ impl WorkspaceView {
                 cursor_history: CursorHistory::default(),
             }],
             active: 0,
+            split_open: false,
+            secondary_active: None,
+            focused_pane: PaneFocus::Primary,
             untitled_count: 1,
             next_document_id: 1,
             cursor_status,
@@ -713,6 +743,52 @@ impl WorkspaceView {
         &mut self.documents[self.active]
     }
 
+    /// Index of the document the focused group shows: the left group's tab
+    /// normally, the right group's while it holds the focus. With no valid
+    /// right-group pointer (the split shows its empty placeholder) the
+    /// left group answers, so focus-scoped accessors always name a real
+    /// document.
+    pub(crate) fn focus_doc_index(&self) -> usize {
+        match self.focused_pane {
+            PaneFocus::Primary => self.active,
+            PaneFocus::Secondary => self
+                .secondary_active
+                .filter(|&ix| ix < self.documents.len() && ix != self.active)
+                .unwrap_or(self.active),
+        }
+    }
+
+    /// The focused group's document: the one the editing commands and --
+    /// while no preview entry is pinned -- the entry-following surfaces
+    /// answer to.
+    pub(crate) fn focus_doc(&self) -> &OpenDocument {
+        &self.documents[self.focus_doc_index()]
+    }
+
+    /// Mutable variant of [`Self::focus_doc`].
+    pub(crate) fn focus_doc_mut(&mut self) -> &mut OpenDocument {
+        let ix = self.focus_doc_index();
+        &mut self.documents[ix]
+    }
+
+    /// Whether document `ix` is on screen in either group. Visible
+    /// documents receive edits, language-server updates and compile
+    /// submissions; background tabs stay frozen.
+    pub(crate) fn doc_on_screen(&self, ix: usize) -> bool {
+        ix == self.active || self.secondary_active == Some(ix)
+    }
+
+    /// Whether the preview entry's compiled output describes document
+    /// `ix`'s text, so the entry's engine diagnostics and jump data may be
+    /// applied to that tab: the pinned document while a pin holds, the
+    /// focused group's document otherwise.
+    pub(crate) fn entry_on_doc(&self, ix: usize) -> bool {
+        match self.pinned_doc_index() {
+            Some(pinned) => pinned == ix,
+            None => ix == self.focus_doc_index(),
+        }
+    }
+
     /// Index of the open tab showing the pinned file, if the pinned file is
     /// open at all.
     pub(crate) fn pinned_doc_index(&self) -> Option<usize> {
@@ -722,22 +798,22 @@ impl WorkspaceView {
             .position(|doc| doc.file_path.as_deref() == Some(pinned))
     }
 
-    /// Whether the preview entry coincides with the tab on screen. Only then
-    /// do the editor caret and the compiled output share one byte space, so
-    /// the cursor-follow, the reverse scroll sync and the editor squiggles
-    /// are confined to this case.
+    /// Whether the preview entry coincides with the focused group's
+    /// document. Only then do the editor caret and the compiled output
+    /// share one byte space, so the cursor-follow, the reverse scroll sync
+    /// and the editor squiggles are confined to this case.
     pub(crate) fn entry_on_active_tab(&self) -> bool {
-        self.pinned_entry.is_none() || self.pinned_doc_index() == Some(self.active)
+        self.entry_on_doc(self.focus_doc_index())
     }
 
     /// Pages the preview pane shows: the pinned entry's when one is pinned
     /// (its own tab's slots, or the workspace-level slots while the entry
-    /// compiles from disk), the active document's otherwise.
+    /// compiles from disk), the focused document's otherwise.
     pub(crate) fn entry_pages(&self) -> &[Arc<gpui::RenderImage>] {
         match self.pinned_doc_index() {
             Some(ix) => &self.documents[ix].pages,
             None if self.pinned_entry.is_some() => &self.pinned_pages,
-            None => &self.active_doc().pages,
+            None => &self.focus_doc().pages,
         }
     }
 
@@ -746,7 +822,7 @@ impl WorkspaceView {
         match self.pinned_doc_index() {
             Some(ix) => &self.documents[ix].page_sizes,
             None if self.pinned_entry.is_some() => &self.pinned_page_sizes,
-            None => &self.active_doc().page_sizes,
+            None => &self.focus_doc().page_sizes,
         }
     }
 
@@ -756,7 +832,7 @@ impl WorkspaceView {
         match self.pinned_doc_index() {
             Some(ix) => self.documents[ix].last_output.clone(),
             None if self.pinned_entry.is_some() => self.pinned_last_output.clone(),
-            None => self.active_doc().last_output.clone(),
+            None => self.focus_doc().last_output.clone(),
         }
     }
 
@@ -765,7 +841,7 @@ impl WorkspaceView {
         match self.pinned_doc_index() {
             Some(ix) => &self.documents[ix].compile_status,
             None if self.pinned_entry.is_some() => &self.pinned_status,
-            None => &self.active_doc().compile_status,
+            None => &self.focus_doc().compile_status,
         }
     }
 
@@ -774,7 +850,7 @@ impl WorkspaceView {
         match self.pinned_doc_index() {
             Some(ix) => &self.documents[ix].engine_diagnostics,
             None if self.pinned_entry.is_some() => &self.pinned_engine_diagnostics,
-            None => &self.active_doc().engine_diagnostics,
+            None => &self.focus_doc().engine_diagnostics,
         }
     }
 
@@ -786,7 +862,7 @@ impl WorkspaceView {
         if self.modal_open() {
             return;
         }
-        let Some(path) = self.active_doc().file_path.clone() else {
+        let Some(path) = self.focus_doc().file_path.clone() else {
             self.show_command_notice(
                 "未存储的文档无法设为预览入口，请先存储",
                 NoticeKind::Error,
@@ -815,7 +891,7 @@ impl WorkspaceView {
         }
         self.clear_pinned_slots();
         self.reset_preview_follow();
-        self.active_doc_mut().compile_status = CompileStatus::Compiling;
+        self.focus_doc_mut().compile_status = CompileStatus::Compiling;
         self.submit_entry(cx);
         cx.notify();
     }
@@ -856,9 +932,10 @@ impl WorkspaceView {
         .detach();
         // Caret moves surface as editor notifications (there is no dedicated
         // selection event), the same signal the status bar's cursor label
-        // observes. They drive the preview scroll follow.
+        // observes. They drive the preview scroll follow of the focused
+        // group's document.
         cx.observe(&editor, move |this, _, cx| {
-            if this.active == ix {
+            if this.focus_doc_index() == ix {
                 this.schedule_cursor_sync(cx);
             }
         })
@@ -866,8 +943,8 @@ impl WorkspaceView {
     }
 
     /// Give keyboard focus to the document, where typing belongs.
-    /// The editor entity of the active document, for tests and future
-    /// integrations that need to drive the text surface directly.
+    /// The editor entity of the left group's document, for tests and future
+    /// integrations that need to drive the main text surface directly.
     pub fn editor_entity(&self) -> &Entity<EditorState> {
         &self.active_doc().editor
     }
@@ -903,7 +980,7 @@ impl WorkspaceView {
     }
 
     pub fn focus_editor(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.active_doc()
+        self.focus_doc()
             .editor
             .update(cx, |editor, cx| editor.focus(window, cx));
     }
@@ -916,7 +993,7 @@ impl WorkspaceView {
         if self.modal_open() {
             return;
         }
-        self.active_doc()
+        self.focus_doc()
             .editor
             .update(cx, |editor, cx| editor.open_search(replace_mode, cx));
     }
@@ -999,7 +1076,7 @@ impl WorkspaceView {
                             this.pinned_engine_diagnostics = diagnostics;
                         }
                         None => {
-                            let doc = this.active_doc_mut();
+                            let doc = this.focus_doc_mut();
                             doc.compiled_version = version;
                             doc.pages = pages;
                             doc.page_sizes = sizes;
@@ -1013,10 +1090,11 @@ impl WorkspaceView {
                     // text on screen: the pinned entry's diagnostics speak
                     // another file's byte space.
                     if !this.lsp_bridge_ready && this.entry_on_active_tab() {
-                        let text = this.editor_text(cx);
-                        this.apply_editor_diagnostics(&text, cx);
+                        let ix = this.focus_doc_index();
+                        let text = this.documents[ix].editor_text(cx);
+                        this.apply_doc_diagnostics(ix, &text, cx);
                     }
-                    let cursor = this.active_doc().editor.read(cx).cursor();
+                    let cursor = this.focus_doc().editor.read(cx).cursor();
                     // The reverse follow acknowledges the caret into
                     // `synced_cursor_byte` (see `sync_editor_to_preview`), so
                     // a recompile never yanks the preview away from a page
@@ -1068,7 +1146,8 @@ impl WorkspaceView {
 
         // Wire the tinymist-backed providers into the editor (completion,
         // hover, go-to-definition).
-        self.install_lsp_providers(client.clone(), uri.clone(), cx);
+        let ix = self.active;
+        self.install_lsp_providers(ix, client.clone(), uri.clone(), cx);
 
         self.lsp = Some(crate::providers::ConnectedLsp { client });
         self.lsp_bridge_ready = true;
@@ -1130,9 +1209,11 @@ impl WorkspaceView {
                         file: None,
                     })
                     .collect();
-                if ix == self.active && self.lsp_bridge_ready {
+                // Every group's editor paints its own document's results,
+                // so both visible tabs stay current.
+                if self.doc_on_screen(ix) && self.lsp_bridge_ready {
                     let text = self.documents[ix].editor_text(cx);
-                    self.apply_editor_diagnostics(&text, cx);
+                    self.apply_doc_diagnostics(ix, &text, cx);
                 }
                 cx.notify();
             }
@@ -1145,8 +1226,9 @@ impl WorkspaceView {
                     doc.lsp_diagnostics.clear();
                 }
                 self.clear_lsp_providers(cx);
-                let text = self.editor_text(cx);
-                self.apply_editor_diagnostics(&text, cx);
+                let ix = self.focus_doc_index();
+                let text = self.documents[ix].editor_text(cx);
+                self.apply_doc_diagnostics(ix, &text, cx);
                 cx.notify();
             }
         }
@@ -1154,12 +1236,13 @@ impl WorkspaceView {
 
     fn install_lsp_providers(
         &self,
+        ix: usize,
         client: tw_lsp::ClientHandle,
         uri: String,
         cx: &mut Context<Self>,
     ) {
         let bridge = std::rc::Rc::new(crate::providers::LspBridge { client, uri });
-        self.active_doc().editor.update(cx, |ed, cx| {
+        self.documents[ix].editor.update(cx, |ed, cx| {
             let lsp = ed.lsp_mut();
             lsp.completion_provider = Some(bridge.clone());
             lsp.hover_provider = Some(bridge.clone());
@@ -1205,8 +1288,10 @@ impl WorkspaceView {
             lsp.client.did_open(&uri, text);
             self.documents[ix].lsp_open = true;
         }
-        if ix == self.active {
-            self.install_lsp_providers(lsp.client.clone(), uri, cx);
+        // Every group showing the document wires its own providers: the
+        // bridge is per editor and speaks this document's URI.
+        if self.doc_on_screen(ix) {
+            self.install_lsp_providers(ix, lsp.client.clone(), uri, cx);
         }
     }
 
@@ -1225,8 +1310,9 @@ impl WorkspaceView {
         self.documents[ix].lsp_open = false;
     }
 
+    /// The focused document's current text.
     pub fn editor_text(&self, cx: &App) -> String {
-        self.active_doc().editor.read(cx).value().to_string()
+        self.focus_doc().editor.read(cx).value().to_string()
     }
 
     /// Compile the current preview entry and wake the thread. This owns the
@@ -1249,7 +1335,7 @@ impl WorkspaceView {
     /// active document, exactly as before the pin existed.
     fn entry_compile_inputs(&self, cx: &App) -> (String, Vec<(String, String)>, Option<PathBuf>) {
         let Some(pinned) = self.pinned_entry.clone() else {
-            let doc = self.active_doc();
+            let doc = self.focus_doc();
             return (
                 doc.editor_text(cx),
                 Vec::new(),
@@ -1374,7 +1460,7 @@ impl WorkspaceView {
                 add_engine_counts(&mut counts, &self.pinned_engine_diagnostics);
             }
             None => {
-                let doc = self.active_doc();
+                let doc = self.focus_doc();
                 if self.lsp_bridge_ready {
                     for entry in &doc.lsp_diagnostics {
                         counts.add(entry.severity);
@@ -1400,16 +1486,20 @@ impl WorkspaceView {
         }
         let version = self.documents[ix].changed_version;
 
-        // Only the visible document can receive edits; guard the pipelines
-        // anyway so a programmatic change to a background tab cannot hijack
-        // the engine or the language server.
-        if ix == self.active {
+        // Only a document visible in either group can receive edits; guard
+        // the pipelines anyway so a programmatic change to a background tab
+        // cannot hijack the engine or the language server.
+        if self.doc_on_screen(ix) {
             // Live preview off pauses the compile pipeline; the language
             // server still receives every change, so diagnostics keep
             // flowing. The compile targets the preview entry: while a pin
             // points at another file, editing an imported chapter keeps
-            // recompiling the pinned document (through the shadowed buffer).
-            if self.settings.live_preview {
+            // recompiling the pinned document (through the shadowed
+            // buffer); without a pin only an edit of the entry's own
+            // document can change what the entry compiles to.
+            if self.settings.live_preview
+                && (self.pinned_entry.is_some() || ix == self.focus_doc_index())
+            {
                 self.submit_entry(cx);
             }
             if let Some(lsp) = self.lsp.as_ref() {
@@ -1428,11 +1518,11 @@ impl WorkspaceView {
                     .documents
                     .get(ix)
                     .is_some_and(|doc| doc.changed_version == version)
-                    && ix == this.active
+                    && ix == this.focus_doc_index()
                     && !this.lsp_bridge_ready
                 {
-                    let text = this.editor_text(cx);
-                    this.apply_editor_diagnostics(&text, cx);
+                    let text = this.documents[ix].editor_text(cx);
+                    this.apply_doc_diagnostics(ix, &text, cx);
                 }
             })
             .ok();
@@ -1546,14 +1636,19 @@ impl WorkspaceView {
         .detach();
     }
 
-    fn apply_editor_diagnostics(&mut self, text: &str, cx: &mut Context<Self>) {
-        let doc = self.active_doc();
+    /// Paint document `ix`'s diagnostics onto its own editor: language
+    /// server results while the bridge is live, otherwise the entry's
+    /// engine diagnostics -- and those only while the entry's compiled
+    /// output describes this document's text (see
+    /// [`Self::entry_on_doc`]).
+    fn apply_doc_diagnostics(&mut self, ix: usize, text: &str, cx: &mut Context<Self>) {
+        let doc = &self.documents[ix];
         let source = if self.lsp_bridge_ready {
             doc.lsp_diagnostics
                 .iter()
                 .map(|d| (d.range, d.message.clone(), d.severity))
                 .collect::<Vec<_>>()
-        } else if !self.entry_on_active_tab() {
+        } else if !self.entry_on_doc(ix) {
             // The preview entry is pinned to another file: its engine
             // diagnostics speak that file's byte space and must not be
             // painted onto this tab's text.
@@ -1576,7 +1671,7 @@ impl WorkspaceView {
                 .collect()
         };
 
-        self.active_doc().editor.update(cx, |ed, cx| {
+        self.documents[ix].editor.update(cx, |ed, cx| {
             let rope = gpui_component::Rope::from(text);
             let Some(set) = ed.diagnostics_mut() else {
                 return;
@@ -1598,6 +1693,12 @@ impl WorkspaceView {
             }
             cx.notify();
         });
+    }
+
+    /// [`Self::apply_doc_diagnostics`] for the left group's document.
+    fn apply_editor_diagnostics(&mut self, text: &str, cx: &mut Context<Self>) {
+        let ix = self.active;
+        self.apply_doc_diagnostics(ix, text, cx);
     }
 
     pub fn save_settings(&mut self) {
@@ -1636,10 +1737,10 @@ impl WorkspaceView {
     /// `Context` derefs to `App`, which owns the platform menu bar.
     fn refresh_app_menus(&mut self, cx: &mut Context<Self>) {
         let view = ViewSwitches {
-            line_numbers: self.active_doc().line_numbers,
-            soft_wrap: self.active_doc().soft_wrap,
+            line_numbers: self.focus_doc().line_numbers,
+            soft_wrap: self.focus_doc().soft_wrap,
         };
-        cx.set_menus(crate::app_menus(&self.settings, view));
+        cx.set_menus(crate::app_menus(&self.settings, view, self.split_open));
     }
 
     /// Recent document list, exposed for UI verification.
@@ -1668,7 +1769,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         let text = tw_symbols::unicode_form(entry);
-        self.active_doc().editor.update(cx, |ed, cx| {
+        self.focus_doc().editor.update(cx, |ed, cx| {
             ed.insert(text, window, cx);
         });
         self.usage.record_use(&entry.path);
@@ -1723,8 +1824,8 @@ impl WorkspaceView {
     /// from. Outline entries, diagnostics and preview clicks all come
     /// through here, so every jump leaves one back step behind.
     pub fn jump_to_byte(&mut self, byte: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let current = self.active_doc().editor.read(cx).cursor_position();
-        self.active_doc_mut().cursor_history.record(current);
+        let current = self.focus_doc().editor.read(cx).cursor_position();
+        self.focus_doc_mut().cursor_history.record(current);
         let text = self.editor_text(cx);
         let Some(pos) = tw_text::byte_to_utf16_pos(&text, byte) else {
             return;
@@ -1769,7 +1870,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.active_doc().editor.update(cx, |ed, cx| {
+        self.focus_doc().editor.update(cx, |ed, cx| {
             ed.set_cursor_position(pos, window, cx);
         });
         cx.notify();
@@ -1780,8 +1881,8 @@ impl WorkspaceView {
         if self.modal_open() {
             return;
         }
-        let current = self.active_doc().editor.read(cx).cursor_position();
-        let Some(pos) = self.active_doc_mut().cursor_history.back(current) else {
+        let current = self.focus_doc().editor.read(cx).cursor_position();
+        let Some(pos) = self.focus_doc_mut().cursor_history.back(current) else {
             return;
         };
         self.move_cursor_to(pos, window, cx);
@@ -1792,8 +1893,8 @@ impl WorkspaceView {
         if self.modal_open() {
             return;
         }
-        let current = self.active_doc().editor.read(cx).cursor_position();
-        let Some(pos) = self.active_doc_mut().cursor_history.forward(current) else {
+        let current = self.focus_doc().editor.read(cx).cursor_position();
+        let Some(pos) = self.focus_doc_mut().cursor_history.forward(current) else {
             return;
         };
         self.move_cursor_to(pos, window, cx);
@@ -1857,7 +1958,7 @@ impl WorkspaceView {
         let workspace = cx.entity().downgrade();
         let text = self.editor_text(cx);
         let initial_text = self
-            .active_doc()
+            .focus_doc()
             .editor
             .read(cx)
             .selections()
@@ -1971,7 +2072,7 @@ impl WorkspaceView {
         if self.modal_open() {
             return;
         }
-        let Some(document) = self.active_doc().file_path.clone() else {
+        let Some(document) = self.focus_doc().file_path.clone() else {
             self.show_command_notice("请先保存文档后再插入图像", NoticeKind::Error, cx);
             return;
         };
@@ -2049,7 +2150,7 @@ impl WorkspaceView {
 
     fn document_matches(&self, generation: u64, document: &Path) -> bool {
         self.document_generation == generation
-            && self.active_doc().file_path.as_deref() == Some(document)
+            && self.focus_doc().file_path.as_deref() == Some(document)
     }
 
     fn cancel_stale_image_insert(&mut self, cx: &mut Context<Self>) {
@@ -2124,6 +2225,68 @@ impl WorkspaceView {
         self.active
     }
 
+    /// Whether the split view is open, exposed for UI verification.
+    #[doc(hidden)]
+    pub fn split_open_for_testing(&self) -> bool {
+        self.split_open
+    }
+
+    /// The secondary group's document index, exposed for UI verification.
+    #[doc(hidden)]
+    pub fn secondary_active_for_testing(&self) -> Option<usize> {
+        self.secondary_active
+    }
+
+    /// Whether the secondary group holds the focus, exposed for UI
+    /// verification.
+    #[doc(hidden)]
+    pub fn focused_pane_is_secondary_for_testing(&self) -> bool {
+        self.focused_pane == PaneFocus::Secondary
+    }
+
+    /// Test hooks that drive the split through the very paths the UI
+    /// commands and clicks use.
+    #[doc(hidden)]
+    pub fn set_split_view_for_testing(
+        &mut self,
+        open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_split_open(open, window, cx);
+    }
+
+    #[doc(hidden)]
+    pub fn switch_secondary_tab_for_testing(
+        &mut self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.switch_secondary_tab(ix, window, cx);
+    }
+
+    #[doc(hidden)]
+    pub fn focus_secondary_pane_for_testing(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_focused_pane(PaneFocus::Secondary, window, cx);
+    }
+
+    #[doc(hidden)]
+    pub fn focus_primary_pane_for_testing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_focused_pane(PaneFocus::Primary, window, cx);
+    }
+
+    /// The editor entity of document `ix`, for tests that need to drive or
+    /// inspect a specific document's text surface.
+    #[doc(hidden)]
+    pub fn document_editor_for_testing(&self, ix: usize) -> Option<Entity<EditorState>> {
+        self.documents.get(ix).map(|doc| doc.editor.clone())
+    }
+
     #[doc(hidden)]
     pub fn tab_labels_for_testing(&self) -> Vec<String> {
         self.documents.iter().map(tab_label).collect()
@@ -2196,12 +2359,22 @@ impl WorkspaceView {
             .count()
     }
 
-    /// `(chars, words, lines)` of the active document -- the numbers the
+    /// `(chars, words, lines)` of the focused document -- the numbers the
     /// status bar reports -- exposed for UI verification.
     #[doc(hidden)]
     pub fn active_document_stats_for_testing(&self) -> (usize, usize, usize) {
-        let stats = &self.active_doc().stats;
+        let stats = &self.focus_doc().stats;
         (stats.chars, stats.words, stats.lines)
+    }
+
+    /// `(chars, words, lines)` of document `ix`, exposed for UI
+    /// verification that the status bar follows the focused group.
+    #[doc(hidden)]
+    pub fn document_stats_for_testing(&self, ix: usize) -> Option<(usize, usize, usize)> {
+        self.documents.get(ix).map(|doc| {
+            let stats = &doc.stats;
+            (stats.chars, stats.words, stats.lines)
+        })
     }
 
     #[doc(hidden)]
@@ -2237,11 +2410,12 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// Replace the content and path of the active document. Used by the
-    /// command line startup path and tests; interactive commands open a
-    /// separate tab instead.
-    pub fn load_document(
+    /// Replace the content and path of the document at `ix`. Used by the
+    /// command line startup path and the external-change reload; interactive
+    /// commands open a separate tab instead.
+    fn load_document_at(
         &mut self,
+        ix: usize,
         text: String,
         path: Option<PathBuf>,
         window: &mut Window,
@@ -2256,7 +2430,7 @@ impl WorkspaceView {
             // document never shares a URI or label with another tab.
             self.untitled_count += 1;
             let ordinal = self.untitled_count;
-            let doc = self.active_doc_mut();
+            let doc = &mut self.documents[ix];
             doc.file_path = path;
             doc.disk_snapshot = disk_snapshot;
             doc.external_changed = false;
@@ -2292,10 +2466,23 @@ impl WorkspaceView {
         // must not scroll the editor onto a stale page.
         self.reset_preview_follow();
         self.submit_entry(cx);
-        self.lsp_sync_document_uri(self.active, &text, cx);
-        self.apply_editor_diagnostics(&text, cx);
+        self.lsp_sync_document_uri(ix, &text, cx);
+        self.apply_doc_diagnostics(ix, &text, cx);
         self.focus_editor(window, cx);
         cx.notify();
+    }
+
+    /// [`Self::load_document_at`] for the left group's document. The command
+    /// line startup path and tests land here.
+    pub fn load_document(
+        &mut self,
+        text: String,
+        path: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ix = self.active;
+        self.load_document_at(ix, text, path, window, cx);
     }
 
     /// Open `text` as a new tab and make it active, backed by `path` when
@@ -2354,6 +2541,9 @@ impl WorkspaceView {
         self.documents.push(doc);
         let ix = self.documents.len() - 1;
         self.active = ix;
+        // A freshly opened tab lands in the left group and receives the
+        // attention; the right group keeps its own document.
+        self.focused_pane = PaneFocus::Primary;
         self.subscribe_document(ix, cx);
         self.activate_document(window, cx);
     }
@@ -2400,12 +2590,21 @@ impl WorkspaceView {
     }
 
     /// Switch the visible tab. The previous tab keeps its buffer, undo
-    /// history, dirty mark and pipeline artifacts untouched.
+    /// history, dirty mark and pipeline artifacts untouched. While the
+    /// split is open, moving the left group onto the document the right
+    /// group shows swaps the two pointers, so the right group never renders
+    /// the same document as the left one.
     fn switch_to_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix >= self.documents.len() || ix == self.active {
             return;
         }
+        if self.secondary_active == Some(ix) {
+            self.secondary_active = Some(self.active);
+        }
         self.active = ix;
+        // A tab brought forward receives the attention: the entry surfaces
+        // and the keyboard follow the left group again.
+        self.focused_pane = PaneFocus::Primary;
         self.document_generation = self.document_generation.wrapping_add(1);
         self.activate_document(window, cx);
     }
@@ -2425,8 +2624,17 @@ impl WorkspaceView {
         // compiles from disk and its output moves into workspace slots.
         let closed_pin = self.documents[ix].file_path.is_some()
             && self.pinned_entry.as_deref() == self.documents[ix].file_path.as_deref();
+        let closed_secondary = self.secondary_active == Some(ix);
         self.lsp_close_document(ix);
         self.documents.remove(ix);
+        // The right group's pointer must survive the removal as a valid
+        // index other than the left group's tab; otherwise it falls back to
+        // the empty placeholder until another tab is chosen there.
+        self.secondary_active = match self.secondary_active {
+            Some(sec) if sec > ix => Some(sec - 1),
+            Some(sec) if sec == ix => Some(ix.min(self.documents.len().saturating_sub(1))),
+            other => other,
+        };
         if self.documents.is_empty() {
             // The workspace never shows zero tabs: a fresh empty document
             // takes the closed one's place.
@@ -2449,6 +2657,22 @@ impl WorkspaceView {
                 self.focus_editor(window, cx);
                 cx.notify();
             }
+            // The focused group's own tab was closed in the right group:
+            // bring its neighbour in through the same activation path a
+            // direct tab click uses, so view switches, the entry and
+            // squiggles follow. While the left group holds the focus, the
+            // entry stays put and the right group just shows another tab.
+            if closed_secondary
+                && self.focused_pane == PaneFocus::Secondary
+                && self.secondary_active.is_some()
+            {
+                self.activate_secondary_document(window, cx);
+            }
+        }
+        // Both groups can never show one document; the placeholder takes
+        // over when only the left group's tab remains.
+        if self.secondary_active == Some(self.active) {
+            self.secondary_active = None;
         }
         if closed_pin {
             // The pinned tab is gone; recompile from disk so the preview
@@ -2604,9 +2828,9 @@ impl WorkspaceView {
                 self.record_recent_file(&path, cx);
                 if path_changed {
                     self.documents[ix].compile_status = CompileStatus::Compiling;
-                    if ix == self.active {
+                    if ix == self.focus_doc_index() {
                         self.submit_entry(cx);
-                        self.apply_editor_diagnostics(&text, cx);
+                        self.apply_doc_diagnostics(ix, &text, cx);
                     }
                     self.lsp_sync_document_uri(ix, &text, cx);
                 }
@@ -2619,9 +2843,10 @@ impl WorkspaceView {
         }
     }
 
-    /// [`Self::save_document_to`] for the active document.
+    /// [`Self::save_document_to`] for the focused document.
     fn write_active_document_to(&mut self, path: PathBuf, cx: &mut Context<Self>) -> bool {
-        self.save_document_to(self.active, path, cx)
+        let ix = self.focus_doc_index();
+        self.save_document_to(ix, path, cx)
     }
 
     /// Re-stat every open document's file and mark the ones whose disk state
@@ -2665,7 +2890,7 @@ impl WorkspaceView {
         if self.modal_open() {
             return;
         }
-        let doc = self.active_doc();
+        let doc = self.focus_doc();
         if !doc.external_changed || doc.file_path.is_none() {
             return;
         }
@@ -2701,16 +2926,20 @@ impl WorkspaceView {
         .detach();
     }
 
-    /// Read the active document's file back into the editor through the
-    /// per-document replace path ([`Self::load_document`]), which recompiles,
-    /// re-syncs the language-server entry and re-applies diagnostics. The
-    /// replace path also re-takes the disk snapshot, so the note clears.
+    /// Read the focused document's file back into the editor through the
+    /// per-document replace path ([`Self::load_document_at`]), which
+    /// recompiles, re-syncs the language-server entry and re-applies
+    /// diagnostics. The replace path also re-takes the disk snapshot, so the
+    /// note clears.
     fn reload_active_document_from_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(path) = self.active_doc().file_path.clone() else {
+        let Some(path) = self.focus_doc().file_path.clone() else {
             return;
         };
         match std::fs::read_to_string(&path) {
-            Ok(text) => self.load_document(text, Some(path), window, cx),
+            Ok(text) => {
+                let ix = self.focus_doc_index();
+                self.load_document_at(ix, text, Some(path), window, cx);
+            }
             Err(error) => {
                 self.show_command_notice(
                     format!("无法重新加载 {}: {error}", path.display()),
@@ -2729,17 +2958,17 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(path) = self.active_doc().file_path.clone() else {
+        let Some(path) = self.focus_doc().file_path.clone() else {
             return;
         };
-        let doc = self.active_doc_mut();
+        let ix = self.focus_doc_index();
+        let doc = &mut self.documents[ix];
         doc.disk_snapshot = DiskSnapshot::stat(&path);
         doc.external_changed = false;
         // The auto-save timer the pending conflict suppressed is gone: arm
         // a fresh one so an auto-saved document with unsaved changes still
         // settles onto the disk. A newer edit replaces this timer with its
         // own, and a clean document lets the due check decline.
-        let ix = self.active;
         let version = self.documents[ix].changed_version;
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(AUTO_SAVE_IDLE).await;
@@ -2755,7 +2984,7 @@ impl WorkspaceView {
         if self.modal_open() {
             return;
         }
-        match self.active_doc().file_path.clone() {
+        match self.focus_doc().file_path.clone() {
             Some(path) => {
                 let _ = self.write_active_document_to(path, cx);
                 cx.notify();
@@ -3067,7 +3296,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let document = self.active_doc().file_path.clone();
+        let document = self.focus_doc().file_path.clone();
         let engine = Arc::clone(&self.engine);
         // Like the PDF path, PNG export follows the preview entry so the
         // exported pages match what the preview shows.
@@ -3148,7 +3377,7 @@ impl WorkspaceView {
         }
         let text = self.editor_text(cx);
         let Some((range, _reversed)) = self
-            .active_doc()
+            .focus_doc()
             .editor
             .read(cx)
             .selections()
@@ -3158,7 +3387,7 @@ impl WorkspaceView {
             return;
         };
         let plan = transform(&text, range);
-        self.active_doc().editor.update(cx, |editor, cx| {
+        self.focus_doc().editor.update(cx, |editor, cx| {
             // Replace only the markers' span, so the viewport stays put and
             // the whole operation undoes as one step.
             editor.set_selections(vec![(plan.replaced, false)], cx);
@@ -3287,6 +3516,124 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// The「分屏」command: show or collapse the secondary editor group.
+    pub(crate) fn toggle_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
+        self.set_split_open(!self.split_open, window, cx);
+    }
+
+    /// Show or collapse the secondary group. Opening points it at a
+    /// document the left group is not showing, if one is open -- one editor
+    /// state must never be mounted twice in the same window, so with a
+    /// single document the group starts on its empty placeholder until
+    /// another tab is chosen there. Collapsing keeps the left group's
+    /// context untouched and hands the entry-following surfaces back to it.
+    fn set_split_open(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.split_open == open {
+            return;
+        }
+        self.split_open = open;
+        if open {
+            self.secondary_active = (0..self.documents.len()).find(|&ix| ix != self.active);
+        } else {
+            let secondary_held_focus = self.focused_pane == PaneFocus::Secondary;
+            self.secondary_active = None;
+            self.focused_pane = PaneFocus::Primary;
+            if secondary_held_focus {
+                // The entry surfaces were following the secondary group's
+                // document; move them back onto the left group's.
+                self.refocus_entry(window, cx);
+            }
+        }
+        self.refresh_app_menus(cx);
+        cx.notify();
+    }
+
+    /// Make `pane` the focused group and point the entry-following surfaces
+    /// at its document. The split closed, there is only the primary group.
+    fn set_focused_pane(&mut self, pane: PaneFocus, window: &mut Window, cx: &mut Context<Self>) {
+        if pane == PaneFocus::Secondary && !self.split_open {
+            return;
+        }
+        if self.focused_pane == pane {
+            return;
+        }
+        self.focused_pane = pane;
+        self.refocus_entry(window, cx);
+    }
+
+    /// Point the entry-following surfaces at the focused group's document:
+    /// recompile (the entry follows the focus while nothing is pinned),
+    /// reset the follow state, balance the language-server entry and
+    /// repaint squiggles. The focus click itself already moved the caret
+    /// surface; this moves everything that reads the entry.
+    fn refocus_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ix = self.focus_doc_index();
+        let text = self.documents[ix].editor_text(cx);
+        if self.pinned_entry.is_none() {
+            self.documents[ix].compile_status = CompileStatus::Compiling;
+            self.submit_entry(cx);
+            self.reset_preview_follow();
+        }
+        self.lsp_sync_document_uri(ix, &text, cx);
+        self.apply_doc_diagnostics(ix, &text, cx);
+        self.focus_editor(window, cx);
+        cx.notify();
+    }
+
+    /// Switch the secondary group's tab. The right group never renders the
+    /// document the left group is showing (one editor state must not be
+    /// mounted twice), so a click on that one tab is a no-op. Clicking any
+    /// other tab focuses the right group.
+    fn switch_secondary_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.split_open || ix >= self.documents.len() || ix == self.active {
+            return;
+        }
+        if self.secondary_active != Some(ix) {
+            self.secondary_active = Some(ix);
+            self.activate_secondary_document(window, cx);
+            return;
+        }
+        // Already shown: the click only asks for focus.
+        self.set_focused_pane(PaneFocus::Secondary, window, cx);
+    }
+
+    /// Point the secondary group's surfaces at its document: re-apply the
+    /// per-tab view switches, and -- while nothing is pinned -- move the
+    /// compile entry onto it. The left group's editor, cursor label and
+    /// follow state stay untouched.
+    fn activate_secondary_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = self
+            .secondary_active
+            .filter(|&ix| ix < self.documents.len())
+        else {
+            return;
+        };
+        self.focused_pane = PaneFocus::Secondary;
+        let text = self.documents[ix].editor_text(cx);
+        // Per-tab view switches ride with the tab, exactly as they do when
+        // a tab comes forward in the left group.
+        let (line_numbers, soft_wrap) = {
+            let doc = &self.documents[ix];
+            (doc.line_numbers, doc.soft_wrap)
+        };
+        self.documents[ix].editor.update(cx, |editor, cx| {
+            editor.set_line_number(line_numbers, window, cx);
+            editor.set_soft_wrap(soft_wrap, window, cx);
+        });
+        if self.pinned_entry.is_none() {
+            self.documents[ix].compile_status = CompileStatus::Compiling;
+            self.submit_entry(cx);
+            self.reset_preview_follow();
+        }
+        self.lsp_sync_document_uri(ix, &text, cx);
+        self.apply_doc_diagnostics(ix, &text, cx);
+        self.focus_editor(window, cx);
+        cx.notify();
+    }
+
     /// Show or hide the symbol panel over the source editor.
     pub fn set_symbols_visible(
         &mut self,
@@ -3321,7 +3668,7 @@ impl WorkspaceView {
     /// Apply a zoom step (or a reset) to the pane that owns zoom commands.
     fn zoom_focused(&mut self, delta: Option<f32>, window: &mut Window, cx: &mut Context<Self>) {
         let editor_focused = self
-            .active_doc()
+            .focus_doc()
             .editor
             .read(cx)
             .focus_handle(cx)
@@ -3457,22 +3804,22 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// Whether the active tab shows the line-number gutter, exposed for UI
+    /// Whether the focused tab shows the line-number gutter, exposed for UI
     /// verification.
     pub fn line_numbers_enabled(&self) -> bool {
-        self.active_doc().line_numbers
+        self.focus_doc().line_numbers
     }
 
-    /// Toggle the line-number gutter of the active tab and apply it to its
+    /// Toggle the line-number gutter of the focused tab and apply it to its
     /// editor. View switches are per tab; a stored document also writes its
     /// switches to the per-path memory, so reopening it seeds from them.
     pub(crate) fn toggle_line_numbers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let shown = {
-            let doc = self.active_doc_mut();
+            let doc = self.focus_doc_mut();
             doc.line_numbers = !doc.line_numbers;
             doc.line_numbers
         };
-        self.active_doc().editor.update(cx, |editor, cx| {
+        self.focus_doc().editor.update(cx, |editor, cx| {
             editor.set_line_number(shown, window, cx);
         });
         self.record_view_override(cx);
@@ -3480,23 +3827,23 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// Whether long lines wrap at the pane width in the active tab,
+    /// Whether long lines wrap at the pane width in the focused tab,
     /// exposed for UI verification.
     pub fn soft_wrap_enabled(&self) -> bool {
-        self.active_doc().soft_wrap
+        self.focus_doc().soft_wrap
     }
 
-    /// Toggle soft wrap in the active tab and apply it to its editor. The
+    /// Toggle soft wrap in the focused tab and apply it to its editor. The
     /// state setter re-lays the text out and keeps the viewport sane across
     /// the change; other tabs keep their own wrap state, and a stored
     /// document writes its switches to the per-path memory.
     pub(crate) fn toggle_soft_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let wrap = {
-            let doc = self.active_doc_mut();
+            let doc = self.focus_doc_mut();
             doc.soft_wrap = !doc.soft_wrap;
             doc.soft_wrap
         };
-        self.active_doc().editor.update(cx, |editor, cx| {
+        self.focus_doc().editor.update(cx, |editor, cx| {
             editor.set_soft_wrap(wrap, window, cx);
         });
         self.record_view_override(cx);
@@ -3532,18 +3879,18 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// Whether the active document's text differs from the last load or
+    /// Whether the focused document's text differs from the last load or
     /// save, exposed for UI verification.
     pub fn is_dirty(&self) -> bool {
-        self.active_doc().dirty
+        self.focus_doc().dirty
     }
 
     /// Version of the newest compile output the engine delivered for the
-    /// active document, exposed for UI verification of the live-preview
+    /// focused document, exposed for UI verification of the live-preview
     /// pause (edits made while the preview is paused never advance it).
     #[doc(hidden)]
     pub fn compiled_version(&self) -> u64 {
-        self.active_doc().compiled_version
+        self.focus_doc().compiled_version
     }
 
     /// Appearance preference shown in the view menu, exposed for UI
@@ -3567,6 +3914,52 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        let pane = self.render_primary_editor_pane(window, cx);
+        let tree = self.render_tree_panel(window, cx);
+
+        // The tree is a real column beside the pane, not a layer over it:
+        // an overlay would hide the gutter and the starts of every line.
+        // Opening it pushes the editor aside with the same slide motion.
+        // The secondary group sits to the right of the left group, so the
+        // tree keeps anchoring the far edge.
+        let row = |column: Option<AnyElement>, extra: Option<AnyElement>| {
+            let mut row = h_flex().size_full();
+            if let Some(column) = column {
+                row = row.child(column);
+            }
+            row = row.child(pane.flex_1().min_w_0());
+            if let Some(extra) = extra {
+                row = row.child(extra);
+            }
+            row.into_any_element()
+        };
+        match (tree, self.split_open) {
+            (Some(column), true) => {
+                let secondary = self.render_secondary_editor_pane(cx);
+                row(
+                    Some(column),
+                    Some(secondary.flex_1().min_w_0().into_any_element()),
+                )
+            }
+            (Some(column), false) => row(Some(column), None),
+            (None, true) => {
+                let secondary = self.render_secondary_editor_pane(cx);
+                row(None, Some(secondary.flex_1().min_w_0().into_any_element()))
+            }
+            (None, false) => row(None, None),
+        }
+    }
+
+    /// The left editor group: its tab strip, the editor of its document,
+    /// the footer, and the symbol and outline overlays. A press anywhere in
+    /// the group's own content -- tabs, text, footer -- makes it the
+    /// focused group; the overlays are excluded, because interacting with
+    /// them is not an intent to move the preview entry.
+    fn render_primary_editor_pane(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let theme = cx.theme().clone();
         let editor_zoom = self.settings.editor_zoom;
         let editor = Editor::new(&self.active_doc().editor)
@@ -3574,7 +3967,6 @@ impl WorkspaceView {
             .text_size(theme.mono_font_size * editor_zoom);
         let symbols = self.render_symbols_panel(window, cx);
         let outline = self.render_outline_panel(window, cx);
-        let tree = self.render_tree_panel(window, cx);
         let tab_strip = self.render_tab_strip(cx);
 
         let footer = pane_footer(cx)
@@ -3589,33 +3981,175 @@ impl WorkspaceView {
                 cx,
             ));
 
-        let pane = with_zoom_gestures(
+        let content = v_flex()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &gpui::MouseDownEvent, window, cx| {
+                    this.set_focused_pane(PaneFocus::Primary, window, cx)
+                }),
+            )
+            .child(tab_strip)
+            .child(div().flex_1().min_h_0().child(editor))
+            .child(footer);
+
+        with_zoom_gestures(
             v_flex()
                 .id("editor-pane")
                 .debug_selector(|| "editor-pane".into())
                 .size_full()
                 .relative()
                 .bg(theme.background)
-                .child(tab_strip)
-                .child(div().flex_1().min_h_0().child(editor))
-                .child(footer),
+                .child(content),
             ZoomTarget::Editor,
             cx,
         )
         .children(symbols)
-        .children(outline);
+        .children(outline)
+    }
 
-        // The tree is a real column beside the pane, not a layer over it:
-        // an overlay would hide the gutter and the starts of every line.
-        // Opening it pushes the editor aside with the same slide motion.
-        match tree {
-            Some(column) => h_flex()
-                .size_full()
-                .child(column)
-                .child(pane.flex_1().min_w_0())
+    /// The right editor group: its own tab strip over the shared document
+    /// pool, the editor of the document its pointer names (or a hint while
+    /// it has none of its own), and the close button that collapses the
+    /// group. No footer: the status bar and the left footer already carry
+    /// the global state.
+    fn render_secondary_editor_pane(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let theme = cx.theme().clone();
+        let editor_zoom = self.settings.editor_zoom;
+        let content = match self
+            .secondary_active
+            .filter(|&ix| ix < self.documents.len())
+        {
+            Some(ix) => {
+                let editor = Editor::new(&self.documents[ix].editor)
+                    .size_full()
+                    .text_size(theme.mono_font_size * editor_zoom);
+                div().flex_1().min_h_0().child(editor).into_any_element()
+            }
+            None => div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(SMALL_TEXT))
+                .text_color(theme.muted_foreground)
+                .child("在此组选择一个其他标签即可并排查看")
                 .into_any_element(),
-            None => pane.into_any_element(),
+        };
+
+        v_flex()
+            .id("editor-pane-secondary")
+            .debug_selector(|| "editor-pane-secondary".into())
+            .size_full()
+            .bg(theme.background)
+            .border_l_1()
+            .border_color(theme.border)
+            // Focus follows the press, exactly as in the left group.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &gpui::MouseDownEvent, window, cx| {
+                    this.set_focused_pane(PaneFocus::Secondary, window, cx)
+                }),
+            )
+            .child(self.render_secondary_tab_strip(cx))
+            .child(content)
+    }
+
+    /// The secondary group's tab strip: every open document, the group's
+    /// own tab highlighted, each tab closable, plus the button that
+    /// collapses the whole group. Clicking the left group's tab is a no-op,
+    /// since one editor state must not be mounted twice.
+    fn render_secondary_tab_strip(&self, cx: &Context<Self>) -> Div {
+        let theme = cx.theme().clone();
+        let workspace = cx.entity().downgrade();
+        let selected = self.secondary_active;
+        let mut bar = TabBar::new("doc-tabs-secondary")
+            .small()
+            .selected_index(selected.unwrap_or(self.active))
+            .on_click(move |ix, window, cx| {
+                if let Some(workspace) = workspace.upgrade() {
+                    workspace.update(cx, |this, cx| this.switch_secondary_tab(*ix, window, cx));
+                }
+            });
+        for (ix, doc) in self.documents.iter().enumerate() {
+            let workspace = cx.entity().downgrade();
+            let id = doc.id;
+            let label: SharedString = tab_label(doc).into();
+            let dirty = doc.dirty;
+            // The pinned entry's tab carries the pin mark so the entry stays
+            // identifiable while other tabs are on screen.
+            let pinned =
+                doc.file_path.is_some() && self.pinned_entry.as_deref() == doc.file_path.as_deref();
+            bar = bar.child(
+                Tab::new()
+                    .debug_selector(move || format!("secondary-tab-{ix}"))
+                    .aria_label(format!("分屏标签 {label}"))
+                    .label(label)
+                    .selected(selected == Some(ix))
+                    .when(pinned, |tab| {
+                        tab.prefix(
+                            div()
+                                .id(("secondary-tab-pin", ix))
+                                .flex_none()
+                                .mr_1()
+                                .child(
+                                    crate::assets::Lucide::Pin
+                                        .svg()
+                                        .flex_none()
+                                        .size(px(12.0))
+                                        .text_color(theme.muted_foreground),
+                                ),
+                        )
+                    })
+                    .when(dirty, |tab| {
+                        tab.prefix(
+                            div()
+                                .id(("secondary-tab-dirty", ix))
+                                .flex_none()
+                                .size(px(5.0))
+                                .mr_1()
+                                .rounded_full()
+                                .bg(theme.muted_foreground),
+                        )
+                    })
+                    .suffix(
+                        Button::new(("secondary-close-tab", ix))
+                            .ghost()
+                            .xsmall()
+                            .icon(crate::assets::Lucide::X)
+                            .tab_stop(false)
+                            .tooltip("关闭标签")
+                            .debug_selector(move || format!("secondary-close-tab-{ix}"))
+                            .on_click(move |_, window, cx| {
+                                // Closing must not also select the tab.
+                                cx.stop_propagation();
+                                if let Some(workspace) = workspace.upgrade() {
+                                    workspace.update(cx, |this, cx| {
+                                        this.request_close_document(id, window, cx)
+                                    });
+                                }
+                            }),
+                    ),
+            );
         }
+        h_flex()
+            .flex_none()
+            .min_w_0()
+            // Same surface the tab strip itself paints, so the strip and the
+            // collapse button read as one bar.
+            .bg(theme.tokens.tab_bar)
+            .child(bar.flex_1().min_w_0())
+            .child(
+                Button::new("close-secondary-pane")
+                    .ghost()
+                    .xsmall()
+                    .debug_selector(|| "close-secondary-pane".to_string())
+                    .icon(crate::assets::Lucide::X)
+                    .tooltip("收起分屏")
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.set_split_open(false, window, cx)),
+                    ),
+            )
     }
 
     /// The document tab strip at the top of the editor pane: one tab per
@@ -3878,7 +4412,7 @@ impl WorkspaceView {
     pub(crate) fn effective_diagnostics(&self, cx: &App) -> Vec<DiagEntry> {
         // The panel reports the preview entry's results, so its scope always
         // matches what the preview compiled. Without a pin the entry is the
-        // active document and nothing changes.
+        // focused document and nothing changes.
         if let Some(ix) = self.pinned_doc_index() {
             let doc = &self.documents[ix];
             if self.lsp_bridge_ready {
@@ -3898,7 +4432,7 @@ impl WorkspaceView {
                 .unwrap_or_default();
             return convert_engine_diagnostics(&self.pinned_engine_diagnostics, &text);
         }
-        let doc = self.active_doc();
+        let doc = self.focus_doc();
         if self.lsp_bridge_ready {
             doc.lsp_diagnostics.clone()
         } else {
@@ -4085,9 +4619,18 @@ impl Render for WorkspaceView {
                 if this.modal_open() {
                     return;
                 }
-                let id = this.active_doc().id;
+                // cmd-w closes the focused group's document; with the split
+                // closed that is simply the active tab. The empty
+                // placeholder owns no document, so it never closes one.
+                if this.focused_pane == PaneFocus::Secondary && this.secondary_active.is_none() {
+                    return;
+                }
+                let id = this.focus_doc().id;
                 this.request_close_document(id, window, cx);
             }))
+            .on_action(
+                cx.listener(|this, _: &ToggleSplit, window, cx| this.toggle_split(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &Quit, window, cx| {
                 this.guard_unsaved_changes(PendingFileAction::Quit, window, cx);
             }))
@@ -4125,7 +4668,7 @@ impl Render for WorkspaceView {
                 match this.pinned_doc_index() {
                     Some(ix) => this.documents[ix].compile_status = CompileStatus::Compiling,
                     None if this.pinned_entry.is_some() => this.clear_pinned_slots(),
-                    None => this.active_doc_mut().compile_status = CompileStatus::Compiling,
+                    None => this.focus_doc_mut().compile_status = CompileStatus::Compiling,
                 }
                 cx.notify();
             }))

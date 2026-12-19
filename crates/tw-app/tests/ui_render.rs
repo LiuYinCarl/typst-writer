@@ -4089,3 +4089,391 @@ fn auto_save_waits_while_an_external_change_is_pending(cx: &mut TestAppContext) 
     );
     assert!(vcx.debug_bounds("external-change").is_none());
 }
+
+/// The「分屏」toggle: the secondary group appears beside the primary one,
+/// starts on a document the primary group is not showing, edits in both
+/// groups stay independent (buffers, undo and dirty marks), and collapsing
+/// via the group's close button restores the single group without losing
+/// either document's state.
+#[gpui::test]
+fn split_view_shows_two_documents_and_edits_independently(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let alpha = dir.path().join("alpha.typ");
+    let beta = dir.path().join("beta.typ");
+    std::fs::write(&alpha, "= alpha\n").unwrap();
+    std::fs::write(&beta, "= beta\n").unwrap();
+
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1400.), px(800.)));
+    open_recent(vcx, alpha.clone());
+    open_recent(vcx, beta.clone());
+
+    // The split starts closed; the secondary pane does not exist.
+    assert!(!vcx.update(|_, cx| view.read_with(cx, |view, _| view.split_open_for_testing())));
+    assert!(vcx.debug_bounds("editor-pane-secondary").is_none());
+
+    // cmd-\ opens the split through the real keybinding.
+    let split_key = if cfg!(target_os = "macos") {
+        "cmd-\\"
+    } else {
+        "ctrl-\\"
+    };
+    vcx.simulate_keystrokes(split_key);
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    assert!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.split_open_for_testing())),
+        "the keybinding opens the split"
+    );
+    assert!(
+        vcx.debug_bounds("editor-pane-secondary").is_some(),
+        "the secondary group renders"
+    );
+
+    // Tab 2 (beta) is active in the primary group, so the secondary group
+    // starts on a different document (the demo tab or alpha).
+    let (primary, secondary) = vcx.update(|_, cx| {
+        view.read_with(cx, |view, _| {
+            (
+                view.active_tab_for_testing(),
+                view.secondary_active_for_testing(),
+            )
+        })
+    });
+    assert_ne!(
+        Some(primary),
+        secondary,
+        "the two groups never show one document: primary={primary}, secondary={secondary:?}"
+    );
+    let secondary = secondary.expect("a second document is open");
+
+    // Editing one group never touches the other's buffer or dirty mark.
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            let editor = view
+                .document_editor_for_testing(primary)
+                .expect("primary doc");
+            editor.update(cx, |ed, cx| ed.insert("P".to_string(), window, cx));
+        });
+    });
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            let editor = view
+                .document_editor_for_testing(secondary)
+                .expect("secondary doc");
+            editor.update(cx, |ed, cx| ed.insert("S".to_string(), window, cx));
+        });
+    });
+    vcx.run_until_parked();
+    let primary_text = document_text(&view, vcx, primary);
+    let secondary_text = document_text(&view, vcx, secondary);
+    assert!(
+        primary_text.starts_with("P"),
+        "primary edit landed: {primary_text}"
+    );
+    assert!(
+        secondary_text.starts_with("S"),
+        "secondary edit landed independently: {secondary_text}"
+    );
+    assert!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.document_dirty_for_testing(primary)))
+            == Some(true),
+        "the primary group's document carries its own dirty mark"
+    );
+    assert!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.document_dirty_for_testing(secondary)))
+            == Some(true),
+        "the secondary group's document carries its own dirty mark"
+    );
+
+    // The group's own close button collapses the split; both documents
+    // keep their edited buffers.
+    let close = vcx
+        .debug_bounds("close-secondary-pane")
+        .expect("collapse button");
+    vcx.simulate_click(close.center(), Modifiers::none());
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    assert!(
+        !vcx.update(|_, cx| view.read_with(cx, |view, _| view.split_open_for_testing())),
+        "the collapse button closes the split"
+    );
+    assert!(
+        vcx.debug_bounds("editor-pane-secondary").is_none(),
+        "the secondary pane is gone after collapsing"
+    );
+    assert!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.secondary_active_for_testing()))
+            .is_none()
+    );
+    assert_eq!(document_text(&view, vcx, primary), primary_text);
+    assert_eq!(document_text(&view, vcx, secondary), secondary_text);
+    assert!(
+        vcx.debug_bounds("editor-pane").is_some(),
+        "the single group remains usable"
+    );
+    assert!(vcx.debug_bounds("preview-pane").is_some());
+
+    // Reopening the split works again.
+    vcx.simulate_keystrokes(split_key);
+    vcx.run_until_parked();
+    assert!(vcx.update(|_, cx| view.read_with(cx, |view, _| view.split_open_for_testing())));
+}
+
+/// Focus drives the entry-following surfaces: clicking into the secondary
+/// group moves the preview and the status bar onto its document, and a
+/// pinned entry outranks the focus -- the preview stays on the pinned
+/// document no matter which group holds the focus.
+#[gpui::test]
+fn split_focus_switch_drives_preview_and_respects_the_pin(cx: &mut TestAppContext) {
+    use tw_app::PinPreviewEntry;
+
+    let dir = tempfile::tempdir().unwrap();
+    let alpha = dir.path().join("alpha.typ");
+    let beta = dir.path().join("beta.typ");
+    std::fs::write(&alpha, "= 单页\n正文内容\n").unwrap();
+    eight_page_document(&beta);
+
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1400.), px(800.)));
+    open_recent(vcx, alpha.clone());
+    open_recent(vcx, beta.clone());
+    wait_until(&view, vcx, "beta compiles to eight pages", |view| {
+        view.preview_page_count_for_testing() == 8
+    });
+
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.set_split_view_for_testing(true, window, cx)
+        });
+    });
+    let _ = draw(vcx);
+    // The primary group holds beta; the secondary group shows another
+    // document, and the focus is still with the primary group.
+    assert!(!vcx.update(|_, cx| {
+        view.read_with(cx, |view, _| view.focused_pane_is_secondary_for_testing())
+    }));
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.preview_page_count_for_testing())),
+        8,
+        "with the focus on the primary group the preview follows it"
+    );
+
+    // Press into the secondary group's editor: it becomes the focused
+    // group, and the preview moves onto its document.
+    let secondary_pane = vcx
+        .debug_bounds("editor-pane-secondary")
+        .expect("secondary pane bounds");
+    vcx.simulate_click(
+        point(
+            secondary_pane.center().x,
+            secondary_pane.origin.y + px(200.0),
+        ),
+        Modifiers::none(),
+    );
+    vcx.run_until_parked();
+    assert!(
+        vcx.update(
+            |_, cx| view.read_with(cx, |view, _| view.focused_pane_is_secondary_for_testing())
+        ),
+        "pressing into the secondary group focuses it"
+    );
+    // The demo document (one page) sits on tab 0 and starts in the
+    // secondary group; its untitled buffer cannot pin, so move the group
+    // onto alpha (tab 1) through its own tab strip before pinning.
+    let alpha_tab = vcx
+        .debug_bounds("secondary-tab-1")
+        .expect("alpha tab bounds");
+    vcx.simulate_click(alpha_tab.center(), Modifiers::none());
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.secondary_active_for_testing())),
+        Some(1),
+        "the secondary group's tab strip switched to alpha"
+    );
+    wait_until(
+        &view,
+        vcx,
+        "the preview follows the focused group",
+        |view| view.preview_page_count_for_testing() == 1,
+    );
+    let focused_pages =
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.preview_page_count_for_testing()));
+    let focused_stats =
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.active_document_stats_for_testing()));
+    let secondary = vcx
+        .update(|_, cx| view.read_with(cx, |view, _| view.secondary_active_for_testing()))
+        .expect("the secondary group shows a document");
+    let secondary_stats = vcx.update(|_, cx| {
+        view.read_with(cx, |view, _| {
+            view.document_stats_for_testing(secondary)
+                .expect("secondary document stats")
+        })
+    });
+    assert_eq!(
+        focused_stats, secondary_stats,
+        "the status bar reports the focused group's document"
+    );
+
+    // Pin the focused (secondary) document, then switch focus back to the
+    // primary group: the preview must stay on the pinned entry.
+    vcx.dispatch_action(PinPreviewEntry);
+    wait_until(&view, vcx, "the pin registers", |view| {
+        view.pinned_entry_for_testing().is_some()
+    });
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.preview_page_count_for_testing())),
+        focused_pages,
+        "the pinned entry is the document the preview already showed"
+    );
+    let pinned_pages = focused_pages;
+
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.focus_primary_pane_for_testing(window, cx)
+        });
+    });
+    vcx.run_until_parked();
+    assert!(!vcx.update(|_, cx| {
+        view.read_with(cx, |view, _| view.focused_pane_is_secondary_for_testing())
+    }));
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.preview_page_count_for_testing())),
+        pinned_pages,
+        "the pinned entry outranks the focused group"
+    );
+
+    // Unpinning hands the preview to the focused (primary) group's
+    // document again: beta's eight pages.
+    vcx.dispatch_action(tw_app::UnpinPreviewEntry);
+    wait_until(&view, vcx, "the preview returns to beta", |view| {
+        view.preview_page_count_for_testing() == 8
+    });
+}
+
+/// The two groups draw from one document pool: switching the primary group
+/// onto the document the secondary group shows swaps the pointers, closing
+/// the focused group's document (cmd-w) closes exactly that one, and the
+/// secondary group's tab strip drives its own pointer without resetting
+/// the primary group.
+#[gpui::test]
+fn split_tab_and_close_chains_stay_on_their_group(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let alpha = dir.path().join("alpha.typ");
+    let beta = dir.path().join("beta.typ");
+    std::fs::write(&alpha, "= alpha\n").unwrap();
+    std::fs::write(&beta, "= beta\n").unwrap();
+
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1400.), px(800.)));
+    open_recent(vcx, alpha.clone());
+    open_recent(vcx, beta.clone());
+    // documents: 0 = demo, 1 = alpha, 2 = beta (active).
+
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.set_split_view_for_testing(true, window, cx)
+        });
+    });
+    vcx.run_until_parked();
+    let secondary = vcx
+        .update(|_, cx| view.read_with(cx, |view, _| view.secondary_active_for_testing()))
+        .expect("the secondary group starts on a document");
+    assert_ne!(secondary, 2);
+
+    // The secondary group's own tab strip moves only its pointer: the
+    // primary group's active tab stays put.
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.switch_secondary_tab_for_testing(0, window, cx)
+        });
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.secondary_active_for_testing())),
+        Some(0),
+        "the secondary group switched tabs"
+    );
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.active_tab_for_testing())),
+        2,
+        "the primary group was not reset"
+    );
+    assert!(
+        vcx.update(
+            |_, cx| view.read_with(cx, |view, _| view.focused_pane_is_secondary_for_testing())
+        ),
+        "switching the secondary tab focuses it"
+    );
+    assert_eq!(
+        document_text(&view, vcx, 0),
+        vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx))),
+        "the entry surfaces follow the secondary group's document"
+    );
+
+    // Clicking the left group's tab that the right group shows swaps the
+    // pointers instead of duplicating one editor.
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| view.switch_to_tab_for_testing(0, window, cx));
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.active_tab_for_testing())),
+        0
+    );
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.secondary_active_for_testing())),
+        Some(2),
+        "the previous primary document moved to the secondary group"
+    );
+
+    // cmd-w closes the focused group's document only. Hand the focus back
+    // to the secondary group (showing beta); the primary group keeps alpha.
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.focus_secondary_pane_for_testing(window, cx)
+        });
+    });
+    vcx.run_until_parked();
+    vcx.dispatch_action(tw_app::Close);
+    vcx.run_until_parked();
+    assert!(
+        !vcx.has_pending_prompt(),
+        "a clean document closes without asking"
+    );
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.document_count_for_testing())),
+        2,
+        "the focused group's document is gone"
+    );
+    assert!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view
+            .document_text_for_testing(1, cx)
+            .as_deref()
+            == Some("= alpha\n"))),
+        "the primary group's document survived"
+    );
+
+    // Collapsing the split after the pool shrank still works and leaves a
+    // usable single group.
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.set_split_view_for_testing(false, window, cx)
+        });
+    });
+    vcx.run_until_parked();
+    assert!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.secondary_active_for_testing()))
+            .is_none()
+    );
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.active_tab_for_testing())),
+        0,
+        "the primary group's context survived the close and collapse"
+    );
+    assert_eq!(
+        document_text(&view, vcx, 1),
+        "= alpha\n",
+        "no state was lost across the split lifecycle"
+    );
+}
