@@ -48,7 +48,8 @@ use crate::{
     RefreshPreview, Replace, RevealInFinder, Save, SaveAs, SetThemeDark, SetThemeLight,
     SetThemeSystem, TextColor, ToggleAutoSave, ToggleBold, ToggleDiagnostics, ToggleHighlight,
     ToggleItalic, ToggleLineNumbers, ToggleLivePreview, TogglePreviewSide, ToggleScrollSync,
-    ToggleSoftWrap, ToggleStrike, ToggleSymbols, ToggleUnderline, ZoomIn, ZoomOut, ZoomReset,
+    ToggleSoftWrap, ToggleStrike, ToggleSymbols, ToggleUnderline, ViewSwitches, ZoomIn, ZoomOut,
+    ZoomReset,
 };
 
 /// Document shown for a new/empty workspace.
@@ -244,6 +245,13 @@ pub(crate) struct OpenDocument {
     pub id: u64,
     /// Editor state: the rope buffer and undo history of this document.
     pub editor: Entity<EditorState>,
+    /// Whether this tab shows the line-number gutter. Per-tab view state:
+    /// a new tab seeds it from the global settings default, and switching
+    /// tabs re-applies it to the tab's editor.
+    pub line_numbers: bool,
+    /// Whether long lines wrap at the pane width in this tab. Per-tab
+    /// view state like [`Self::line_numbers`].
+    pub soft_wrap: bool,
     /// Absolute path of the backing file; `None` while untitled.
     pub file_path: Option<PathBuf>,
     /// Ordinal among untitled documents, for the tab label; `None` once the
@@ -482,6 +490,8 @@ impl WorkspaceView {
             documents: vec![OpenDocument {
                 id: 1,
                 editor,
+                line_numbers: app_settings.line_numbers,
+                soft_wrap: app_settings.soft_wrap,
                 file_path: None,
                 untitled_ordinal: Some(1),
                 lsp_uri: untitled_uri(1),
@@ -592,7 +602,8 @@ impl WorkspaceView {
     }
 
     /// A fresh editor state for a document, seeded with the persisted view
-    /// switches so every tab lays out the same way.
+    /// defaults: those switches only decide how a new tab starts out, the
+    /// tabs keep their own state afterwards.
     fn create_editor_state(
         settings: &Settings,
         content: &str,
@@ -1274,10 +1285,15 @@ impl WorkspaceView {
     }
 
     /// Rebuild the app menus from the current settings: the「打开最近」
-    /// submenu and the checkmark states of the view / auto-save switches.
+    /// submenu, the auto-save checkmark and the view switches. The view
+    /// checkmarks report the active tab, not the settings.
     /// `Context` derefs to `App`, which owns the platform menu bar.
     fn refresh_app_menus(&mut self, cx: &mut Context<Self>) {
-        cx.set_menus(crate::app_menus(&self.settings));
+        let view = ViewSwitches {
+            line_numbers: self.active_doc().line_numbers,
+            soft_wrap: self.active_doc().soft_wrap,
+        };
+        cx.set_menus(crate::app_menus(&self.settings, view));
     }
 
     /// Recent document list, exposed for UI verification.
@@ -1755,6 +1771,15 @@ impl WorkspaceView {
         self.documents.get(ix).map(|doc| doc.dirty)
     }
 
+    /// `(line_numbers, soft_wrap)` of document `ix`, exposed for UI
+    /// verification that the view switches stay per tab.
+    #[doc(hidden)]
+    pub fn document_view_switches_for_testing(&self, ix: usize) -> Option<(bool, bool)> {
+        self.documents
+            .get(ix)
+            .map(|doc| (doc.line_numbers, doc.soft_wrap))
+    }
+
     /// Page count of the active document's last compile, exposed for UI
     /// verification that the preview follows tab switches.
     #[doc(hidden)]
@@ -1905,6 +1930,8 @@ impl WorkspaceView {
         let doc = OpenDocument {
             id: self.next_document_id,
             editor: editor.clone(),
+            line_numbers: self.settings.line_numbers,
+            soft_wrap: self.settings.soft_wrap,
             file_path: path,
             untitled_ordinal: ordinal,
             lsp_uri,
@@ -1937,12 +1964,21 @@ impl WorkspaceView {
     fn activate_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ix = self.active;
         let text = self.documents[ix].editor_text(cx);
-        {
+        let (line_numbers, soft_wrap) = {
             let doc = &mut self.documents[ix];
             doc.compile_status = CompileStatus::Compiling;
             let root = document_root(doc.file_path.as_deref());
             self.engine.set_root_dir(root);
-        }
+            (doc.line_numbers, doc.soft_wrap)
+        };
+        // Per-tab view switches ride with the tab: put this document's
+        // gutter and wrap state back onto its editor. Both setters only
+        // touch the display layer, so this never triggers a compile or a
+        // language-server update on its own.
+        self.documents[ix].editor.update(cx, |editor, cx| {
+            editor.set_line_number(line_numbers, window, cx);
+            editor.set_soft_wrap(soft_wrap, window, cx);
+        });
         self.submit_engine(text.clone());
         // Balanced per document: a switch never closes another tab's
         // server entry, so cross-file imports keep resolving.
@@ -2848,43 +2884,46 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// Whether the line-number gutter shows, exposed for UI verification.
+    /// Whether the active tab shows the line-number gutter, exposed for UI
+    /// verification.
     pub fn line_numbers_enabled(&self) -> bool {
-        self.settings.line_numbers
+        self.active_doc().line_numbers
     }
 
-    /// Toggle the line-number gutter on the live editor and persist it.
-    /// Every open tab follows so the switch stays visually consistent.
+    /// Toggle the line-number gutter of the active tab and apply it to its
+    /// editor. View switches are per tab: the persisted switches only seed
+    /// the tabs opened afterwards and stay untouched here.
     pub(crate) fn toggle_line_numbers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings.line_numbers = !self.settings.line_numbers;
-        let shown = self.settings.line_numbers;
-        for doc in &self.documents {
-            doc.editor.update(cx, |editor, cx| {
-                editor.set_line_number(shown, window, cx);
-            });
-        }
-        self.save_settings();
+        let shown = {
+            let doc = self.active_doc_mut();
+            doc.line_numbers = !doc.line_numbers;
+            doc.line_numbers
+        };
+        self.active_doc().editor.update(cx, |editor, cx| {
+            editor.set_line_number(shown, window, cx);
+        });
         self.refresh_app_menus(cx);
         cx.notify();
     }
 
-    /// Whether long lines wrap at the pane width, exposed for UI verification.
+    /// Whether long lines wrap at the pane width in the active tab,
+    /// exposed for UI verification.
     pub fn soft_wrap_enabled(&self) -> bool {
-        self.settings.soft_wrap
+        self.active_doc().soft_wrap
     }
 
-    /// Toggle soft wrap on the live editors and persist it. The state
-    /// setter re-lays the text out and keeps the viewport sane across the
-    /// change; every open tab follows.
+    /// Toggle soft wrap in the active tab and apply it to its editor. The
+    /// state setter re-lays the text out and keeps the viewport sane across
+    /// the change; other tabs keep their own wrap state.
     pub(crate) fn toggle_soft_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings.soft_wrap = !self.settings.soft_wrap;
-        let wrap = self.settings.soft_wrap;
-        for doc in &self.documents {
-            doc.editor.update(cx, |editor, cx| {
-                editor.set_soft_wrap(wrap, window, cx);
-            });
-        }
-        self.save_settings();
+        let wrap = {
+            let doc = self.active_doc_mut();
+            doc.soft_wrap = !doc.soft_wrap;
+            doc.soft_wrap
+        };
+        self.active_doc().editor.update(cx, |editor, cx| {
+            editor.set_soft_wrap(wrap, window, cx);
+        });
         self.refresh_app_menus(cx);
         cx.notify();
     }

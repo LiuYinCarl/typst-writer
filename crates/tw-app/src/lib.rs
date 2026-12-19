@@ -273,12 +273,41 @@ pub fn key_bindings() -> Vec<KeyBinding> {
     keys
 }
 
+/// The per-tab view switches the menu checkmarks report. They follow the
+/// active document; the persisted settings only seed newly opened tabs,
+/// so a tab can be switched off while the default stays on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewSwitches {
+    pub line_numbers: bool,
+    pub soft_wrap: bool,
+}
+
+impl Default for ViewSwitches {
+    fn default() -> Self {
+        Self {
+            line_numbers: true,
+            soft_wrap: true,
+        }
+    }
+}
+
+impl From<&Settings> for ViewSwitches {
+    fn from(settings: &Settings) -> Self {
+        Self {
+            line_numbers: settings.line_numbers,
+            soft_wrap: settings.soft_wrap,
+        }
+    }
+}
+
 /// The complete top-level menu bar. The「打开最近」submenu is built from
 /// `settings.recent_files` (empty before the workspace loads its settings)
-/// and the checkable items report the current switch states. Items whose
-/// features are not implemented yet are bound to placeholder actions so the
-/// skeleton and shortcuts are stable while later issues fill them in.
-pub fn app_menus(settings: &Settings) -> Vec<Menu> {
+/// and the checkable items report the current switch states: the view
+/// switches come from `view` (the active tab), the rest from `settings`.
+/// Items whose features are not implemented yet are bound to placeholder
+/// actions so the skeleton and shortcuts are stable while later issues
+/// fill them in.
+pub fn app_menus(settings: &Settings, view: ViewSwitches) -> Vec<Menu> {
     let reveal_label = reveal_menu_label();
     vec![
         Menu {
@@ -408,8 +437,8 @@ pub fn app_menus(settings: &Settings) -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::action("实时预览", ToggleLivePreview).checked(settings.live_preview),
                 MenuItem::action("滚动联动", ToggleScrollSync).checked(settings.scroll_sync),
-                MenuItem::action("行号", ToggleLineNumbers).checked(settings.line_numbers),
-                MenuItem::action("软换行", ToggleSoftWrap).checked(settings.soft_wrap),
+                MenuItem::action("行号", ToggleLineNumbers).checked(view.line_numbers),
+                MenuItem::action("软换行", ToggleSoftWrap).checked(view.soft_wrap),
                 MenuItem::separator(),
                 MenuItem::action("放大", ZoomIn),
                 MenuItem::action("缩小", ZoomOut),
@@ -543,8 +572,10 @@ pub fn run(on_started: impl FnOnce(&mut App) + 'static) {
 
             cx.bind_keys(key_bindings());
             // The workspace rebuilds this from the persisted settings (recent
-            // list and switch states) once its window is up.
-            cx.set_menus(app_menus(&Settings::default()));
+            // list and switch states) and the active tab once its window is
+            // up; these defaults only cover the moments before that.
+            let defaults = Settings::default();
+            cx.set_menus(app_menus(&defaults, ViewSwitches::from(&defaults)));
             cx.on_action(|_: &Quit, cx| cx.quit());
             on_started(cx);
 
@@ -634,7 +665,8 @@ mod tests {
                 acc
             });
 
-        let menu_actions = menu_action_ids(&app_menus(&Settings::default()));
+        let menu_actions =
+            menu_action_ids(&app_menus(&Settings::default(), ViewSwitches::default()));
 
         for (id, keys) in &shortcuts {
             assert!(
@@ -661,7 +693,7 @@ mod tests {
 
     #[test]
     fn menus_cover_the_top_level_skeleton() {
-        let menus = app_menus(&Settings::default());
+        let menus = app_menus(&Settings::default(), ViewSwitches::default());
         let names: Vec<_> = menus.iter().map(|menu| menu.name.to_string()).collect();
         assert_eq!(
             names,
@@ -753,9 +785,9 @@ mod tests {
     }
 
     #[test]
-    fn switch_menu_items_carry_the_settings_checkmarks() {
+    fn switch_menu_items_carry_the_current_checkmarks() {
         // Defaults: every switch reports checked.
-        let menus = app_menus(&Settings::default());
+        let menus = app_menus(&Settings::default(), ViewSwitches::default());
         let item_checked = |menus: &[Menu], menu_name: &str, label: &str| {
             menus
                 .iter()
@@ -775,18 +807,25 @@ mod tests {
         assert!(item_checked(&menus, "视图", "行号"));
         assert!(item_checked(&menus, "视图", "软换行"));
 
-        // A persisted-off switch comes back unchecked.
+        // The persisted switches (auto-save, live preview, scroll sync)
+        // come back unchecked, while the per-tab view switches follow the
+        // active tab the caller reports, independent of the settings.
         let settings = Settings {
             auto_save: false,
             live_preview: false,
             scroll_sync: false,
             ..Settings::default()
         };
-        let menus = app_menus(&settings);
+        let view = ViewSwitches {
+            line_numbers: false,
+            soft_wrap: true,
+        };
+        let menus = app_menus(&settings, view);
         assert!(!item_checked(&menus, "文件", "自动保存"));
         assert!(!item_checked(&menus, "视图", "实时预览"));
         assert!(!item_checked(&menus, "视图", "滚动联动"));
-        assert!(item_checked(&menus, "视图", "行号"));
+        assert!(!item_checked(&menus, "视图", "行号"));
+        assert!(item_checked(&menus, "视图", "软换行"));
     }
 
     #[test]
@@ -795,10 +834,13 @@ mod tests {
             PathBuf::from("/tmp/paper/main.typ"),
             PathBuf::from("/tmp/笔记.typ"),
         ];
-        let menus = app_menus(&Settings {
-            recent_files: recents.clone(),
-            ..Settings::default()
-        });
+        let menus = app_menus(
+            &Settings {
+                recent_files: recents.clone(),
+                ..Settings::default()
+            },
+            ViewSwitches::default(),
+        );
         let file_menu = menus
             .iter()
             .find(|menu| menu.name == "文件")
@@ -854,7 +896,7 @@ mod tests {
 
     #[test]
     fn empty_recent_list_keeps_the_submenu_with_a_disabled_clear_entry() {
-        let menus = app_menus(&Settings::default());
+        let menus = app_menus(&Settings::default(), ViewSwitches::default());
         let file_menu = menus
             .iter()
             .find(|menu| menu.name == "文件")
@@ -905,7 +947,7 @@ mod tests {
     fn edit_menu_reuses_the_editor_action_types() {
         // Menu and editor keystrokes must share one channel: the items bind
         // the very types gpui-base's input registered.
-        let edit = app_menus(&Settings::default())
+        let edit = app_menus(&Settings::default(), ViewSwitches::default())
             .into_iter()
             .find(|menu| menu.name == "编辑")
             .expect("edit menu");
