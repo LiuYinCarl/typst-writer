@@ -5,7 +5,7 @@
 //! The caller constructs it with [`TableDialog::new`], keeps it in an
 //! `Entity` and reacts to the insert/cancel callbacks; the workspace mounts
 //! it over the workspace, closes it from either callback and inserts a
-//! [`crate::insert::table_skeleton`] built from the confirmed dimensions.
+//! [`tw_markup::insert::table_skeleton`] built from the confirmed dimensions.
 //! Both dimensions are digits-only on the surface and clamped into
 //! [`TABLE_DIMENSION_MIN`]..=[`TABLE_DIMENSION_MAX`] before the confirm
 //! callback reports them.

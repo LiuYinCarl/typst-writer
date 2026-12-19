@@ -18,6 +18,7 @@ print_stderr = "deny"
 
 [workspace.dependencies]
 # Internal crates
+tw-markup = { path = "crates/tw-markup" }
 tw-text = { path = "crates/tw-text" }
 tw-typst-engine = { path = "crates/tw-typst-engine" }
 tw-lsp = { path = "crates/tw-lsp" }

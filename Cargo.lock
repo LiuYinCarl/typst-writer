@@ -6937,6 +6937,7 @@ dependencies = [
  "tempfile",
  "tree-sitter-typst",
  "tw-lsp",
+ "tw-markup",
  "tw-symbols",
  "tw-text",
  "tw-typst-engine",
@@ -6956,6 +6957,13 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "tw-markup"
+version = "0.1.0"
+dependencies = [
+ "tempfile",
 ]
 
 [[package]]

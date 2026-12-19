@@ -49,7 +49,6 @@ use crate::controls::{
     FOOTER_HEIGHT, PANEL_HEADER_HEIGHT, SMALL_TEXT, pane_footer, with_zoom_gestures, zoom_stepper,
 };
 use crate::diagnostics_panel::DiagEntry;
-use crate::outline::OutlineEntry;
 use crate::settings::{self, PreviewSide, Settings};
 use crate::title_bar::document_title;
 use crate::{
@@ -65,6 +64,7 @@ use crate::{
     ToggleTree, ToggleUnderline, UnpinPreviewEntry, UnpinTreeRoot, ViewSwitches, ZoomIn, ZoomOut,
     ZoomReset,
 };
+use tw_markup::outline::OutlineEntry;
 
 mod actions_assembly;
 mod cursor_history;
@@ -685,7 +685,7 @@ impl WorkspaceView {
         // Seed the outline from whatever the editor now holds (the demo
         // document or the file passed on the command line).
         let text = this.editor_text(cx);
-        this.active_doc_mut().outline_entries = crate::outline::outline(&text);
+        this.active_doc_mut().outline_entries = tw_markup::outline::outline(&text);
 
         this.spawn_engine_pump(cx);
         this.spawn_lsp(cx);
@@ -1277,7 +1277,7 @@ impl WorkspaceView {
                     .is_some_and(|doc| doc.changed_version == version)
                 {
                     let text = this.documents[ix].editor_text(cx);
-                    this.documents[ix].outline_entries = crate::outline::outline(&text);
+                    this.documents[ix].outline_entries = tw_markup::outline::outline(&text);
                     if ix == this.active && this.outline_open {
                         cx.notify();
                     }
@@ -1484,7 +1484,7 @@ impl WorkspaceView {
             let Some(image) = paths.into_iter().next() else {
                 return;
             };
-            if !crate::insert::is_supported_image(&image) {
+            if !tw_markup::insert::is_supported_image(&image) {
                 this.update(cx, |this, cx| {
                     this.show_command_notice(
                         "仅支持插入 PNG、JPG、SVG 图像",
@@ -1514,7 +1514,7 @@ impl WorkspaceView {
             let copy_image = image.clone();
             let copied = cx
                 .background_spawn(async move {
-                    crate::insert::copy_image_to_assets(&copy_document, &copy_image)
+                    tw_markup::insert::copy_image_to_assets(&copy_document, &copy_image)
                 })
                 .await;
             this.update_in(cx, |this, window, cx| match copied {
@@ -1557,10 +1557,10 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let reference = crate::insert::asset_reference(&destination);
-        let snippet = crate::insert::image_snippet(&reference);
+        let reference = tw_markup::insert::asset_reference(&destination);
+        let snippet = tw_markup::insert::image_snippet(&reference);
         self.apply_format(
-            |t, r| crate::insert::insert_literal(t, r, &snippet),
+            |t, r| tw_markup::insert::insert_literal(t, r, &snippet),
             window,
             cx,
         );
@@ -1796,7 +1796,7 @@ impl WorkspaceView {
         self.outline_open = !self.outline_open;
         if self.outline_open {
             let text = self.editor_text(cx);
-            let entries = crate::outline::outline(&text);
+            let entries = tw_markup::outline::outline(&text);
             self.active_doc_mut().outline_entries = entries;
         } else {
             self.focus_editor(window, cx);
@@ -2057,11 +2057,11 @@ impl WorkspaceView {
         }
     }
 
-    /// Apply a text transform (from `crate::format`) to the editor's primary
+    /// Apply a text transform (from `tw_markup::format`) to the editor's primary
     /// selection as one undoable step, then keep the returned range selected.
     fn apply_format(
         &mut self,
-        transform: impl FnOnce(&str, std::ops::Range<usize>) -> crate::format::EditPlan,
+        transform: impl FnOnce(&str, std::ops::Range<usize>) -> tw_markup::format::EditPlan,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {

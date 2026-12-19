@@ -1,0 +1,15 @@
+[package]
+name = "tw-markup"
+description = "Pure Typst markup transforms for typst-writer: formatting, insertion, outline"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

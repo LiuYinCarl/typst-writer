@@ -128,8 +128,8 @@ pub fn wrap_selection_with(
 /// `rows` counts every row including the header, so `rows = 3` yields one
 /// header row plus two data rows and `rows: 3` in the call. `rows` and
 /// `cols` saturate at 1, because a zero-dimension table cannot compile; the
-/// upper bound is the dialog's concern (see
-/// [`crate::table_dialog::TABLE_DIMENSION_MAX`]).
+/// upper bound is the dialog's concern (see `TABLE_DIMENSION_MAX` in the
+/// tw-app table dialog).
 pub fn table_skeleton(rows: usize, cols: usize) -> String {
     let rows = rows.max(1);
     let cols = cols.max(1);
@@ -224,7 +224,7 @@ fn file_name_of(path: &Path) -> std::borrow::Cow<'_, std::ffi::OsStr> {
 /// Escape a value embedded in a Typst string literal (`"..."`): backslash
 /// and double quote are the two characters that would terminate or corrupt
 /// the literal.
-pub(crate) fn escape_typst_string(value: &str) -> String {
+pub fn escape_typst_string(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {
         if ch == '\\' || ch == '"' {

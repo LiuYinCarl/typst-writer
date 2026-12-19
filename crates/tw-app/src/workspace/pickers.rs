@@ -82,10 +82,10 @@ pub(crate) fn build_color_palette(
                             crate::color_palette::ColorChoice::Named(name) => {
                                 this.apply_format(
                                     |t, r| {
-                                        crate::format::wrap_color_plan(
+                                        tw_markup::format::wrap_color_plan(
                                             t,
                                             r,
-                                            crate::format::ColorValue::Named(name),
+                                            tw_markup::format::ColorValue::Named(name),
                                         )
                                     },
                                     window,
@@ -97,10 +97,10 @@ pub(crate) fn build_color_palette(
                                     crate::color_palette::normalize_hex(&hex).unwrap_or(hex);
                                 this.apply_format(
                                     move |t, r| {
-                                        crate::format::wrap_color_plan(
+                                        tw_markup::format::wrap_color_plan(
                                             t,
                                             r,
-                                            crate::format::ColorValue::Hex(&normalized),
+                                            tw_markup::format::ColorValue::Hex(&normalized),
                                         )
                                     },
                                     window,
@@ -108,7 +108,7 @@ pub(crate) fn build_color_palette(
                                 );
                             }
                             crate::color_palette::ColorChoice::Clear => {
-                                this.apply_format(crate::format::unwrap_color_plan, window, cx);
+                                this.apply_format(tw_markup::format::unwrap_color_plan, window, cx);
                             }
                         }
                         if let Some(hex) = recent_hex {
