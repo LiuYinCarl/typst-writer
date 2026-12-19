@@ -3081,6 +3081,84 @@ fn tab_strip_switch_moves_preview_and_status_to_the_active_document(cx: &mut Tes
     );
 }
 
+/// Pinning the preview entry decouples the preview from the active tab:
+/// editing another tab must not drag the preview away from the pinned
+/// document, an imported file's edit must reflect through the shadow
+/// buffer, and unpinning hands the preview back to the active tab.
+#[gpui::test]
+fn pinned_entry_keeps_the_preview_on_the_pinned_document(cx: &mut TestAppContext) {
+    use tw_app::PinPreviewEntry;
+    let dir = tempfile::tempdir().unwrap();
+    // The entry renders its own two pages plus whatever the imported file
+    // contributes, so the entry's page count tracks the other file's edits.
+    // The imported file carries a pagebreak; deleting it on its own tab
+    // shrinks the pinned preview by exactly one page.
+    let other_src =
+        "#set page(width: 400pt, height: 300pt, margin: 10pt)\n一页\n\n#pagebreak()\n\n二页\n";
+    let entry = dir.path().join("entry.typ");
+    let other = dir.path().join("other.typ");
+    std::fs::write(&entry, "#set page(width: 400pt, height: 300pt, margin: 10pt)\n第一页\n\n#pagebreak()\n\n第二页\n\n#include \"other.typ\"\n").unwrap();
+    std::fs::write(&other, other_src).unwrap();
+
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    open_recent(vcx, entry.clone());
+    wait_until(&view, vcx, "the entry compiles to four pages", |view| {
+        view.preview_page_count_for_testing() == 4
+    });
+    open_recent(vcx, other.clone());
+    wait_until(&view, vcx, "the other tab compiles to two pages", |view| {
+        view.preview_page_count_for_testing() == 2
+    });
+
+    // Pin the entry. Tab 0 is the startup untitled document, so the entry
+    // opened first lives on tab 1 and the other file on tab 2.
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| view.switch_to_tab_for_testing(1, window, cx));
+    });
+    vcx.dispatch_action(PinPreviewEntry);
+    wait_until(
+        &view,
+        vcx,
+        "the pinned entry recompiles to four pages",
+        |view| view.preview_page_count_for_testing() == 4,
+    );
+
+    // Delete the pagebreak on the imported file's own tab through a real
+    // keystroke (programmatic set_value suppresses change events): the
+    // pinned preview must pick the edit up through the shadow buffer and
+    // shrink to three pages, even though the active tab is not the entry.
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| view.switch_to_tab_for_testing(2, window, cx));
+    });
+    vcx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.editor_entity().update(cx, |editor, cx| {
+                let start = other_src.find("#pagebreak").unwrap();
+                let end = start + "#pagebreak()\n\n".len();
+                editor.set_selections(vec![(start..end, false)], cx);
+            });
+        });
+    });
+    let _ = draw(vcx);
+    vcx.simulate_keystrokes("backspace");
+    wait_until(
+        &view,
+        vcx,
+        "the pinned preview reflects the import edit",
+        |view| view.preview_page_count_for_testing() == 3,
+    );
+
+    // Unpin: the preview hands back to the active document (one page now).
+    vcx.dispatch_action(tw_app::UnpinPreviewEntry);
+    wait_until(
+        &view,
+        vcx,
+        "the preview follows the active tab again",
+        |view| view.preview_page_count_for_testing() == 1,
+    );
+}
+
 /// The 关闭标签 command (cmd-w) closes the active tab through the same
 /// guarded path as the close button.
 #[gpui::test]

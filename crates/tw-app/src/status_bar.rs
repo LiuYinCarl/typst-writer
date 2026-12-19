@@ -14,9 +14,12 @@ use crate::workspace::{CompileStatus, NoticeKind, WorkspaceView};
 impl WorkspaceView {
     pub(crate) fn render_status_bar(&self, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let (compile_text, compile_detail) = status_text(&self.active_doc().compile_status);
-        let compile_color = status_color(&self.active_doc().compile_status, &theme);
-        let compile_failed = matches!(self.active_doc().compile_status, CompileStatus::Failed(_));
+        // Compile state reports the preview entry: with a pin it describes
+        // the pinned document, not necessarily the tab on screen.
+        let entry_status = self.entry_status();
+        let (compile_text, compile_detail) = status_text(entry_status);
+        let compile_color = status_color(entry_status, &theme);
+        let compile_failed = matches!(entry_status, CompileStatus::Failed(_));
         let (lsp_color, lsp_text) = if self.lsp_bridge_ready {
             (theme.success, "tinymist 已连接")
         } else {
@@ -51,7 +54,7 @@ impl WorkspaceView {
                     .debug_selector(|| "compile-status".into())
                     .items_center()
                     .gap_1p5()
-                    .child(match &self.active_doc().compile_status {
+                    .child(match entry_status {
                         CompileStatus::Compiling => Spinner::new()
                             .xsmall()
                             .color(compile_color)

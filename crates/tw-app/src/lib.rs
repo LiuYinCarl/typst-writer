@@ -57,6 +57,9 @@ actions!(
         // Real: silent write-back of the open document after a short idle
         // (see workspace.rs).
         ToggleAutoSave,
+        // Real: fix the preview compile entry to a document (see workspace.rs).
+        PinPreviewEntry,
+        UnpinPreviewEntry,
         // Placeholder: template gallery (later issue).
         NewFromTemplate,
         // Placeholder: alternate export formats (later issue).
@@ -336,6 +339,9 @@ pub fn app_menus(settings: &Settings, view: ViewSwitches) -> Vec<Menu> {
                 MenuItem::action("存储为…", SaveAs),
                 MenuItem::action("自动保存", ToggleAutoSave).checked(settings.auto_save),
                 MenuItem::action(reveal_label, RevealInFinder),
+                MenuItem::separator(),
+                MenuItem::action("设为预览入口", PinPreviewEntry),
+                MenuItem::action("取消固定预览入口", UnpinPreviewEntry),
                 MenuItem::separator(),
                 MenuItem::action("导出 PDF…", ExportPdf),
                 MenuItem::action("导出 PNG…", ExportPng),
@@ -725,6 +731,8 @@ mod tests {
             "存储为…",
             "自动保存",
             reveal_menu_label(),
+            "设为预览入口",
+            "取消固定预览入口",
             "导出 PDF…",
             "导出 PNG…",
             "导出 HTML…",

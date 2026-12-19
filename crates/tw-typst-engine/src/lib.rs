@@ -96,10 +96,23 @@ impl Engine {
     /// submits merge: only the most recent source is compiled, and at most a
     /// handful of [`EngineEvent::Compiled`] events are produced per burst.
     pub fn submit(&self, source: String) -> u64 {
+        self.submit_with_buffers(source, Vec::new())
+    }
+
+    /// [`Engine::submit`] with in-memory replacements for project files, as
+    /// `(project-relative path, text)` pairs. A pinned-entry compile uses
+    /// this so files imported by the entry reflect the live editor buffers
+    /// instead of their last saved disk state; paths missing the leading
+    /// slash are normalized. An empty list clears all replacements.
+    pub fn submit_with_buffers(&self, source: String, buffers: Vec<(String, String)>) -> u64 {
         let submission = self.next_submission.fetch_add(1, Ordering::Relaxed) + 1;
         // `send` fails only when the engine thread is gone; the engine is
         // then inert and the error can be safely ignored.
-        let _ = self.cmd_tx.send(actor::Cmd::Submit { source, submission });
+        let _ = self.cmd_tx.send(actor::Cmd::Submit {
+            source,
+            buffers,
+            submission,
+        });
         submission
     }
 

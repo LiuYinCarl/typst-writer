@@ -125,6 +125,11 @@ pub(crate) struct TwWorld {
     package_cache_dirs: Arc<Vec<PathBuf>>,
     main_id: FileId,
     source: Arc<Source>,
+    /// In-memory replacements for project files, keyed by virtual path
+    /// (`/chapter/b.typ` form). Open editor buffers land here so a compile
+    /// whose entry is one file still sees the unsaved contents of the files
+    /// it imports; entries absent from the map read from disk as usual.
+    overrides: Arc<HashMap<String, String>>,
 }
 
 impl std::fmt::Debug for TwWorld {
@@ -151,6 +156,7 @@ impl TwWorld {
             package_cache_dirs,
             main_id: main_file_id(),
             source: Arc::new(Source::new(main_file_id(), text)),
+            overrides: Arc::new(HashMap::new()),
         }
     }
 
@@ -168,6 +174,39 @@ impl TwWorld {
 
     pub fn set_root_dir(&mut self, root_dir: Option<PathBuf>) {
         self.root_dir = root_dir;
+    }
+
+    /// Replace the project-file overrides. Keys are virtual paths in the
+    /// `/relative/name.typ` form; keys missing the leading slash are
+    /// normalized so callers can pass plain relative paths.
+    pub fn set_overrides(&mut self, overrides: HashMap<String, String>) {
+        let normalized = overrides
+            .into_iter()
+            .map(|(path, text)| {
+                let path = if path.starts_with('/') {
+                    path
+                } else {
+                    format!("/{path}")
+                };
+                (path, text)
+            })
+            .collect();
+        self.overrides = Arc::new(normalized);
+    }
+
+    /// The override text for a project file id, if one is registered. The
+    /// main source is never overridden: it is submitted directly.
+    fn override_text(&self, id: FileId) -> Option<&str> {
+        if id == self.main_id {
+            return None;
+        }
+        match id.root() {
+            typst::syntax::VirtualRoot::Project => self
+                .overrides
+                .get(id.vpath().get_with_slash())
+                .map(String::as_str),
+            typst::syntax::VirtualRoot::Package(_) => None,
+        }
     }
 
     /// Human-facing path for a file id: resolved against `root_dir` when the
@@ -248,6 +287,9 @@ impl World for TwWorld {
         if id == self.main_id {
             return Ok((*self.source).clone());
         }
+        if let Some(text) = self.override_text(id) {
+            return Ok(Source::new(id, text.to_owned()));
+        }
         let bytes = self.read_external_file(id)?;
         let text = bytes
             .as_str()
@@ -259,6 +301,9 @@ impl World for TwWorld {
     fn file(&self, id: FileId) -> FileResult<Bytes> {
         if id == self.main_id {
             return Ok(Bytes::from_string(self.source.text().to_owned()));
+        }
+        if let Some(text) = self.override_text(id) {
+            return Ok(Bytes::from_string(text.to_owned()));
         }
         self.read_external_file(id)
     }
