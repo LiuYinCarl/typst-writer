@@ -246,8 +246,9 @@ pub(crate) struct OpenDocument {
     /// Editor state: the rope buffer and undo history of this document.
     pub editor: Entity<EditorState>,
     /// Whether this tab shows the line-number gutter. Per-tab view state:
-    /// a new tab seeds it from the global settings default, and switching
-    /// tabs re-applies it to the tab's editor.
+    /// a new tab seeds it from the remembered per-path override (or the
+    /// global default when none exists), and switching tabs re-applies it
+    /// to the tab's editor.
     pub line_numbers: bool,
     /// Whether long lines wrap at the pane width in this tab. Per-tab
     /// view state like [`Self::line_numbers`].
@@ -502,7 +503,13 @@ impl WorkspaceView {
             .map(tw_symbols::UsageStore::load)
             .unwrap_or_default();
 
-        let editor = Self::create_editor_state(&app_settings, DEFAULT_DOC, window, cx);
+        let editor = Self::create_editor_state(
+            app_settings.line_numbers,
+            app_settings.soft_wrap,
+            DEFAULT_DOC,
+            window,
+            cx,
+        );
         let symbol_query = cx.new(|cx| InputState::new(window, cx).placeholder("搜索符号"));
         let cursor_status = cx.new(|cx| CursorStatus::new(editor.clone(), cx));
         let tree_state = cx.new(|cx| gpui_component::tree::TreeState::new(cx));
@@ -621,14 +628,22 @@ impl WorkspaceView {
             let path = absolute_path(path);
             match std::fs::read_to_string(&path) {
                 Ok(text) => {
+                    // A command-line open follows the same seed as a normal
+                    // one: remembered switches for this path win over the
+                    // globals the initial editor was built with.
+                    let (line_numbers, soft_wrap) = this.seed_view_switches(Some(&path));
                     let doc = &mut this.documents[0];
                     doc.file_path = Some(path.clone());
                     doc.lsp_uri = document_uri(Some(path.as_path()));
                     doc.stats = DocumentBuffer::from_str(&text).stats();
                     doc.saved_digest = Some(digest(&text));
                     doc.disk_snapshot = DiskSnapshot::stat(&path);
+                    doc.line_numbers = line_numbers;
+                    doc.soft_wrap = soft_wrap;
                     doc.editor.update(cx, |ed, cx| {
                         ed.set_value(text.clone(), window, cx);
+                        ed.set_line_number(line_numbers, window, cx);
+                        ed.set_soft_wrap(soft_wrap, window, cx);
                     });
                     this.submit_entry(cx);
                 }
@@ -652,11 +667,22 @@ impl WorkspaceView {
         this
     }
 
-    /// A fresh editor state for a document, seeded with the persisted view
-    /// defaults: those switches only decide how a new tab starts out, the
-    /// tabs keep their own state afterwards.
+    /// The view switches a tab for `path` starts out with: the remembered
+    /// override of the document's path when one exists, the global defaults
+    /// otherwise (and always for an untitled document).
+    fn seed_view_switches(&self, path: Option<&Path>) -> (bool, bool) {
+        match path.and_then(|path| self.settings.view_override(path)) {
+            Some((line_numbers, soft_wrap)) => (line_numbers, soft_wrap),
+            None => (self.settings.line_numbers, self.settings.soft_wrap),
+        }
+    }
+
+    /// A fresh editor state for a document, seeded with the view switches
+    /// the caller resolved for it: those switches only decide how a new tab
+    /// starts out, the tabs keep their own state afterwards.
     fn create_editor_state(
-        settings: &Settings,
+        line_numbers: bool,
+        soft_wrap: bool,
         content: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -664,8 +690,8 @@ impl WorkspaceView {
         cx.new(|cx| {
             EditorState::new(window, cx)
                 .language("typst")
-                .line_number(settings.line_numbers)
-                .soft_wrap(settings.soft_wrap)
+                .line_number(line_numbers)
+                .soft_wrap(soft_wrap)
                 .default_value(content)
         })
     }
@@ -2115,6 +2141,13 @@ impl WorkspaceView {
             .map(|doc| (doc.line_numbers, doc.soft_wrap))
     }
 
+    /// The per-path view override list, exposed for UI verification that
+    /// toggling a stored document writes it back.
+    #[doc(hidden)]
+    pub fn view_overrides_for_testing(&self) -> &[settings::DocumentViewOverride] {
+        &self.settings.document_view_overrides
+    }
+
     /// The path id the directory tree currently highlights, exposed for UI
     /// verification that tab switches move the tree highlight.
     #[doc(hidden)]
@@ -2264,7 +2297,9 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.document_generation = self.document_generation.wrapping_add(1);
-        let editor = Self::create_editor_state(&self.settings, &text, window, cx);
+        let (seed_line_numbers, seed_soft_wrap) = self.seed_view_switches(path.as_deref());
+        let editor =
+            Self::create_editor_state(seed_line_numbers, seed_soft_wrap, &text, window, cx);
         let ordinal = path.is_none().then(|| {
             self.untitled_count += 1;
             self.untitled_count
@@ -2281,8 +2316,8 @@ impl WorkspaceView {
         let doc = OpenDocument {
             id: self.next_document_id,
             editor: editor.clone(),
-            line_numbers: self.settings.line_numbers,
-            soft_wrap: self.settings.soft_wrap,
+            line_numbers: seed_line_numbers,
+            soft_wrap: seed_soft_wrap,
             file_path: path,
             untitled_ordinal: ordinal,
             lsp_uri,
@@ -3390,8 +3425,8 @@ impl WorkspaceView {
     }
 
     /// Toggle the line-number gutter of the active tab and apply it to its
-    /// editor. View switches are per tab: the persisted switches only seed
-    /// the tabs opened afterwards and stay untouched here.
+    /// editor. View switches are per tab; a stored document also writes its
+    /// switches to the per-path memory, so reopening it seeds from them.
     pub(crate) fn toggle_line_numbers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let shown = {
             let doc = self.active_doc_mut();
@@ -3401,6 +3436,7 @@ impl WorkspaceView {
         self.active_doc().editor.update(cx, |editor, cx| {
             editor.set_line_number(shown, window, cx);
         });
+        self.record_view_override(cx);
         self.refresh_app_menus(cx);
         cx.notify();
     }
@@ -3413,7 +3449,8 @@ impl WorkspaceView {
 
     /// Toggle soft wrap in the active tab and apply it to its editor. The
     /// state setter re-lays the text out and keeps the viewport sane across
-    /// the change; other tabs keep their own wrap state.
+    /// the change; other tabs keep their own wrap state, and a stored
+    /// document writes its switches to the per-path memory.
     pub(crate) fn toggle_soft_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let wrap = {
             let doc = self.active_doc_mut();
@@ -3423,8 +3460,22 @@ impl WorkspaceView {
         self.active_doc().editor.update(cx, |editor, cx| {
             editor.set_soft_wrap(wrap, window, cx);
         });
+        self.record_view_override(cx);
         self.refresh_app_menus(cx);
         cx.notify();
+    }
+
+    /// Remember the active document's view switches under its path and
+    /// persist them through the throttled settings save. An untitled
+    /// document has no path to remember under.
+    fn record_view_override(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.active_doc().file_path.clone() else {
+            return;
+        };
+        let doc = self.active_doc();
+        self.settings
+            .push_view_override(&path, doc.line_numbers, doc.soft_wrap);
+        self.schedule_settings_save(cx);
     }
 
     /// Whether auto-save is enabled, exposed for UI verification.

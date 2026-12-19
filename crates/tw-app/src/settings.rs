@@ -14,6 +14,8 @@ pub const ZOOM_STEP: f32 = 0.1;
 pub const RECENT_COLORS_LIMIT: usize = 8;
 /// Entries kept in the file menu's「打开最近」list.
 pub const MAX_RECENT_FILES: usize = 10;
+/// Entries kept in the per-document view override list.
+pub const MAX_VIEW_OVERRIDES: usize = 32;
 
 /// Which side the preview pane occupies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +36,18 @@ pub enum ThemeModeSetting {
     Light,
     /// Always use the dark palette.
     Dark,
+}
+
+/// View switches remembered for one document path. The list holds at most
+/// [`MAX_VIEW_OVERRIDES`] entries, most recently touched first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentViewOverride {
+    /// Absolute path of the document the switches belong to.
+    pub path: PathBuf,
+    /// Whether the line-number gutter is shown for this document.
+    pub line_numbers: bool,
+    /// Whether long lines wrap at the pane width in this document.
+    pub soft_wrap: bool,
 }
 
 /// User settings persisted across runs.
@@ -59,11 +73,14 @@ pub struct Settings {
     /// view. The linkage only reads the newest compile output; it never
     /// triggers a recompile.
     pub scroll_sync: bool,
-    /// Whether a newly opened tab shows the line-number gutter. The view
-    /// switches are per tab once opened; this only seeds new tabs.
+    /// Whether a tab with no remembered view state shows the line-number
+    /// gutter. The view switches are per tab once opened; a stored document
+    /// seeds from [`Self::document_view_overrides`] first and this only
+    /// fills the gap.
     pub line_numbers: bool,
-    /// Whether long source lines wrap at the pane width in a newly opened
-    /// tab. Like [`Self::line_numbers`], this only seeds new tabs.
+    /// Whether long source lines wrap at the pane width in a tab with no
+    /// remembered view state. Like [`Self::line_numbers`], this only fills
+    /// the gap the per-path overrides leave.
     pub soft_wrap: bool,
     /// Whether the document is written back to its file automatically after
     /// a short idle following each edit. Untitled documents are never
@@ -74,6 +91,12 @@ pub struct Settings {
     pub recent_colors: Vec<String>,
     /// Recently opened documents, most recent first.
     pub recent_files: Vec<PathBuf>,
+    /// View switches remembered per document path, most recently touched
+    /// first. Opening a stored document seeds its tab from the entry of its
+    /// path when one exists and from the global defaults otherwise; toggling
+    /// a view switch in a stored document writes the entry back.
+    #[serde(deserialize_with = "deserialize_view_overrides")]
+    pub document_view_overrides: Vec<DocumentViewOverride>,
 }
 
 impl Default for Settings {
@@ -93,6 +116,7 @@ impl Default for Settings {
             auto_save: true,
             recent_colors: Vec::new(),
             recent_files: Vec::new(),
+            document_view_overrides: Vec::new(),
         }
     }
 }
@@ -118,6 +142,25 @@ impl Settings {
             self.recent_colors.push(color);
         }
         self.recent_colors.truncate(RECENT_COLORS_LIMIT);
+        // The override list is newest first; a hand-edited file may hold
+        // duplicates or entries without a path, so keep the first occurrence
+        // of each path, drop the ones no document can match, and re-cap.
+        let stored = std::mem::take(&mut self.document_view_overrides);
+        self.document_view_overrides.clear();
+        for entry in stored {
+            if entry.path.as_os_str().is_empty() {
+                continue;
+            }
+            if self
+                .document_view_overrides
+                .iter()
+                .any(|kept| kept.path == entry.path)
+            {
+                continue;
+            }
+            self.document_view_overrides.push(entry);
+        }
+        self.document_view_overrides.truncate(MAX_VIEW_OVERRIDES);
         self
     }
 
@@ -150,6 +193,51 @@ impl Settings {
         self.recent_files.retain(|path| path.exists());
         self.recent_files.len() != before
     }
+
+    /// The view switches remembered for `path`, if an entry exists. Relative
+    /// spellings resolve against the working directory first, so a lookup
+    /// matches whatever [`Self::push_view_override`] stored.
+    pub fn view_override(&self, path: &Path) -> Option<(bool, bool)> {
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        self.document_view_overrides
+            .iter()
+            .find(|entry| entry.path == path)
+            .map(|entry| (entry.line_numbers, entry.soft_wrap))
+    }
+
+    /// Record the view switches of `path`: a new entry lands at the front,
+    /// an existing one moves there with its values refreshed, and the list
+    /// is capped at [`MAX_VIEW_OVERRIDES`] entries, evicting the oldest.
+    pub fn push_view_override(&mut self, path: &Path, line_numbers: bool, soft_wrap: bool) {
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        self.document_view_overrides
+            .retain(|entry| entry.path != path);
+        self.document_view_overrides.insert(
+            0,
+            DocumentViewOverride {
+                path,
+                line_numbers,
+                soft_wrap,
+            },
+        );
+        self.document_view_overrides.truncate(MAX_VIEW_OVERRIDES);
+    }
+}
+
+/// Deserialize the override list entry by entry, so one corrupted entry in a
+/// hand-edited file is skipped instead of losing every setting; unknown
+/// fields inside an entry are ignored.
+fn deserialize_view_overrides<'de, D>(
+    deserializer: D,
+) -> Result<Vec<DocumentViewOverride>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: Vec<serde_json::Value> = serde::Deserialize::deserialize(deserializer)?;
+    Ok(raw
+        .into_iter()
+        .filter_map(|entry| serde_json::from_value(entry).ok())
+        .collect())
 }
 
 /// Clamp a zoom factor to the supported range and round it to whole-percent
@@ -215,6 +303,7 @@ mod tests {
         assert!(s.soft_wrap);
         assert!(s.auto_save);
         assert!(s.recent_files.is_empty());
+        assert!(s.document_view_overrides.is_empty());
     }
 
     #[test]
@@ -238,6 +327,18 @@ mod tests {
             recent_files: vec![
                 PathBuf::from("/tmp/paper/main.typ"),
                 PathBuf::from("/tmp/笔记.typ"),
+            ],
+            document_view_overrides: vec![
+                DocumentViewOverride {
+                    path: PathBuf::from("/tmp/paper/main.typ"),
+                    line_numbers: false,
+                    soft_wrap: true,
+                },
+                DocumentViewOverride {
+                    path: PathBuf::from("/tmp/笔记.typ"),
+                    line_numbers: true,
+                    soft_wrap: false,
+                },
             ],
         };
         save(&path, &s).unwrap();
@@ -322,6 +423,8 @@ mod tests {
         assert!(loaded.auto_save);
         // Settings written before the recent list existed load empty.
         assert!(loaded.recent_files.is_empty());
+        // View overrides written before the list existed load empty too.
+        assert!(loaded.document_view_overrides.is_empty());
     }
 
     #[test]
@@ -465,5 +568,166 @@ mod tests {
         .unwrap();
         let loaded = load(&path);
         assert!(loaded.recent_colors.is_empty());
+    }
+
+    fn override_at(path: &str, line_numbers: bool, soft_wrap: bool) -> DocumentViewOverride {
+        DocumentViewOverride {
+            path: PathBuf::from(path),
+            line_numbers,
+            soft_wrap,
+        }
+    }
+
+    #[test]
+    fn push_view_override_moves_updates_to_the_front() {
+        let mut s = Settings::default();
+        s.push_view_override(Path::new("/tmp/a.typ"), false, true);
+        s.push_view_override(Path::new("/tmp/b.typ"), true, false);
+        assert_eq!(
+            s.view_override(Path::new("/tmp/a.typ")),
+            Some((false, true)),
+            "both entries stay addressable"
+        );
+        // Re-recording a path refreshes its values and moves it to the front.
+        s.push_view_override(Path::new("/tmp/a.typ"), true, true);
+        assert_eq!(s.document_view_overrides.len(), 2);
+        assert_eq!(
+            s.document_view_overrides[0].path,
+            PathBuf::from("/tmp/a.typ")
+        );
+        assert_eq!(
+            s.document_view_overrides[0].line_numbers && s.document_view_overrides[0].soft_wrap,
+            true
+        );
+        assert_eq!(
+            s.document_view_overrides[1].path,
+            PathBuf::from("/tmp/b.typ"),
+            "the touched entry is newer than the rest"
+        );
+    }
+
+    #[test]
+    fn push_view_override_caps_the_list() {
+        let mut s = Settings::default();
+        for i in 0..(MAX_VIEW_OVERRIDES + 5) {
+            s.push_view_override(
+                Path::new(&format!("/tmp/doc-{i}.typ")),
+                i % 2 == 0,
+                i % 3 == 0,
+            );
+        }
+        assert_eq!(s.document_view_overrides.len(), MAX_VIEW_OVERRIDES);
+        // The newest entry survives at the front; the oldest fell off the end.
+        let newest = PathBuf::from(format!("/tmp/doc-{}.typ", MAX_VIEW_OVERRIDES + 4));
+        assert_eq!(s.document_view_overrides[0].path, newest);
+        let oldest = Path::new("/tmp/doc-0.typ");
+        assert!(
+            !s.document_view_overrides
+                .iter()
+                .any(|entry| entry.path == oldest),
+            "the oldest entry was evicted"
+        );
+    }
+
+    #[test]
+    fn view_override_lookup_matches_relative_spellings() {
+        let mut s = Settings::default();
+        s.push_view_override(Path::new("doc.typ"), false, true);
+        // A relative path is stored absolute, like the recent files are, so
+        // the same file looked up by its absolute spelling hits.
+        let absolute = std::path::absolute("doc.typ").unwrap();
+        assert_eq!(
+            s.document_view_overrides[0].path, absolute,
+            "the stored path is absolute"
+        );
+        assert_eq!(s.view_override(&absolute), Some((false, true)));
+        // A different document has no remembered state.
+        assert_eq!(s.view_override(Path::new("/tmp/other.typ")), None);
+    }
+
+    #[test]
+    fn view_overrides_survive_a_settings_roundtrip() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut s = Settings::default();
+        s.push_view_override(Path::new("/tmp/paper/main.typ"), false, true);
+        s.push_view_override(Path::new("/tmp/草稿.typ"), true, false);
+        save(&path, &s).unwrap();
+        let loaded = load(&path);
+        assert_eq!(loaded.document_view_overrides, s.document_view_overrides);
+        assert_eq!(
+            loaded.view_override(Path::new("/tmp/paper/main.typ")),
+            Some((false, true))
+        );
+    }
+
+    #[test]
+    fn corrupt_override_entries_are_skipped_on_load() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        // One entry misses the switch fields, one holds wrong-typed values,
+        // one carries an unknown field, and one is well-formed. Only the
+        // well-formed and unknown-field entries survive, and the rest of the
+        // settings file is still honored.
+        std::fs::write(
+            &path,
+            r#"{
+                "zoom": 1.5,
+                "document_view_overrides": [
+                    {"path": "/tmp/broken.typ"},
+                    {"path": 123, "line_numbers": true, "soft_wrap": true},
+                    {"path": "/tmp/extra.typ", "line_numbers": true, "soft_wrap": false, "note": "忽略"},
+                    {"path": "/tmp/kept.typ", "line_numbers": false, "soft_wrap": false}
+                ]
+            }"#,
+        )
+        .unwrap();
+        let loaded = load(&path);
+        assert_eq!(loaded.zoom, 1.5, "the rest of the file is still honored");
+        assert_eq!(loaded.document_view_overrides.len(), 2);
+        assert_eq!(
+            loaded.view_override(Path::new("/tmp/kept.typ")),
+            Some((false, false))
+        );
+        assert_eq!(
+            loaded.view_override(Path::new("/tmp/extra.typ")),
+            Some((true, false)),
+            "unknown fields inside an entry are ignored"
+        );
+    }
+
+    #[test]
+    fn sanitize_dedupes_and_caps_view_overrides() {
+        let s = Settings {
+            document_view_overrides: vec![
+                override_at("/tmp/a.typ", true, true),
+                override_at("", true, true),
+                override_at("/tmp/b.typ", false, true),
+                override_at("/tmp/a.typ", false, false),
+            ],
+            ..Settings::default()
+        };
+        let sanitized = s.sanitized();
+        // The first occurrence of a path wins, entries without a path drop.
+        assert_eq!(
+            sanitized.document_view_overrides,
+            vec![
+                override_at("/tmp/a.typ", true, true),
+                override_at("/tmp/b.typ", false, true)
+            ]
+        );
+
+        let mut many: Vec<DocumentViewOverride> = (0..MAX_VIEW_OVERRIDES + 3)
+            .map(|i| override_at(&format!("/tmp/doc-{i}.typ"), true, true))
+            .collect();
+        many.reverse();
+        let s = Settings {
+            document_view_overrides: many,
+            ..Settings::default()
+        };
+        assert_eq!(
+            s.sanitized().document_view_overrides.len(),
+            MAX_VIEW_OVERRIDES
+        );
     }
 }

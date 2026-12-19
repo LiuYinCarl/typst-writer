@@ -1886,6 +1886,98 @@ fn view_switches_stay_per_tab(cx: &mut TestAppContext) {
     assert_eq!(view_switches(&view, vcx, 0), Some((false, false)));
 }
 
+#[gpui::test]
+fn view_overrides_seed_new_tabs_by_path(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let alpha = dir.path().join("alpha.typ");
+    let beta = dir.path().join("beta.typ");
+    std::fs::write(&alpha, "= alpha\n").unwrap();
+    std::fs::write(&beta, "= beta\n").unwrap();
+    let settings_path = dir.path().join("settings.json");
+    // alpha carries remembered switches; beta has no entry and follows the
+    // global defaults.
+    tw_app::settings::save(
+        &settings_path,
+        &tw_app::settings::Settings {
+            document_view_overrides: vec![tw_app::settings::DocumentViewOverride {
+                path: alpha.clone(),
+                line_numbers: false,
+                soft_wrap: false,
+            }],
+            ..tw_app::settings::Settings::default()
+        },
+    )
+    .unwrap();
+
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        tw_app::register_typst_language(cx);
+        cx.set_reduce_motion(true);
+    });
+    let (view, vcx) = cx.add_window_view(|window, cx| {
+        WorkspaceView::with_storage(window, cx, None, Some(settings_path.clone()), None)
+    });
+    // Window commands need a focused element inside the workspace subtree,
+    // exactly what the real app sets up after opening its window.
+    vcx.update(|window, cx| view.update(cx, |view, cx| view.focus_editor(window, cx)));
+    vcx.run_until_parked();
+
+    // The stored path seeds from its override, not from the globals.
+    open_recent(vcx, alpha.clone());
+    assert_eq!(view_switches(&view, vcx, 1), Some((false, false)));
+
+    // A path without an entry falls back to the global defaults.
+    open_recent(vcx, beta.clone());
+    assert_eq!(view_switches(&view, vcx, 2), Some((true, true)));
+}
+
+#[gpui::test]
+fn toggling_a_stored_document_writes_its_view_override(cx: &mut TestAppContext) {
+    use tw_app::{ToggleLineNumbers, ToggleSoftWrap};
+
+    let dir = tempfile::tempdir().unwrap();
+    let doc = dir.path().join("doc.typ");
+    std::fs::write(&doc, "= doc\n").unwrap();
+
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    let _ = draw(vcx);
+
+    let overrides = |view: &gpui::Entity<WorkspaceView>,
+                     vcx: &mut gpui::VisualTestContext|
+     -> Vec<tw_app::settings::DocumentViewOverride> {
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.view_overrides_for_testing().to_vec()))
+    };
+
+    // An untitled document has no path: toggling records nothing.
+    vcx.dispatch_action(ToggleLineNumbers);
+    vcx.run_until_parked();
+    assert!(overrides(&view, vcx).is_empty());
+
+    // Toggling a stored document writes both switches back at the front of
+    // the override list, matching the tab's new state.
+    open_recent(vcx, doc.clone());
+    vcx.dispatch_action(ToggleLineNumbers);
+    vcx.dispatch_action(ToggleSoftWrap);
+    vcx.run_until_parked();
+    assert_eq!(view_switches(&view, vcx, 1), Some((false, false)));
+    let stored = overrides(&view, vcx);
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].path, doc);
+    assert_eq!(
+        (stored[0].line_numbers, stored[0].soft_wrap),
+        (false, false)
+    );
+
+    // Toggling again refreshes the entry in place instead of duplicating it.
+    vcx.dispatch_action(ToggleSoftWrap);
+    vcx.run_until_parked();
+    let stored = overrides(&view, vcx);
+    assert_eq!(stored.len(), 1);
+    assert_eq!((stored[0].line_numbers, stored[0].soft_wrap), (false, true));
+}
+
 /// The editor cursor's 0-based line, read through the live entity.
 fn cursor_line(view: &gpui::Entity<WorkspaceView>, vcx: &mut gpui::VisualTestContext) -> u32 {
     vcx.update(|_, cx| {
