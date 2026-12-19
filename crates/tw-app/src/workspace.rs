@@ -377,6 +377,11 @@ pub struct WorkspaceView {
     /// Cursor byte the last preview follow attempted, so an unchanged caret
     /// never re-triggers the scroll.
     pub(crate) synced_cursor_byte: Option<usize>,
+    /// Cursor byte the pending follow was scheduled for. Editor
+    /// notifications that leave the caret where it is (semantic-token
+    /// refreshes, highlight re-applies) must not re-arm the debounce past
+    /// the caret move the user actually made.
+    pub(crate) scheduled_cursor_byte: Option<usize>,
     /// Bumped on every observed caret move; the debounce timer only acts
     /// when its captured version is still the newest one.
     pub(crate) scroll_sync_version: u64,
@@ -506,6 +511,7 @@ impl WorkspaceView {
             page_bounds: Arc::new(Mutex::new(Vec::new())),
             preview_scroll: gpui::ScrollHandle::new(),
             synced_cursor_byte: None,
+            scheduled_cursor_byte: None,
             scroll_sync_version: 0,
             reverse_scroll_version: 0,
             reverse_scroll_baseline_y: 0.0,
@@ -1862,6 +1868,7 @@ impl WorkspaceView {
         self.preview_scroll
             .set_offset(gpui::point(px(0.0), px(0.0)));
         self.synced_cursor_byte = None;
+        self.scheduled_cursor_byte = None;
         self.reverse_scroll_version += 1;
         self.reverse_scroll_baseline_y = 0.0;
         self.engine.set_root_dir(root_dir);
@@ -1947,6 +1954,7 @@ impl WorkspaceView {
         self.preview_scroll
             .set_offset(gpui::point(px(0.0), px(0.0)));
         self.synced_cursor_byte = None;
+        self.scheduled_cursor_byte = None;
         self.cursor_status.update(cx, |status, cx| {
             let editor = self.documents[ix].editor.clone();
             status.set_editor(editor, cx);
@@ -2832,6 +2840,7 @@ impl WorkspaceView {
         self.reverse_scroll_version += 1;
         if self.settings.scroll_sync {
             self.synced_cursor_byte = None;
+            self.scheduled_cursor_byte = None;
             self.sync_preview_to_cursor(cx);
         }
         self.save_settings();

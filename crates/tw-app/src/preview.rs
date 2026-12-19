@@ -287,6 +287,14 @@ impl WorkspaceView {
         if self.synced_cursor_byte == Some(byte) {
             return;
         }
+        // A notification that leaves the caret in place (a semantic-token
+        // refresh re-applying highlights) lands here with the byte the
+        // pending follow is already waiting for; re-arming would push the
+        // user's follow another debounce into the future.
+        if self.scheduled_cursor_byte == Some(byte) {
+            return;
+        }
+        self.scheduled_cursor_byte = Some(byte);
         self.scroll_sync_version += 1;
         let version = self.scroll_sync_version;
         cx.spawn(async move |this, cx| {
