@@ -225,12 +225,11 @@ impl WorkspaceView {
     }
 
     /// Scroll the preview to the page holding the cursor, consuming only the
-    /// newest compile output: this never submits a compile. Records the
-    /// attempted cursor byte either way so the debounce does not retry the
-    /// same position forever when no on-page content exists for it yet.
+    /// newest compile output: this never submits a compile. The cursor byte is
+    /// recorded only after a successful scroll, so a compile that lands later
+    /// can retry the pending follow.
     pub(crate) fn sync_preview_to_cursor(&mut self, cx: &mut gpui::Context<Self>) {
         let byte = self.editor.read(cx).cursor();
-        self.synced_cursor_byte = Some(byte);
         if !self.settings.scroll_sync {
             return;
         }
@@ -251,6 +250,7 @@ impl WorkspaceView {
         let y_fraction = (point.y_px / f64::from(page.height_px)).clamp(0.0, 1.0);
         let heights = self.preview_display_heights();
         scroll_to_page(&self.preview_scroll, &heights, point.page, y_fraction);
+        self.synced_cursor_byte = Some(byte);
         cx.notify();
     }
 
@@ -352,8 +352,10 @@ pub fn target_scroll_offset(
 /// lands at the upper third of the viewport (see
 /// [`target_scroll_offset`]). `page_heights` are the on-screen display
 /// heights in logical pixels, as laid out by `render_pages`. The offset is
-/// clamped to the handle's live scroll range, and the horizontal offset is
-/// left untouched so a zoomed page overflowing sideways stays put.
+/// clamped by the next paint pass, and the horizontal offset is left untouched
+/// so a zoomed page overflowing sideways stays put. The handle's current
+/// `max_offset` may still describe the previous document, so clamping against
+/// it here would make a freshly compiled long document stop short.
 pub fn scroll_to_page(
     handle: &gpui::ScrollHandle,
     page_heights: &[f64],
@@ -363,12 +365,10 @@ pub fn scroll_to_page(
     let tops = preview_page_tops(page_heights);
     let viewport = handle.bounds().size.height.to_f64();
     let target = target_scroll_offset(&tops, viewport, page_index, y_fraction);
-    // gpui scroll offsets run negative going down, bounded by -max_offset;
-    // the paint pass re-clamps, this just keeps the stored value sane.
-    let max = handle.max_offset().y.to_f64().max(0.0);
-    let clamped = target.min(max);
+    // gpui scroll offsets run negative going down; the paint pass clamps the
+    // stored value to the content extent after layout.
     let current = handle.offset();
-    handle.set_offset(point(current.x, px(-clamped as f32)));
+    handle.set_offset(point(current.x, px(-target as f32)));
 }
 
 /// Caption of the preview footer.

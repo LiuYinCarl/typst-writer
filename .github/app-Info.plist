@@ -8,7 +8,7 @@
   <key>CFBundleExecutable</key><string>typst-writer</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>@VERSION@</string>
-  <key>CFBundleVersion</key><string>@TAG@</string>
+  <key>CFBundleVersion</key><string>@BUILD@</string>
   <key>LSMinimumSystemVersion</key><string>12.0</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict>

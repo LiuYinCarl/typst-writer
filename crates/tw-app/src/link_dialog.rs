@@ -41,7 +41,27 @@ pub fn parse_link_request(url: &str, text: &str) -> Option<(String, String)> {
 /// the URL are escaped to keep the string literal intact.
 pub fn link_snippet(url: &str, text: &str) -> String {
     let label = if text.trim().is_empty() { url } else { text };
-    format!("#link(\"{}\")[{}]", escape_typst_string(url), label)
+    format!(
+        "#link(\"{}\")[{}]",
+        escape_typst_string(url),
+        escape_typst_markup_text(label)
+    )
+}
+
+/// Escape characters that carry markup meaning inside a content block so the
+/// display label stays literal and cannot close `#link(...)[...]` early.
+fn escape_typst_markup_text(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if matches!(
+            ch,
+            '\\' | '#' | '$' | '*' | '_' | '`' | '[' | ']' | '<' | '@' | '~'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// What the dialog tells the outside world when a link is confirmed.
@@ -215,10 +235,12 @@ impl Render for LinkDialog {
                                     .child("链接地址"),
                             )
                             .child(
-                                Input::new(&self.url_input)
-                                    .h(px(28.0))
-                                    .text_size(px(13.0))
-                                    .aria_label("链接地址"),
+                                div().debug_selector(|| "link-url-input".into()).child(
+                                    Input::new(&self.url_input)
+                                        .h(px(28.0))
+                                        .text_size(px(13.0))
+                                        .aria_label("链接地址"),
+                                ),
                             )
                             .child(
                                 div()
@@ -227,10 +249,12 @@ impl Render for LinkDialog {
                                     .child("链接文字"),
                             )
                             .child(
-                                Input::new(&self.text_input)
-                                    .h(px(28.0))
-                                    .text_size(px(13.0))
-                                    .aria_label("链接文字"),
+                                div().debug_selector(|| "link-text-input".into()).child(
+                                    Input::new(&self.text_input)
+                                        .h(px(28.0))
+                                        .text_size(px(13.0))
+                                        .aria_label("链接文字"),
+                                ),
                             )
                             .child(
                                 div()
@@ -323,5 +347,14 @@ mod tests {
     #[test]
     fn url_quotes_are_escaped_in_the_literal() {
         assert_eq!(link_snippet("a\"b\\c", "t"), "#link(\"a\\\"b\\\\c\")[t]");
+    }
+
+    #[test]
+    fn markup_characters_in_the_label_are_escaped() {
+        assert_eq!(link_snippet("u", "a]b"), "#link(\"u\")[a\\]b]");
+        assert_eq!(link_snippet("u", "a[b\\c"), "#link(\"u\")[a\\[b\\\\c]");
+        assert_eq!(link_snippet("u", "*x*"), "#link(\"u\")[\\*x\\*]");
+        // A trailing backslash must not escape the closing bracket.
+        assert_eq!(link_snippet("u", "abc\\"), "#link(\"u\")[abc\\\\]");
     }
 }

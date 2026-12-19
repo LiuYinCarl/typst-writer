@@ -9,7 +9,9 @@
 
 use std::time::{Duration, Instant};
 
-use gpui::{Focusable as _, Modifiers, MouseButton, TestAppContext, point, px, size};
+use gpui::{
+    AppContext as _, Focusable as _, Modifiers, MouseButton, TestAppContext, point, px, size,
+};
 use tw_app::workspace::WorkspaceView;
 
 /// Settings and symbol-usage storage: `None` keeps the tests from reading or
@@ -38,6 +40,28 @@ fn setup(cx: &mut TestAppContext) -> (gpui::Entity<WorkspaceView>, &mut gpui::Vi
     // The real app focuses the document right after opening the window
     // (`run`); window commands need a focused element inside the workspace
     // subtree to dispatch, so the tests start from the same state.
+    vcx.update(|window, cx| view.update(cx, |view, cx| view.focus_editor(window, cx)));
+    (view, vcx)
+}
+
+fn setup_with_root(
+    cx: &mut TestAppContext,
+) -> (gpui::Entity<WorkspaceView>, &mut gpui::VisualTestContext) {
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        tw_app::register_typst_language(cx);
+        cx.bind_keys(tw_app::key_bindings());
+        cx.set_reduce_motion(true);
+    });
+    let workspace = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot = workspace.clone();
+    let (_root, vcx) = cx.add_window_view(|window, cx| {
+        let workspace = cx.new(|cx| WorkspaceView::with_storage(window, cx, None, None, None));
+        *slot.borrow_mut() = Some(workspace.clone());
+        gpui_component::Root::new(workspace, window, cx)
+    });
+    let view = workspace.borrow_mut().take().expect("workspace entity");
     vcx.update(|window, cx| view.update(cx, |view, cx| view.focus_editor(window, cx)));
     (view, vcx)
 }
@@ -226,6 +250,72 @@ fn symbol_drawer_overlays_editor_without_replacing_preview(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn symbol_drawer_does_not_click_through_and_keeps_latest_insert_mark(cx: &mut TestAppContext) {
+    use tw_symbols::{SymbolCatalog, unicode_form};
+
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    let long_document = (0..30)
+        .map(|index| format!("line {index} with enough text to cover the pane width"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.editor_entity().update(cx, |editor, cx| {
+                editor.set_value(long_document, window, cx);
+                editor.set_selections(vec![(0..0, false)], cx);
+            });
+        });
+    });
+    let _ = draw(vcx);
+
+    vcx.dispatch_action(tw_app::ToggleSymbols);
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    let drawer = vcx.debug_bounds("symbols-drawer").expect("symbols drawer");
+    let blank_header = point(drawer.origin.x + px(180.0), drawer.origin.y + px(15.0));
+    vcx.simulate_click(blank_header, Modifiers::none());
+    vcx.run_until_parked();
+    let cursor = vcx.update(|_, cx| view.read(cx).editor_entity().read(cx).cursor());
+    assert_eq!(cursor, 0, "symbol panel clicks must not move the editor");
+
+    let catalog = SymbolCatalog::build();
+    let first = &catalog.entries()[0];
+    let symbol = unicode_form(first);
+    let tile = vcx
+        .debug_bounds("symbol-first-tile")
+        .expect("first symbol tile");
+    vcx.simulate_click(tile.center(), Modifiers::none());
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    let (text, cursor) = vcx.update(|_, cx| {
+        view.read_with(cx, |view, cx| {
+            (view.editor_text(cx), view.editor_entity().read(cx).cursor())
+        })
+    });
+    assert!(text.starts_with(&symbol), "tile should insert {symbol}");
+    assert_eq!(cursor, symbol.len());
+
+    vcx.executor().advance_clock(Duration::from_millis(400));
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    let tile = vcx
+        .debug_bounds("symbol-first-tile")
+        .expect("first symbol tile after redraw");
+    vcx.simulate_click(tile.center(), Modifiers::none());
+    vcx.run_until_parked();
+
+    vcx.executor().advance_clock(Duration::from_millis(400));
+    vcx.run_until_parked();
+    let active = vcx.update(|_, cx| view.read_with(cx, |view, cx| view.active_inserted_symbol(cx)));
+    assert_eq!(
+        active.as_deref(),
+        Some(first.path.as_str()),
+        "an older confirmation timer must not clear the newer insert mark"
+    );
+}
+
+#[gpui::test]
 fn pane_zoom_controls_adjust_editor_and_preview_independently(cx: &mut TestAppContext) {
     let (view, vcx) = setup(cx);
     vcx.simulate_resize(size(px(1200.), px(800.)));
@@ -271,6 +361,45 @@ fn pane_zoom_controls_adjust_editor_and_preview_independently(cx: &mut TestAppCo
         page_after.size.width < page_before.size.width,
         "preview zoom-out must shrink rendered output: before={page_before:?}, after={page_after:?}"
     );
+}
+
+#[gpui::test]
+fn zoom_settings_are_debounced_and_persisted(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let settings_path = dir.path().join("settings.json");
+
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        tw_app::register_typst_language(cx);
+        cx.bind_keys(tw_app::key_bindings());
+        cx.set_reduce_motion(true);
+    });
+    let (view, vcx) = cx.add_window_view(|window, cx| {
+        WorkspaceView::with_storage(window, cx, None, Some(settings_path.clone()), None)
+    });
+    vcx.update(|window, cx| view.update(cx, |view, cx| view.focus_editor(window, cx)));
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    let _ = draw(vcx);
+
+    vcx.dispatch_action(tw_app::ZoomIn);
+    vcx.dispatch_action(tw_app::ZoomIn);
+    vcx.run_until_parked();
+    assert!(
+        !settings_path.exists(),
+        "continuous zoom gestures must not write settings synchronously"
+    );
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.zoom_levels()))
+            .0,
+        1.2
+    );
+
+    vcx.executor().advance_clock(Duration::from_millis(250));
+    vcx.run_until_parked();
+    let saved = tw_app::settings::load(&settings_path);
+    assert_eq!(saved.editor_zoom, 1.2);
+    assert_eq!(saved.zoom, 1.0);
 }
 
 #[gpui::test]
@@ -460,6 +589,12 @@ fn menu_actions_dispatch_without_panicking(cx: &mut TestAppContext) {
     vcx.dispatch_action(ClearRecentFiles);
     vcx.run_until_parked();
     let _ = draw(vcx);
+    // The modal guard intentionally leaves the template picker open while
+    // background commands are dispatched. Close it before testing view
+    // switches, which are also blocked while a modal is active.
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    let _ = draw(vcx);
 
     // Appearance commands are real: the preference flips and persists in
     // the workspace settings (tests run without touching real storage).
@@ -579,6 +714,67 @@ fn editor_focused(view: &gpui::Entity<WorkspaceView>, vcx: &mut gpui::VisualTest
                 .is_focused(window)
         })
     })
+}
+
+fn assert_escape_closes_and_refocuses_editor(
+    view: &gpui::Entity<WorkspaceView>,
+    vcx: &mut gpui::VisualTestContext,
+    action: impl gpui::Action,
+    overlay_selector: &'static str,
+) {
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| view.focus_editor(window, cx));
+    });
+    assert!(editor_focused(view, vcx));
+    vcx.dispatch_action(action);
+    let _ = draw(vcx);
+    assert!(vcx.debug_bounds(overlay_selector).is_some());
+    assert!(!editor_focused(view, vcx));
+
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    assert!(
+        vcx.debug_bounds(overlay_selector).is_none(),
+        "{overlay_selector} should close on escape"
+    );
+    assert!(
+        editor_focused(view, vcx),
+        "closing {overlay_selector} must restore editor focus"
+    );
+}
+
+#[gpui::test]
+fn closing_every_modal_restores_editor_focus(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    let _ = draw(vcx);
+
+    assert_escape_closes_and_refocuses_editor(&view, vcx, tw_app::GotoLine, "goto-line-overlay");
+    assert_escape_closes_and_refocuses_editor(
+        &view,
+        vcx,
+        tw_app::InsertLink,
+        "link-dialog-overlay",
+    );
+    assert_escape_closes_and_refocuses_editor(
+        &view,
+        vcx,
+        tw_app::InsertTable,
+        "table-dialog-overlay",
+    );
+    assert_escape_closes_and_refocuses_editor(
+        &view,
+        vcx,
+        tw_app::TextColor,
+        "color-palette-overlay",
+    );
+    assert_escape_closes_and_refocuses_editor(
+        &view,
+        vcx,
+        tw_app::NewFromTemplate,
+        "template-picker-overlay",
+    );
 }
 
 #[gpui::test]
@@ -922,6 +1118,58 @@ fn template_picker_opens_from_the_menu_action_and_picks(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+fn template_picker_preserves_selection_after_thumbnails_arrive(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    let _ = draw(vcx);
+
+    vcx.dispatch_action(tw_app::NewFromTemplate);
+    let _ = draw(vcx);
+    // Move away from the first template before the background thumbnails land.
+    vcx.simulate_keystrokes("down");
+    vcx.simulate_keystrokes("down");
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+
+    let expected = tw_app::templates::content(tw_app::templates::all()[2].id);
+    let text = vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)));
+    assert_eq!(
+        text, expected,
+        "thumbnail updates must not reset the selected template"
+    );
+}
+
+#[gpui::test]
+fn template_picker_keyboard_navigation_keeps_selection_visible(cx: &mut TestAppContext) {
+    let (_, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(800.), px(520.)));
+    let _ = draw(vcx);
+
+    vcx.dispatch_action(tw_app::NewFromTemplate);
+    let _ = draw(vcx);
+    for _ in 0..6 {
+        vcx.simulate_keystrokes("down");
+    }
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+
+    let list = vcx
+        .debug_bounds("template-dialog-list")
+        .expect("template list bounds");
+    let row = vcx
+        .debug_bounds("template-row-slides")
+        .expect("selected template row bounds");
+    let epsilon = px(0.5);
+    assert!(
+        row.origin.y >= list.origin.y - epsilon
+            && row.origin.y + row.size.height <= list.origin.y + list.size.height + epsilon,
+        "selected row must be scrolled into view: list={list:?}, row={row:?}"
+    );
+}
+
+#[gpui::test]
 fn text_color_opens_the_palette_overlay_and_closes(cx: &mut TestAppContext) {
     let (view, vcx) = setup(cx);
     vcx.simulate_resize(size(px(1200.), px(800.)));
@@ -1251,6 +1499,43 @@ fn live_preview_pause_skips_compiles_until_refresh(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn command_errors_use_a_notice_without_changing_compile_status(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    wait_for_bounds(vcx, "page-0");
+    wait_for_version(&view, vcx, 1);
+    let compile_before =
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.compile_status_for_testing()));
+    assert!(matches!(
+        compile_before,
+        tw_app::workspace::CompileStatus::Ok(_)
+    ));
+
+    vcx.dispatch_action(tw_app::ExportHtml);
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.compile_status_for_testing())),
+        compile_before,
+        "an export error must not overwrite compile status"
+    );
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, cx| view.command_notice_for_testing(cx))),
+        Some((true, "HTML 导出暂未支持".to_string()))
+    );
+    assert!(vcx.debug_bounds("command-notice").is_some());
+
+    vcx.executor().advance_clock(Duration::from_secs(5));
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    assert!(
+        vcx.update(|_, cx| view.read_with(cx, |view, cx| view.command_notice_for_testing(cx)))
+            .is_none()
+    );
+    assert!(vcx.debug_bounds("command-notice").is_none());
+}
+
+#[gpui::test]
 fn auto_save_writes_back_the_open_document(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let doc = dir.path().join("doc.typ");
@@ -1327,6 +1612,85 @@ fn auto_save_skips_untitled_documents(cx: &mut TestAppContext) {
     assert!(
         vcx.update(|_, cx| view.read_with(cx, |view, _| view.is_dirty())),
         "a document without a file is never auto-saved"
+    );
+}
+
+#[gpui::test]
+fn unsaved_changes_guard_new_and_quit(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let doc = dir.path().join("doc.typ");
+    std::fs::write(&doc, "= original\n").unwrap();
+
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    open_recent(vcx, doc.clone());
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.editor_entity()
+                .update(cx, |editor, cx| editor.insert("x".to_string(), window, cx));
+        });
+    });
+    vcx.run_until_parked();
+    let dirty_text = vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)));
+
+    vcx.dispatch_action(tw_app::New);
+    assert!(vcx.has_pending_prompt(), "dirty New must ask first");
+    vcx.simulate_prompt_answer("取消");
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx))),
+        dirty_text,
+        "cancel must keep the current document"
+    );
+    assert!(editor_focused(&view, vcx));
+
+    vcx.dispatch_action(tw_app::New);
+    assert!(vcx.has_pending_prompt());
+    vcx.simulate_prompt_answer("不存储");
+    vcx.run_until_parked();
+    assert!(
+        vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)))
+            .is_empty(),
+        "discard should continue to the new document"
+    );
+    assert_eq!(std::fs::read_to_string(&doc).unwrap(), "= original\n");
+
+    open_recent(vcx, doc.clone());
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.editor_entity()
+                .update(cx, |editor, cx| editor.insert("y".to_string(), window, cx));
+        });
+    });
+    vcx.run_until_parked();
+    let text_to_save = vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)));
+    vcx.dispatch_action(tw_app::New);
+    assert!(vcx.has_pending_prompt());
+    vcx.simulate_prompt_answer("存储");
+    vcx.run_until_parked();
+    assert_eq!(std::fs::read_to_string(&doc).unwrap(), text_to_save);
+    assert!(
+        vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)))
+            .is_empty(),
+        "save should continue to the new document after writing"
+    );
+
+    open_recent(vcx, doc.clone());
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.editor_entity()
+                .update(cx, |editor, cx| editor.insert("z".to_string(), window, cx));
+        });
+    });
+    vcx.run_until_parked();
+    vcx.dispatch_action(tw_app::Quit);
+    assert!(vcx.has_pending_prompt(), "dirty quit must ask first");
+    vcx.simulate_prompt_answer("取消");
+    vcx.run_until_parked();
+    assert!(
+        vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)))
+            .contains('z'),
+        "cancelling quit must leave the app and document open"
     );
 }
 
@@ -1589,6 +1953,44 @@ fn preview_follows_the_cursor_and_respects_the_toggle(cx: &mut TestAppContext) {
     );
 }
 
+#[gpui::test]
+fn preview_follow_retries_when_compile_finishes_after_the_cursor_timer(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    let _ = draw(vcx);
+
+    let mut text = String::from("#set page(width: 400pt, height: 300pt, margin: 10pt)\n");
+    for page in 1..=100 {
+        text.push_str(&format!("= Page {page}\n\nPage {page} body content.\n"));
+        if page < 100 {
+            text.push_str("\n#pagebreak()\n\n");
+        }
+    }
+    let last_page_text = text.rfind("Page 100 body content").unwrap();
+
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.load_document(text, None, window, cx);
+            view.editor_entity().update(cx, |editor, cx| {
+                editor.set_selections(vec![(last_page_text..last_page_text, false)], cx);
+            });
+        });
+    });
+
+    // Let the cursor-follow timer fire before the large compile has finished.
+    vcx.executor().advance_clock(Duration::from_millis(250));
+    vcx.run_until_parked();
+    assert_eq!(preview_scroll_y(&view, vcx), 0.0);
+
+    wait_for_version(&view, vcx, 1);
+    let _ = draw(vcx);
+    let after = preview_scroll_y(&view, vcx);
+    assert!(
+        after < -100.0,
+        "a compile that lands after the cursor timer must still trigger follow: {after}"
+    );
+}
+
 /// End-to-end proof for PNG export, without a window: a real engine compile
 /// renders page bitmaps, `export::png_bytes` encodes them, and the files
 /// written to a temp directory carry the PNG signature, decode to the exact
@@ -1649,6 +2051,64 @@ fn png_export_writes_valid_files() {
     {
         std::fs::write(out, bytes).unwrap();
     }
+}
+
+#[gpui::test]
+fn png_export_compiles_the_current_editor_when_live_preview_is_paused(cx: &mut TestAppContext) {
+    use std::time::Duration;
+
+    use tw_typst_engine::{Engine, EngineConfig};
+
+    const SOURCE: &str = "#set page(width: 100pt, height: 60pt)\nNew page";
+
+    let dir = tempfile::tempdir().unwrap();
+    let (view, vcx) = setup_with_root(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    wait_for_bounds(vcx, "page-0");
+
+    vcx.dispatch_action(tw_app::ToggleLivePreview);
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.editor_entity().update(cx, |editor, cx| {
+                editor.set_value(SOURCE.to_string(), window, cx)
+            });
+        });
+    });
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.export_png_to_directory_for_testing(dir.path().to_path_buf(), window, cx);
+        });
+    });
+
+    let exported = dir.path().join("未命名-1.png");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !exported.is_file() {
+        vcx.run_until_parked();
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for PNG export"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    engine.submit(SOURCE.to_string());
+    let expected = engine
+        .compile_blocking(Duration::from_secs(30))
+        .expect("expected compile");
+    assert!(
+        !expected
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.severity == tw_typst_engine::Severity::Error)
+    );
+    let expected_bytes = tw_app::export::png_bytes(&expected.pages[0]).unwrap();
+    assert_eq!(
+        std::fs::read(&exported).unwrap(),
+        expected_bytes,
+        "PNG export must render the current editor text, not the paused preview"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1805,6 +2265,143 @@ fn insert_link_opens_the_dialog_overlay_and_closes(cx: &mut TestAppContext) {
     assert!(
         vcx.debug_bounds("link-dialog-overlay").is_none(),
         "dialog should close via the test hook"
+    );
+}
+
+#[gpui::test]
+fn insert_link_uses_the_edited_display_text_for_a_selection(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.editor_entity().update(cx, |editor, cx| {
+                editor.set_value("旧文字".to_string(), window, cx);
+                editor.set_selections(vec![(0..9, false)], cx);
+            });
+        });
+    });
+    let _ = draw(vcx);
+
+    vcx.dispatch_action(tw_app::InsertLink);
+    let _ = draw(vcx);
+    vcx.simulate_input("https://example.com");
+    let text_input = vcx
+        .debug_bounds("link-text-input")
+        .expect("link text input");
+    vcx.simulate_click(text_input.center(), Modifiers::none());
+    vcx.simulate_keystrokes("cmd-a");
+    vcx.simulate_input("新文字");
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+
+    let text = vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)));
+    assert_eq!(text, "#link(\"https://example.com\")[新文字]");
+}
+
+#[gpui::test]
+fn modal_dialog_blocks_background_actions_and_other_dialogs(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.editor_entity().update(cx, |editor, cx| {
+                editor.set_value("abc".to_string(), window, cx);
+                editor.set_selections(vec![(0..3, false)], cx);
+            });
+        });
+    });
+    let _ = draw(vcx);
+
+    vcx.dispatch_action(tw_app::InsertLink);
+    let _ = draw(vcx);
+    assert!(vcx.debug_bounds("link-dialog-overlay").is_some());
+    let before = vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)));
+
+    vcx.dispatch_action(tw_app::ToggleBold);
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx))),
+        before,
+        "formatting shortcuts must not edit the document behind a modal"
+    );
+
+    vcx.dispatch_action(tw_app::GotoLine);
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    assert!(
+        vcx.debug_bounds("goto-line-overlay").is_none(),
+        "a second modal must not stack over the first"
+    );
+    assert!(vcx.debug_bounds("link-dialog-overlay").is_some());
+
+    vcx.dispatch_action(tw_app::New);
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx))),
+        before,
+        "file actions must not replace the document behind a modal"
+    );
+    assert!(vcx.debug_bounds("link-dialog-overlay").is_some());
+
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    assert!(vcx.debug_bounds("link-dialog-overlay").is_none());
+    assert!(editor_focused(&view, vcx));
+}
+
+#[gpui::test]
+fn stale_image_copy_cannot_modify_a_switched_document(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let doc_a = dir.path().join("a.typ");
+    let doc_b = dir.path().join("b.typ");
+    std::fs::write(&doc_a, "= A\n").unwrap();
+    std::fs::write(&doc_b, "= B\n").unwrap();
+    let destination = dir.path().join("assets/pic.png");
+
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    open_recent(vcx, doc_a.clone());
+    let old_generation =
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.document_generation_for_testing()));
+
+    open_recent(vcx, doc_b.clone());
+    let before = vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)));
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.finish_image_insert_for_testing(
+                old_generation,
+                &doc_a,
+                destination.clone(),
+                window,
+                cx,
+            );
+        });
+    });
+    let after_stale = vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)));
+    assert_eq!(
+        after_stale, before,
+        "a copy started for an old document must not edit the new one"
+    );
+
+    let current_generation =
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.document_generation_for_testing()));
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.finish_image_insert_for_testing(
+                current_generation,
+                &doc_b,
+                destination,
+                window,
+                cx,
+            );
+        });
+    });
+    let after_current = vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)));
+    assert!(
+        after_current.contains("#image(\"assets/pic.png\""),
+        "the active document still accepts its completed image copy: {after_current}"
     );
 }
 

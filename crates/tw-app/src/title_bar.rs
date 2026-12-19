@@ -2,7 +2,7 @@
 //! on the right, painted into the transparent system title bar the way a
 //! native `NSToolbar` sits in a full-height content view.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use gpui::{
     Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -191,15 +191,24 @@ pub fn document_title(path: Option<&Path>) -> String {
 /// Show a directory the way the title bar of a document window does, with
 /// the home folder collapsed to `~`.
 pub fn abbreviate_home(dir: &Path) -> String {
-    let text = dir.display().to_string();
-    let abbreviated = std::env::var_os("HOME").and_then(|home| {
-        let home = home.to_string_lossy().to_string();
-        // Only a path boundary counts: `/Users/me` abbreviates, the sibling
-        // directory `/Users/me-backup` stays absolute.
-        let rest = text.strip_prefix(&home)?;
-        (rest.is_empty() || rest.starts_with('/')).then(|| format!("~{rest}"))
-    });
-    abbreviated.unwrap_or(text)
+    let home_var = if cfg!(target_os = "windows") {
+        "USERPROFILE"
+    } else {
+        "HOME"
+    };
+    let home = std::env::var_os(home_var).map(PathBuf::from);
+    abbreviate_home_with(dir, home.as_deref())
+}
+
+fn abbreviate_home_with(dir: &Path, home: Option<&Path>) -> String {
+    let Some(home) = home else {
+        return dir.display().to_string();
+    };
+    match dir.strip_prefix(home) {
+        Ok(rest) if rest.as_os_str().is_empty() => "~".to_string(),
+        Ok(rest) => format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display()),
+        Err(_) => dir.display().to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -229,5 +238,19 @@ mod tests {
         let lookalike = Path::new(&lookalike);
         assert_eq!(abbreviate_home(lookalike), lookalike.display().to_string());
         assert_eq!(abbreviate_home(Path::new("/usr/bin")), "/usr/bin");
+    }
+
+    #[test]
+    fn explicit_home_abbreviation_is_component_based() {
+        let home = Path::new("/Users/me");
+        assert_eq!(
+            abbreviate_home_with(Path::new("/Users/me/Documents"), Some(home)),
+            "~/Documents"
+        );
+        assert_eq!(abbreviate_home_with(home, Some(home)), "~");
+        assert_eq!(
+            abbreviate_home_with(Path::new("/Users/me-backup"), Some(home)),
+            "/Users/me-backup"
+        );
     }
 }

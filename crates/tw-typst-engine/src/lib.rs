@@ -14,6 +14,7 @@ mod error;
 mod output;
 mod world;
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -31,6 +32,7 @@ pub struct Engine {
     events_rx: Receiver<EngineEvent>,
     last: Arc<Mutex<Option<Arc<CompileOutput>>>>,
     fonts: Arc<world::FontStore>,
+    next_submission: AtomicU64,
 }
 
 // CompileOutput snapshots are shared across threads; assert once that the
@@ -80,6 +82,7 @@ impl Engine {
             events_rx,
             last,
             fonts,
+            next_submission: AtomicU64::new(0),
         })
     }
 
@@ -92,10 +95,12 @@ impl Engine {
     /// Update the main source file and wake the compile thread. Repeated
     /// submits merge: only the most recent source is compiled, and at most a
     /// handful of [`EngineEvent::Compiled`] events are produced per burst.
-    pub fn submit(&self, source: String) {
+    pub fn submit(&self, source: String) -> u64 {
+        let submission = self.next_submission.fetch_add(1, Ordering::Relaxed) + 1;
         // `send` fails only when the engine thread is gone; the engine is
         // then inert and the error can be safely ignored.
-        let _ = self.cmd_tx.send(actor::Cmd::Submit { source });
+        let _ = self.cmd_tx.send(actor::Cmd::Submit { source, submission });
+        submission
     }
 
     /// Update the root directory used to resolve relative resources such as
@@ -188,5 +193,22 @@ mod tests {
         let output = compile("Hello");
         fn take<T: Send + Sync>(_: &T) {}
         take(&output);
+    }
+
+    #[test]
+    fn submissions_are_monotonic_and_reported_in_output() {
+        let engine = Engine::new(EngineConfig::default()).expect("engine creation");
+        let first = engine.submit("First".to_owned());
+        let first_output = engine
+            .compile_blocking(Duration::from_secs(60))
+            .expect("first compile");
+        assert_eq!(first_output.submission, first);
+
+        let second = engine.submit("Second".to_owned());
+        assert!(second > first, "submission ids must increase");
+        let second_output = engine
+            .compile_blocking(Duration::from_secs(60))
+            .expect("second compile");
+        assert_eq!(second_output.submission, second);
     }
 }

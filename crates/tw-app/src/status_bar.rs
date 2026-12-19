@@ -9,7 +9,7 @@ use gpui_component::spinner::Spinner;
 use gpui_component::{ActiveTheme, Sizable, Theme, h_flex};
 
 use crate::controls::{SMALL_TEXT, STATUS_BAR_HEIGHT, status_dot};
-use crate::workspace::{CompileStatus, WorkspaceView};
+use crate::workspace::{CompileStatus, NoticeKind, WorkspaceView};
 
 impl WorkspaceView {
     pub(crate) fn render_status_bar(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -28,6 +28,11 @@ impl WorkspaceView {
         let auto_saved_note = self
             .auto_saved_note_until
             .is_some_and(|until| cx.background_executor().now() < until);
+        let command_notice = self
+            .command_notice
+            .as_ref()
+            .filter(|notice| notice.until > cx.background_executor().now())
+            .map(|notice| (notice.kind, notice.message.clone()));
 
         h_flex()
             .flex_none()
@@ -72,6 +77,31 @@ impl WorkspaceView {
                     .child(status_dot(lsp_color, 7.0))
                     .child(lsp_text),
             )
+            .when_some(command_notice, |bar, (kind, message)| {
+                let error = kind == NoticeKind::Error;
+                bar.child(
+                    h_flex()
+                        .id("command-notice")
+                        .debug_selector(|| "command-notice".into())
+                        .items_center()
+                        .gap_1p5()
+                        .child(status_dot(
+                            if error { theme.danger } else { theme.success },
+                            7.0,
+                        ))
+                        .child(
+                            div()
+                                .max_w(px(420.0))
+                                .truncate()
+                                .text_color(if error {
+                                    theme.danger
+                                } else {
+                                    theme.foreground
+                                })
+                                .child(message),
+                        ),
+                )
+            })
             .when(preview_paused, |bar| {
                 bar.child(
                     h_flex()

@@ -2,8 +2,11 @@
 //! panes each with a footer, the diagnostics panel and the status bar.
 
 use std::collections::HashMap;
+use std::fs::OpenOptions;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -12,8 +15,8 @@ use futures::channel::mpsc;
 use gpui::{
     AnyElement, App, AppContext as _, Context, ElementId, Entity, EventEmitter, Focusable as _,
     FontWeight, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels,
-    Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
-    div, hsla, prelude::FluentBuilder as _, px,
+    PromptButton, PromptLevel, Render, Role, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Window, div, hsla, prelude::FluentBuilder as _, px,
 };
 use gpui_base::motion::{Presence, Transition};
 use gpui_component::button::ButtonVariants as _;
@@ -39,7 +42,7 @@ use crate::{
     ClearRecentFiles, CodeBlock, CursorBack, CursorForward, ExportHtml, ExportPdf, ExportPng, Find,
     GotoLine, GotoOutline, Heading1, Heading2, Heading3, HeadingDemote, HeadingPromote, InlineMath,
     InsertHorizontalRule, InsertImage, InsertLink, InsertOutline, InsertTable, New,
-    NewFromTemplate, Open, OpenRecent, OpenTypstDocs, OrderedList, RefreshPreview, Replace,
+    NewFromTemplate, Open, OpenRecent, OpenTypstDocs, OrderedList, Quit, RefreshPreview, Replace,
     RevealInFinder, Save, SaveAs, SetThemeDark, SetThemeLight, SetThemeSystem, TextColor,
     ToggleAutoSave, ToggleBold, ToggleDiagnostics, ToggleHighlight, ToggleItalic,
     ToggleLineNumbers, ToggleLivePreview, TogglePreviewSide, ToggleScrollSync, ToggleSoftWrap,
@@ -89,6 +92,10 @@ const AUTO_SAVE_IDLE: Duration = Duration::from_secs(3);
 
 /// How long the「已自动保存」note stays up in the status bar.
 const AUTO_SAVE_NOTE: Duration = Duration::from_millis(1500);
+/// How long a non-compile command notice remains visible.
+const COMMAND_NOTICE_DURATION: Duration = Duration::from_secs(4);
+/// Coalesce continuous zoom gestures before persisting settings.
+const SETTINGS_SAVE_DEBOUNCE: Duration = Duration::from_millis(200);
 
 /// Compile status shown in the status bar and the preview footer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,6 +103,19 @@ pub enum CompileStatus {
     Compiling,
     Ok(u64),
     Failed(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NoticeKind {
+    Info,
+    Error,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CommandNotice {
+    pub kind: NoticeKind,
+    pub message: String,
+    pub until: Instant,
 }
 
 /// Error and warning counts behind the diagnostics toolbar badge.
@@ -139,6 +159,16 @@ impl ZoomTarget {
             Self::Preview
         }
     }
+}
+
+/// A file or app action waiting behind the unsaved-changes confirmation.
+#[derive(Clone, Debug)]
+enum PendingFileAction {
+    New,
+    NewFromTemplate,
+    Open,
+    OpenRecent(PathBuf),
+    Quit,
 }
 
 /// Confirmation mark left on a freshly inserted symbol tile.
@@ -268,11 +298,15 @@ pub struct WorkspaceView {
     pub(crate) stats: tw_editor_core::DocStats,
     pub(crate) settings: Settings,
     pub(crate) settings_path: Option<PathBuf>,
+    settings_save_generation: u64,
     pub(crate) catalog: SymbolCatalog,
     pub(crate) usage: tw_symbols::UsageStore,
     pub(crate) usage_path: Option<PathBuf>,
     pub(crate) selected_category: Option<tw_symbols::Category>,
     pub(crate) inserted_symbol: Option<InsertedSymbol>,
+    inserted_symbol_generation: u64,
+    pub(crate) command_notice: Option<CommandNotice>,
+    command_notice_generation: u64,
     /// Until-instant while the「已自动保存」note is showing in the status
     /// bar, cleared by its own timer.
     pub(crate) auto_saved_note_until: Option<Instant>,
@@ -294,9 +328,6 @@ pub struct WorkspaceView {
     pub(crate) outline_entries: Vec<OutlineEntry>,
     /// Where the cursor came from, for the back/forward commands.
     cursor_history: CursorHistory,
-    /// Thumbnails rendered off-thread, applied to the picker on the next
-    /// frame (window access is not available from the background task).
-    pending_thumbnails: Option<HashMap<&'static str, Arc<gpui::RenderImage>>>,
     /// Whether the text differs from what was last loaded or saved.
     pub(crate) dirty: bool,
     saved_digest: Option<u64>,
@@ -304,6 +335,8 @@ pub struct WorkspaceView {
     window_title: String,
     changed_version: u64,
     compiled_version: u64,
+    latest_submission: u64,
+    document_generation: u64,
     pending_open: Option<PathBuf>,
     pending_save_as: Option<PathBuf>,
     pending_pdf: Option<Vec<u8>>,
@@ -355,7 +388,7 @@ impl WorkspaceView {
         let cursor_status = cx.new(|cx| CursorStatus::new(editor.clone(), cx));
 
         let engine = Arc::new(Engine::new(Default::default()).expect("engine init"));
-        engine.submit(DEFAULT_DOC.to_string());
+        let default_submission = engine.submit(DEFAULT_DOC.to_string());
 
         cx.subscribe(&editor, move |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -399,11 +432,15 @@ impl WorkspaceView {
             stats: DocumentBuffer::from_str(DEFAULT_DOC).stats(),
             settings: app_settings,
             settings_path,
+            settings_save_generation: 0,
             catalog: SymbolCatalog::build(),
             usage,
             usage_path,
             selected_category: None,
             inserted_symbol: None,
+            inserted_symbol_generation: 0,
+            command_notice: None,
+            command_notice_generation: 0,
             auto_saved_note_until: None,
             template_picker: None,
             color_palette: None,
@@ -413,12 +450,13 @@ impl WorkspaceView {
             outline_open: false,
             outline_entries: Vec::new(),
             cursor_history: CursorHistory::default(),
-            pending_thumbnails: None,
             dirty: false,
             saved_digest: Some(digest(DEFAULT_DOC)),
             window_title: String::new(),
             changed_version: 1,
             compiled_version: 0,
+            latest_submission: default_submission,
+            document_generation: 0,
             pending_open: None,
             pending_save_as: None,
             pending_pdf: None,
@@ -448,11 +486,14 @@ impl WorkspaceView {
                     });
                     this.stats = DocumentBuffer::from_str(&text).stats();
                     this.saved_digest = Some(digest(&text));
-                    this.engine.submit(text);
+                    this.submit_engine(text);
                 }
                 Err(e) => {
-                    this.compile_status =
-                        CompileStatus::Failed(format!("无法读取 {}: {e}", path.display()));
+                    this.show_command_notice(
+                        format!("无法读取 {}: {e}", path.display()),
+                        NoticeKind::Error,
+                        cx,
+                    );
                 }
             }
         }
@@ -514,6 +555,9 @@ impl WorkspaceView {
     /// that follows, seeds the query from the selection, and hands focus
     /// back to the editor when it closes with Escape.
     fn open_editor_search(&mut self, replace_mode: bool, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
         self.editor
             .update(cx, |editor, cx| editor.open_search(replace_mode, cx));
     }
@@ -548,6 +592,7 @@ impl WorkspaceView {
                     .map(|p| (p.width_pt, p.height_pt))
                     .collect::<Vec<_>>();
                 let version = output.version;
+                let submission = output.submission;
                 let diagnostics = output.diagnostics.clone();
                 let status = if output
                     .diagnostics
@@ -567,6 +612,11 @@ impl WorkspaceView {
                 };
                 let output = Arc::clone(&output);
                 this.update(cx, |this, cx| {
+                    // An in-flight compile from a previous document or an
+                    // older edit must not overwrite the newer state.
+                    if submission < this.latest_submission {
+                        return;
+                    }
                     this.compiled_version = version;
                     this.pages = pages;
                     this.page_sizes = sizes;
@@ -577,6 +627,10 @@ impl WorkspaceView {
                     if !this.lsp_bridge_ready {
                         let text = this.editor_text(cx);
                         this.apply_editor_diagnostics(&text, cx);
+                    }
+                    let cursor = this.editor.read(cx).cursor();
+                    if this.settings.scroll_sync && this.synced_cursor_byte != Some(cursor) {
+                        this.sync_preview_to_cursor(cx);
                     }
                     cx.notify();
                 })
@@ -738,6 +792,63 @@ impl WorkspaceView {
         self.editor.read(cx).value().to_string()
     }
 
+    fn submit_engine(&mut self, text: String) -> u64 {
+        let submission = self.engine.submit(text);
+        self.latest_submission = submission;
+        submission
+    }
+
+    fn modal_open(&self) -> bool {
+        self.template_picker.is_some()
+            || self.color_palette.is_some()
+            || self.goto_dialog.is_some()
+            || self.link_dialog.is_some()
+            || self.table_dialog.is_some()
+    }
+
+    pub(crate) fn show_command_notice(
+        &mut self,
+        message: impl Into<String>,
+        kind: NoticeKind,
+        cx: &mut Context<Self>,
+    ) {
+        self.command_notice_generation += 1;
+        let generation = self.command_notice_generation;
+        self.command_notice = Some(CommandNotice {
+            kind,
+            message: message.into(),
+            until: cx.background_executor().now() + COMMAND_NOTICE_DURATION,
+        });
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(COMMAND_NOTICE_DURATION)
+                .await;
+            this.update(cx, |this, cx| {
+                if this.command_notice_generation == generation {
+                    this.command_notice = None;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    #[doc(hidden)]
+    pub fn command_notice_for_testing(&self, cx: &App) -> Option<(bool, String)> {
+        let now = cx.background_executor().now();
+        self.command_notice
+            .as_ref()
+            .filter(|notice| notice.until > now)
+            .map(|notice| (notice.kind == NoticeKind::Error, notice.message.clone()))
+    }
+
+    #[doc(hidden)]
+    pub fn compile_status_for_testing(&self) -> CompileStatus {
+        self.compile_status.clone()
+    }
+
     /// Error and warning counts for whichever diagnostics source is live.
     pub(crate) fn diagnostic_counts(&self) -> DiagnosticCounts {
         let mut counts = DiagnosticCounts::default();
@@ -766,7 +877,7 @@ impl WorkspaceView {
         // Live preview off pauses the compile pipeline; the language server
         // still receives every change, so diagnostics keep flowing.
         if self.settings.live_preview {
-            self.engine.submit(text.clone());
+            self.submit_engine(text.clone());
         }
         if let Some(lsp) = self.lsp.as_ref() {
             lsp.client.did_change(&lsp.uri, version as i32, &text);
@@ -827,17 +938,39 @@ impl WorkspaceView {
             return;
         };
         let text = self.editor_text(cx);
-        match std::fs::write(&path, &text) {
-            Ok(()) => {
-                self.saved_digest = Some(digest(&text));
-                self.dirty = false;
-                self.flash_auto_saved(cx);
-            }
-            Err(error) => {
-                self.compile_status = CompileStatus::Failed(format!("自动保存失败：{error}"));
-            }
-        }
-        cx.notify();
+        let write_text = text.clone();
+        let write_path = path.clone();
+        let generation = self.document_generation;
+        let task =
+            cx.background_spawn(async move { write_document_atomic(&write_path, &write_text) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                // A newer edit, document switch or Save As owns the state now.
+                if this.changed_version != version
+                    || this.document_generation != generation
+                    || this.file_path.as_deref() != Some(path.as_path())
+                {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        this.saved_digest = Some(digest(&text));
+                        this.dirty = false;
+                        this.flash_auto_saved(cx);
+                    }
+                    Err(error) => {
+                        this.show_command_notice(
+                            format!("自动保存失败：{error}"),
+                            NoticeKind::Error,
+                            cx,
+                        );
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Show the「已自动保存」note in the status bar, then clear it once it
@@ -904,9 +1037,25 @@ impl WorkspaceView {
     }
 
     pub fn save_settings(&mut self) {
+        self.settings_save_generation = self.settings_save_generation.wrapping_add(1);
         if let Some(path) = self.settings_path.clone() {
             settings::save(&path, &self.settings).ok();
         }
+    }
+
+    fn schedule_settings_save(&mut self, cx: &mut Context<Self>) {
+        self.settings_save_generation = self.settings_save_generation.wrapping_add(1);
+        let generation = self.settings_save_generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SETTINGS_SAVE_DEBOUNCE).await;
+            this.update(cx, |this, _| {
+                if this.settings_save_generation == generation {
+                    this.save_settings();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Record `path` at the front of the recent list, persist it, and
@@ -965,6 +1114,8 @@ impl WorkspaceView {
     /// Show the confirmation mark on a tile, then clear it once it has been
     /// on screen long enough to read.
     fn mark_inserted(&mut self, path: String, cx: &mut Context<Self>) {
+        self.inserted_symbol_generation += 1;
+        let generation = self.inserted_symbol_generation;
         self.inserted_symbol = Some(InsertedSymbol {
             path,
             until: cx.background_executor().now() + crate::controls::INSERTED_FLASH,
@@ -974,12 +1125,23 @@ impl WorkspaceView {
                 .timer(crate::controls::INSERTED_FLASH)
                 .await;
             this.update(cx, |this, cx| {
-                this.inserted_symbol = None;
+                if this.inserted_symbol_generation == generation {
+                    this.inserted_symbol = None;
+                }
                 cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    #[doc(hidden)]
+    pub fn active_inserted_symbol(&self, cx: &App) -> Option<String> {
+        let now = cx.background_executor().now();
+        self.inserted_symbol
+            .as_ref()
+            .filter(|mark| mark.until > now)
+            .map(|mark| mark.path.clone())
     }
 
     pub(crate) fn toggle_favorite(&mut self, path: &str, cx: &mut Context<Self>) {
@@ -1024,6 +1186,9 @@ impl WorkspaceView {
 
     /// The cursor-back command: return to the position the last jump left.
     fn handle_cursor_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
         let current = self.editor.read(cx).cursor_position();
         let Some(pos) = self.cursor_history.back(current) else {
             return;
@@ -1033,6 +1198,9 @@ impl WorkspaceView {
 
     /// The cursor-forward command: re-apply the most recent back step.
     fn handle_cursor_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
         let current = self.editor.read(cx).cursor_position();
         let Some(pos) = self.cursor_history.forward(current) else {
             return;
@@ -1054,6 +1222,9 @@ impl WorkspaceView {
     /// Open the「跳转到行」dialog over the workspace. It clamps against the
     /// current line count; confirming jumps and closes, cancelling closes.
     fn open_goto_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
         let workspace = cx.entity().downgrade();
         let line_count = tw_text::line_count(&self.editor_text(cx));
         let ws_confirm = workspace.clone();
@@ -1072,10 +1243,11 @@ impl WorkspaceView {
                     }
                 },
             )
-            .with_on_cancel(move |_, cx| {
+            .with_on_cancel(move |window, cx| {
                 if let Some(workspace) = ws_cancel.upgrade() {
                     workspace.update(cx, |this, cx| {
                         this.goto_dialog = None;
+                        this.focus_editor(window, cx);
                         cx.notify();
                     });
                 }
@@ -1088,6 +1260,9 @@ impl WorkspaceView {
     /// starts as the current selection when one exists; confirming wraps or
     /// replaces it (see `insert_link`), cancelling closes.
     fn open_link_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
         let workspace = cx.entity().downgrade();
         let text = self.editor_text(cx);
         let initial_text = self
@@ -1115,10 +1290,11 @@ impl WorkspaceView {
                     }
                 },
             )
-            .with_on_cancel(move |_, cx| {
+            .with_on_cancel(move |window, cx| {
                 if let Some(workspace) = ws_cancel.upgrade() {
                     workspace.update(cx, |this, cx| {
                         this.link_dialog = None;
+                        this.focus_editor(window, cx);
                         cx.notify();
                     });
                 }
@@ -1137,22 +1313,14 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let range = self.primary_selection(cx);
-        if range.is_empty() {
-            let snippet = crate::link_dialog::link_snippet(&url, &text);
-            self.apply_format(
-                |t, r| crate::insert::insert_snippet(t, r, &snippet),
-                window,
-                cx,
-            );
-        } else {
-            let opener = format!("#link(\"{}\")[", crate::insert::escape_typst_string(&url));
-            self.apply_format(
-                move |t, r| crate::insert::wrap_selection_with(t, r, &opener, "]"),
-                window,
-                cx,
-            );
-        }
+        // The confirmed display text is authoritative for both an empty caret
+        // and an existing selection. An empty label falls back to the URL.
+        let snippet = crate::link_dialog::link_snippet(&url, &text);
+        self.apply_format(
+            |t, r| crate::insert::insert_literal(t, r, &snippet),
+            window,
+            cx,
+        );
         // The dialog held focus; typing belongs back in the document.
         self.focus_editor(window, cx);
         cx.notify();
@@ -1161,6 +1329,9 @@ impl WorkspaceView {
     /// Open the「插入表格」dialog over the workspace; confirming inserts a
     /// `table_skeleton` at the caret as one undoable step, cancelling closes.
     fn open_table_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
         let workspace = cx.entity().downgrade();
         let ws_insert = workspace.clone();
         let ws_cancel = workspace;
@@ -1174,7 +1345,7 @@ impl WorkspaceView {
                             this.table_dialog = None;
                             let snippet = crate::insert::table_skeleton(rows, cols);
                             this.apply_format(
-                                |t, r| crate::insert::insert_snippet(t, r, &snippet),
+                                |t, r| crate::insert::insert_literal(t, r, &snippet),
                                 window,
                                 cx,
                             );
@@ -1184,10 +1355,11 @@ impl WorkspaceView {
                     }
                 },
             )
-            .with_on_cancel(move |_, cx| {
+            .with_on_cancel(move |window, cx| {
                 if let Some(workspace) = ws_cancel.upgrade() {
                     workspace.update(cx, |this, cx| {
                         this.table_dialog = None;
+                        this.focus_editor(window, cx);
                         cx.notify();
                     });
                 }
@@ -1204,11 +1376,14 @@ impl WorkspaceView {
     /// scatter images the document can not reliably find again -- so an
     /// unsaved document aborts with a status-bar hint instead.
     fn insert_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
         let Some(document) = self.file_path.clone() else {
-            self.compile_status = CompileStatus::Failed("请先保存文档后再插入图像".to_string());
-            cx.notify();
+            self.show_command_notice("请先保存文档后再插入图像", NoticeKind::Error, cx);
             return;
         };
+        let generation = self.document_generation;
         let task = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
             directories: false,
@@ -1224,34 +1399,55 @@ impl WorkspaceView {
             };
             if !crate::insert::is_supported_image(&image) {
                 this.update(cx, |this, cx| {
-                    this.compile_status =
-                        CompileStatus::Failed("仅支持插入 PNG、JPG、SVG 图像".to_string());
-                    cx.notify();
+                    this.show_command_notice(
+                        "仅支持插入 PNG、JPG、SVG 图像",
+                        NoticeKind::Error,
+                        cx,
+                    );
                 })
                 .ok();
                 return;
             }
+            let still_current = this
+                .update(cx, |this, cx| {
+                    if this.document_matches(generation, &document) {
+                        true
+                    } else {
+                        this.cancel_stale_image_insert(cx);
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if !still_current {
+                return;
+            }
             // The copy runs off the UI thread; slow volumes must not freeze
             // the window while the file streams across.
+            let copy_document = document.clone();
+            let copy_image = image.clone();
             let copied = cx
-                .background_spawn(
-                    async move { crate::insert::copy_image_to_assets(&document, &image) },
-                )
+                .background_spawn(async move {
+                    crate::insert::copy_image_to_assets(&copy_document, &copy_image)
+                })
                 .await;
             this.update_in(cx, |this, window, cx| match copied {
                 Ok(destination) => {
-                    let reference = crate::insert::asset_reference(&destination);
-                    let snippet = crate::insert::image_snippet(&reference);
-                    this.apply_format(
-                        |t, r| crate::insert::insert_snippet(t, r, &snippet),
-                        window,
-                        cx,
-                    );
-                    this.focus_editor(window, cx);
+                    if this.document_matches(generation, &document) {
+                        this.finish_image_insert(destination, window, cx);
+                    } else {
+                        this.cancel_stale_image_insert(cx);
+                    }
                 }
                 Err(error) => {
-                    this.compile_status = CompileStatus::Failed(format!("复制图像失败：{error}"));
-                    cx.notify();
+                    if this.document_matches(generation, &document) {
+                        this.show_command_notice(
+                            format!("复制图像失败：{error}"),
+                            NoticeKind::Error,
+                            cx,
+                        );
+                    } else {
+                        this.cancel_stale_image_insert(cx);
+                    }
                 }
             })
             .ok();
@@ -1259,19 +1455,57 @@ impl WorkspaceView {
         .detach();
     }
 
-    /// The editor's primary selection as a byte range.
-    fn primary_selection(&self, cx: &App) -> std::ops::Range<usize> {
-        self.editor
-            .read(cx)
-            .selections()
-            .first()
-            .map(|(range, _)| range.clone())
-            .unwrap_or_default()
+    fn document_matches(&self, generation: u64, document: &Path) -> bool {
+        self.document_generation == generation && self.file_path.as_deref() == Some(document)
+    }
+
+    fn cancel_stale_image_insert(&mut self, cx: &mut Context<Self>) {
+        self.show_command_notice("文档已切换，已取消插入图像", NoticeKind::Error, cx);
+    }
+
+    fn finish_image_insert(
+        &mut self,
+        destination: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let reference = crate::insert::asset_reference(&destination);
+        let snippet = crate::insert::image_snippet(&reference);
+        self.apply_format(
+            |t, r| crate::insert::insert_literal(t, r, &snippet),
+            window,
+            cx,
+        );
+        self.focus_editor(window, cx);
+    }
+
+    #[doc(hidden)]
+    pub fn document_generation_for_testing(&self) -> u64 {
+        self.document_generation
+    }
+
+    #[doc(hidden)]
+    pub fn finish_image_insert_for_testing(
+        &mut self,
+        generation: u64,
+        document: &Path,
+        destination: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.document_matches(generation, document) {
+            self.finish_image_insert(destination, window, cx);
+        } else {
+            self.cancel_stale_image_insert(cx);
+        }
     }
 
     /// Show or hide the outline sidebar. Opening re-parses the live text so
     /// the panel never shows stale headings.
     fn toggle_outline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
         self.outline_open = !self.outline_open;
         if self.outline_open {
             let text = self.editor_text(cx);
@@ -1289,6 +1523,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.document_generation = self.document_generation.wrapping_add(1);
         let root_dir = document_root(path.as_deref());
         self.file_path = path;
         let uri = document_uri(self.file_path.as_deref());
@@ -1312,7 +1547,7 @@ impl WorkspaceView {
         self.synced_cursor_byte = None;
         self.compile_status = CompileStatus::Compiling;
         self.engine.set_root_dir(root_dir);
-        self.engine.submit(text.clone());
+        self.submit_engine(text.clone());
         self.reset_lsp_document(uri, &text, cx);
         self.apply_editor_diagnostics(&text, cx);
         // A fresh document invalidates both the outline and the places the
@@ -1326,8 +1561,11 @@ impl WorkspaceView {
     fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let path = absolute_path(path);
         let Ok(text) = std::fs::read_to_string(&path) else {
-            self.compile_status = CompileStatus::Failed(format!("无法读取 {}", path.display()));
-            cx.notify();
+            self.show_command_notice(
+                format!("无法读取 {}", path.display()),
+                NoticeKind::Error,
+                cx,
+            );
             return;
         };
         self.load_document(text, Some(path.clone()), window, cx);
@@ -1378,11 +1616,16 @@ impl WorkspaceView {
         }
     }
 
-    fn write_to_path(&mut self, path: PathBuf, _window: &mut Window, cx: &mut Context<Self>) {
+    fn write_to_path(
+        &mut self,
+        path: PathBuf,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let path = absolute_path(path);
         let text = self.editor_text(cx);
         let path_changed = self.file_path.as_deref() != Some(path.as_path());
-        match std::fs::write(&path, &text) {
+        match write_document_atomic(&path, &text) {
             Ok(()) => {
                 self.file_path = Some(path.clone());
                 self.saved_digest = Some(digest(&text));
@@ -1392,27 +1635,37 @@ impl WorkspaceView {
                     let uri = document_uri(self.file_path.as_deref());
                     self.engine
                         .set_root_dir(document_root(self.file_path.as_deref()));
-                    self.engine.submit(text.clone());
+                    self.submit_engine(text.clone());
                     self.compile_status = CompileStatus::Compiling;
                     self.reset_lsp_document(uri, &text, cx);
                     self.apply_editor_diagnostics(&text, cx);
                 }
+                true
             }
             Err(e) => {
-                self.compile_status = CompileStatus::Failed(format!("保存失败：{e}"));
+                self.show_command_notice(format!("保存失败：{e}"), NoticeKind::Error, cx);
+                false
             }
         }
-        cx.notify();
     }
 
     pub fn handle_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
         match self.file_path.clone() {
-            Some(path) => self.write_to_path(path, window, cx),
+            Some(path) => {
+                let _ = self.write_to_path(path, window, cx);
+                cx.notify();
+            }
             None => self.handle_save_as(window, cx),
         }
     }
 
     pub fn handle_save_as(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
         let task = cx.prompt_for_new_path(std::path::Path::new(""), None);
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(path))) = task.await else {
@@ -1429,6 +1682,9 @@ impl WorkspaceView {
     }
 
     pub fn handle_open(&mut self, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
         let task = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
             directories: false,
@@ -1453,23 +1709,42 @@ impl WorkspaceView {
         .detach();
     }
 
-    pub fn handle_export_pdf(&mut self, cx: &mut Context<Self>) {
-        let engine = Arc::clone(&self.engine);
-        let task = cx.background_spawn(async move { engine.export_pdf(Duration::from_secs(10)) });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            this.update(cx, |this, cx| match result {
-                Ok(bytes) => {
-                    this.compile_status = CompileStatus::Ok(0);
-                    this.pending_pdf = Some(bytes);
-                    cx.notify();
-                }
-                Err(EngineError::Timeout) => {
-                    this.compile_status = CompileStatus::Failed("导出超时".to_string());
-                    cx.notify();
-                }
-                Err(e) => {
-                    this.compile_status = CompileStatus::Failed(format!("导出失败：{e}"));
+    /// Ask before replacing or closing a dirty document. Clean documents run
+    /// the queued action immediately; dirty ones require save, discard or
+    /// cancel so edits are never silently lost.
+    fn guard_unsaved_changes(
+        &mut self,
+        action: PendingFileAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.modal_open() && !matches!(action, PendingFileAction::Quit) {
+            return;
+        }
+        if !self.dirty {
+            self.perform_pending_file_action(action, window, cx);
+            return;
+        }
+        let prompt = window.prompt(
+            PromptLevel::Warning,
+            "当前文档有未保存的更改",
+            Some("继续前请选择是否保存。"),
+            &[
+                PromptButton::ok("存储"),
+                PromptButton::cancel("取消"),
+                PromptButton::new("不存储"),
+            ],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(choice) = prompt.await else {
+                return;
+            };
+            this.update_in(cx, |this, window, cx| match choice {
+                0 => this.save_then_perform(action, window, cx),
+                2 => this.perform_pending_file_action(action, window, cx),
+                _ => {
+                    this.focus_editor(window, cx);
                     cx.notify();
                 }
             })
@@ -1478,25 +1753,96 @@ impl WorkspaceView {
         .detach();
     }
 
-    /// Export every compiled page as a PNG file into a user-chosen folder.
-    /// Aborts when the latest compilation is missing or carries errors, so
-    /// exports always mirror what the preview shows.
-    pub fn handle_export_png(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(output) = self.last_output.clone() else {
-            self.compile_status = CompileStatus::Failed("尚无编译结果，无法导出 PNG".to_string());
-            cx.notify();
-            return;
-        };
-        if output
-            .diagnostics
-            .iter()
-            .any(|d| d.severity == Severity::Error)
-        {
-            self.compile_status = CompileStatus::Failed("存在编译错误，无法导出 PNG".to_string());
-            cx.notify();
+    fn save_then_perform(
+        &mut self,
+        action: PendingFileAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(path) = self.file_path.clone() {
+            if self.write_to_path(path, window, cx) {
+                self.perform_pending_file_action(action, window, cx);
+            } else {
+                cx.notify();
+            }
             return;
         }
-        let document = self.file_path.clone();
+        let task = cx.prompt_for_new_path(Path::new(""), None);
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(path))) = task.await else {
+                this.update_in(cx, |this, window, cx| {
+                    this.focus_editor(window, cx);
+                    cx.notify();
+                })
+                .ok();
+                return;
+            };
+            this.update_in(cx, |this, window, cx| {
+                if this.write_to_path(path, window, cx) {
+                    this.perform_pending_file_action(action, window, cx);
+                } else {
+                    this.focus_editor(window, cx);
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn perform_pending_file_action(
+        &mut self,
+        action: PendingFileAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            PendingFileAction::New => self.load_document(String::new(), None, window, cx),
+            PendingFileAction::NewFromTemplate => self.open_template_picker(window, cx),
+            PendingFileAction::Open => self.handle_open(cx),
+            PendingFileAction::OpenRecent(path) => self.open_recent(path, window, cx),
+            PendingFileAction::Quit => {
+                self.save_settings();
+                cx.quit();
+            }
+        }
+    }
+
+    pub fn handle_export_pdf(&mut self, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
+        // Export must reflect the live editor even when automatic preview
+        // compilation is paused.
+        self.submit_engine(self.editor_text(cx));
+        let engine = Arc::clone(&self.engine);
+        let task = cx.background_spawn(async move { engine.export_pdf(Duration::from_secs(10)) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| match result {
+                Ok(bytes) => {
+                    this.pending_pdf = Some(bytes);
+                    cx.notify();
+                }
+                Err(EngineError::Timeout) => {
+                    this.show_command_notice("导出超时", NoticeKind::Error, cx);
+                }
+                Err(e) => {
+                    this.show_command_notice(format!("导出失败：{e}"), NoticeKind::Error, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Export every compiled page as a PNG file into a user-chosen folder.
+    /// Compiles the editor snapshot first, so exports always reflect the
+    /// current source even when live preview is paused.
+    pub fn handle_export_png(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
         let task = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: false,
             directories: true,
@@ -1510,35 +1856,57 @@ impl WorkspaceView {
             let Some(dir) = dirs.into_iter().next() else {
                 return;
             };
+            this.update_in(cx, |this, window, cx| {
+                this.export_png_to_directory(dir, window, cx)
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn export_png_to_directory(
+        &mut self,
+        dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let document = self.file_path.clone();
+        let engine = Arc::clone(&self.engine);
+        self.submit_engine(self.editor_text(cx));
+        let task = cx.background_spawn(async move {
+            let output = engine
+                .compile_blocking(Duration::from_secs(30))
+                .map_err(|error| format!("编译失败：{error}"))?;
+            if output
+                .diagnostics
+                .iter()
+                .any(|d| d.severity == Severity::Error)
+            {
+                return Err("存在编译错误，无法导出 PNG".to_string());
+            }
             // Encoding and disk writes stay off the UI thread; large
             // documents must not freeze the window.
-            let result = cx
-                .background_spawn(async move {
-                    let total = output.pages.len();
-                    for (index, page) in output.pages.iter().enumerate() {
-                        let path =
-                            dir.join(export::png_file_stem(document.as_deref(), index, total));
-                        let bytes = export::png_bytes(page)?;
-                        std::fs::write(&path, bytes)
-                            .map_err(|error| format!("{}：{error}", path.display()))?;
-                    }
-                    Ok::<usize, String>(total)
-                })
-                .await;
-            this.update_in(cx, |this, window, cx| match result {
+            let total = output.pages.len();
+            for (index, page) in output.pages.iter().enumerate() {
+                let path = dir.join(export::png_file_stem(document.as_deref(), index, total));
+                let bytes = export::png_bytes(page)?;
+                std::fs::write(&path, bytes)
+                    .map_err(|error| format!("{}：{error}", path.display()))?;
+            }
+            Ok::<usize, String>(total)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            this.update_in(cx, |this, _window, cx| match result {
                 Ok(count) => {
-                    this.compile_status = CompileStatus::Ok(0);
-                    cx.notify();
-                    window.push_notification(
-                        gpui_component::notification::Notification::info(format!(
-                            "已导出 {count} 页 PNG"
-                        )),
+                    this.show_command_notice(
+                        format!("已导出 {count} 页 PNG"),
+                        NoticeKind::Info,
                         cx,
                     );
                 }
                 Err(e) => {
-                    this.compile_status = CompileStatus::Failed(format!("PNG 导出失败：{e}"));
-                    cx.notify();
+                    this.show_command_notice(format!("PNG 导出失败：{e}"), NoticeKind::Error, cx);
                 }
             })
             .ok();
@@ -1546,13 +1914,25 @@ impl WorkspaceView {
         .detach();
     }
 
+    #[doc(hidden)]
+    pub fn export_png_to_directory_for_testing(
+        &mut self,
+        dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.export_png_to_directory(dir, window, cx);
+    }
+
     /// Export the document as a standalone HTML file. HTML export is gated
     /// upstream (see `export::html_export_supported`), so this currently
     /// only reports the limitation; the real path lands with engine support.
     pub fn handle_export_html(&mut self, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
         if !export::html_export_supported() {
-            self.compile_status = CompileStatus::Failed("HTML 导出暂未支持".to_string());
-            cx.notify();
+            self.show_command_notice("HTML 导出暂未支持", NoticeKind::Error, cx);
         }
     }
 
@@ -1564,6 +1944,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.modal_open() {
+            return;
+        }
         let text = self.editor_text(cx);
         let Some((range, _reversed)) = self
             .editor
@@ -1585,9 +1968,12 @@ impl WorkspaceView {
         });
     }
 
-    /// Open the「新建自模板」picker and start prefetching its thumbnails in
-    /// the background; the picker is rebuilt with them once they are ready.
+    /// Open the「新建自模板」picker and prefetch its thumbnails off the UI
+    /// thread; the existing picker is updated in place once they are ready.
     fn open_template_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
         let workspace = cx.entity().downgrade();
         self.template_picker = Some(build_template_picker(workspace.clone(), HashMap::new(), cx));
         let handle = self
@@ -1599,16 +1985,24 @@ impl WorkspaceView {
             .clone();
         window.focus(&handle, cx);
 
-        cx.spawn(async move |this, cx| {
+        let task = cx.background_spawn(async move {
             let mut thumbnails = HashMap::new();
             for meta in crate::templates::all() {
                 if let Some(image) = crate::templates::render_thumbnail(meta.id) {
                     thumbnails.insert(meta.id, image);
                 }
             }
+            thumbnails
+        });
+        cx.spawn(async move |this, cx| {
+            let thumbnails = task.await;
             this.update(cx, |this, cx| {
-                // Applied on the next frame, where the window is available.
-                this.pending_thumbnails = Some(thumbnails);
+                if let Some(picker) = this.template_picker.as_ref() {
+                    picker.update(cx, |picker, cx| {
+                        picker.set_thumbnails(thumbnails);
+                        cx.notify();
+                    });
+                }
                 cx.notify();
             })
             .ok();
@@ -1620,6 +2014,9 @@ impl WorkspaceView {
     /// picker there is no background phase: the palette is built and focused
     /// synchronously, seeded with the recently used colors from settings.
     fn open_color_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
         let workspace = cx.entity().downgrade();
         let recent = self.settings.recent_colors.clone();
         self.color_palette = Some(build_color_palette(workspace, recent, window, cx));
@@ -1638,24 +2035,9 @@ impl WorkspaceView {
         if let Some(path) = self.pending_open.take() {
             self.open_path(path, window, cx);
         }
-        if let (Some(thumbnails), Some(_)) = (
-            self.pending_thumbnails.take(),
-            self.template_picker.as_ref(),
-        ) {
-            let workspace = cx.entity().downgrade();
-            self.template_picker = Some(build_template_picker(workspace, thumbnails, cx));
-            let handle = self
-                .template_picker
-                .as_ref()
-                .expect("picker just built")
-                .read(cx)
-                .focus_handle(cx)
-                .clone();
-            window.focus(&handle, cx);
-            cx.notify();
-        }
         if let Some(path) = self.pending_save_as.take() {
-            self.write_to_path(path, window, cx);
+            let _ = self.write_to_path(path, window, cx);
+            cx.notify();
         }
         if let Some(bytes) = self.pending_pdf.take() {
             let task = cx.prompt_for_new_path(std::path::Path::new(""), None);
@@ -1666,12 +2048,17 @@ impl WorkspaceView {
                 let mut pdf_path = path;
                 pdf_path.set_extension("pdf");
                 let result = std::fs::write(&pdf_path, bytes);
-                this.update(cx, |this, cx| {
-                    this.compile_status = match result {
-                        Ok(()) => CompileStatus::Ok(0),
-                        Err(e) => CompileStatus::Failed(format!("PDF 写入失败：{e}")),
-                    };
-                    cx.notify();
+                this.update(cx, |this, cx| match result {
+                    Ok(()) => {
+                        this.show_command_notice("已导出 PDF", NoticeKind::Info, cx);
+                    }
+                    Err(e) => {
+                        this.show_command_notice(
+                            format!("PDF 写入失败：{e}"),
+                            NoticeKind::Error,
+                            cx,
+                        );
+                    }
                 })
                 .ok();
             })
@@ -1706,6 +2093,9 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.modal_open() {
+            return;
+        }
         if self.settings.symbols_visible == visible {
             return;
         }
@@ -1781,11 +2171,14 @@ impl WorkspaceView {
             ZoomTarget::Editor => self.settings.editor_zoom = change(self.settings.editor_zoom),
             ZoomTarget::Preview => self.settings.zoom = change(self.settings.zoom),
         }
-        self.save_settings();
+        self.schedule_settings_save(cx);
         cx.notify();
     }
 
     pub(crate) fn toggle_diagnostics(&mut self, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
         self.settings.diagnostics_visible = !self.settings.diagnostics_visible;
         self.save_settings();
         cx.notify();
@@ -1800,9 +2193,12 @@ impl WorkspaceView {
     /// current text once so the preview catches up instead of waiting for
     /// the next keystroke;「重新编译」keeps working either way.
     pub(crate) fn toggle_live_preview(&mut self, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
         self.settings.live_preview = !self.settings.live_preview;
         if self.settings.live_preview {
-            self.engine.submit(self.editor_text(cx));
+            self.submit_engine(self.editor_text(cx));
         }
         self.save_settings();
         self.refresh_app_menus(cx);
@@ -2212,10 +2608,11 @@ fn build_template_picker(
                 });
             }
         })
-        .with_on_cancel(move |_, cx| {
+        .with_on_cancel(move |window, cx| {
             if let Some(workspace) = ws_cancel.upgrade() {
                 workspace.update(cx, |this, cx| {
                     this.template_picker = None;
+                    this.focus_editor(window, cx);
                     cx.notify();
                 });
             }
@@ -2313,10 +2710,11 @@ fn build_color_palette(
                 }
             },
         )
-        .with_on_cancel(move |_, cx| {
+        .with_on_cancel(move |window, cx| {
             if let Some(workspace) = ws_cancel.upgrade() {
                 workspace.update(cx, |this, cx| {
                     this.color_palette = None;
+                    this.focus_editor(window, cx);
                     cx.notify();
                 });
             }
@@ -2345,11 +2743,20 @@ impl Render for WorkspaceView {
             .size_full()
             .text_color(theme.foreground)
             .on_action(cx.listener(|this, _: &New, window, cx| {
-                this.load_document(String::new(), None, window, cx);
+                this.guard_unsaved_changes(PendingFileAction::New, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &Open, _, cx| this.handle_open(cx)))
+            .on_action(cx.listener(|this, _: &Open, window, cx| {
+                this.guard_unsaved_changes(PendingFileAction::Open, window, cx);
+            }))
             .on_action(cx.listener(|this, action: &OpenRecent, window, cx| {
-                this.open_recent(action.path.clone(), window, cx)
+                this.guard_unsaved_changes(
+                    PendingFileAction::OpenRecent(action.path.clone()),
+                    window,
+                    cx,
+                );
+            }))
+            .on_action(cx.listener(|this, _: &Quit, window, cx| {
+                this.guard_unsaved_changes(PendingFileAction::Quit, window, cx);
             }))
             .on_action(cx.listener(|this, _: &ClearRecentFiles, _, cx| {
                 this.settings.recent_files.clear();
@@ -2369,7 +2776,10 @@ impl Render for WorkspaceView {
                 cx.listener(|this, _: &ToggleDiagnostics, _, cx| this.toggle_diagnostics(cx)),
             )
             .on_action(cx.listener(|this, _: &RefreshPreview, _, cx| {
-                this.engine.submit(this.editor_text(cx));
+                if this.modal_open() {
+                    return;
+                }
+                this.submit_engine(this.editor_text(cx));
                 this.compile_status = CompileStatus::Compiling;
                 cx.notify();
             }))
@@ -2484,7 +2894,7 @@ impl Render for WorkspaceView {
             }))
             // Wired to the format primitives module and overlay pickers.
             .on_action(cx.listener(|this, _: &NewFromTemplate, window, cx| {
-                this.open_template_picker(window, cx)
+                this.guard_unsaved_changes(PendingFileAction::NewFromTemplate, window, cx);
             }))
             .on_action(
                 cx.listener(|this, _: &TextColor, window, cx| this.open_color_palette(window, cx)),
@@ -2802,6 +3212,43 @@ fn open_typst_docs() {
     }
 }
 
+static DOCUMENT_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Replace a document atomically: write and sync a sibling temp file, then
+/// rename it over the destination. If any step fails, the original file is
+/// left untouched and the temp file is cleaned up.
+pub(crate) fn write_document_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "document.typ".to_string());
+    let sequence = DOCUMENT_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp = path.with_file_name(format!(
+        ".{file_name}.{}.{}.tmp",
+        std::process::id(),
+        sequence
+    ));
+    let result = (|| -> std::io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
 /// Stable-in-process digest of the document text, to tell "edited back to
 /// the saved state" from "edited".
 fn digest(text: &str) -> u64 {
@@ -2884,6 +3331,36 @@ mod tests {
         assert_eq!(saved, digest("= 标题\n"), "same text, same digest");
         assert_ne!(saved, digest("= 标题"), "an edit changes the digest");
         assert_ne!(digest("ab"), digest("ba"));
+    }
+
+    #[test]
+    fn atomic_document_write_replaces_content_without_leaving_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("doc.typ");
+        std::fs::write(&path, "old").unwrap();
+
+        write_document_atomic(&path, "new content").unwrap();
+
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new content");
+        let entries: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(entries.len(), 1, "temp file must be renamed/cleaned up");
+    }
+
+    #[test]
+    fn atomic_document_write_failure_preserves_existing_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("keep"), "original").unwrap();
+
+        assert!(write_document_atomic(&target, "replacement").is_err());
+
+        assert_eq!(
+            std::fs::read_to_string(target.join("keep")).unwrap(),
+            "original"
+        );
+        let entries: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(entries.len(), 1, "failed write must remove its temp file");
     }
 
     #[test]

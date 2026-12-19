@@ -145,6 +145,9 @@ impl WorkspaceView {
             .debug_selector(|| "symbols-drawer".into())
             .role(Role::Complementary)
             .aria_label("符号面板")
+            // Clicks inside the drawer belong to the drawer; without this
+            // they also reach the editor underneath and move its caret.
+            .occlude()
             .relative()
             .h_full()
             .flex_none()
@@ -370,9 +373,15 @@ impl WorkspaceView {
             .is_some_and(|mark| mark.path == name && mark.until > now);
         let group: SharedString = format!("sym-tile-{key}-{name}").into();
         let tile_id = ElementId::Name(format!("sym-{key}-{name}").into());
+        let debug_name = if key == "all" && ix == 0 {
+            "symbol-first-tile".to_string()
+        } else {
+            format!("symbol-tile-{key}-{ix}")
+        };
 
         div()
             .id(tile_id)
+            .debug_selector(move || debug_name.clone())
             .group(group.clone())
             .flex_none()
             .w(px(TILE))

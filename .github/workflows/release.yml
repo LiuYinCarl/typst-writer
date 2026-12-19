@@ -76,6 +76,8 @@ jobs:
           else
             TAG="v${VERSION}-r${GITHUB_RUN_NUMBER}"
           fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "build=${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
       - name: build (release)
@@ -85,14 +87,24 @@ jobs:
         if: runner.os == 'macOS'
         env:
           VERSION: ${{ steps.meta.outputs.version }}
+          BUILD: ${{ steps.meta.outputs.build }}
           TAG: ${{ steps.meta.outputs.tag }}
         run: |
+          test -n "${VERSION}"
+          [[ "${BUILD}" =~ ^[0-9]+$ ]]
           APP="typst-writer-${TAG}-aarch64-apple-darwin"
           mkdir -p "pack/${APP}/Typst-writer.app/Contents/MacOS"
           cp "target/${{ matrix.target }}/release/typst-writer" \
             "pack/${APP}/Typst-writer.app/Contents/MacOS/"
-          sed -e "s/@VERSION@/${VERSION}/" -e "s/@TAG@/${TAG}/" \
+          sed -e "s/@VERSION@/${VERSION}/" -e "s/@BUILD@/${BUILD}/" \
             .github/app-Info.plist > "pack/${APP}/Typst-writer.app/Contents/Info.plist"
+          plutil -lint "pack/${APP}/Typst-writer.app/Contents/Info.plist"
+          SHORT_VERSION="$(plutil -extract CFBundleShortVersionString raw \
+            "pack/${APP}/Typst-writer.app/Contents/Info.plist")"
+          BUNDLE_VERSION="$(plutil -extract CFBundleVersion raw \
+            "pack/${APP}/Typst-writer.app/Contents/Info.plist")"
+          test "${SHORT_VERSION}" = "${VERSION}"
+          test "${BUNDLE_VERSION}" = "${BUILD}"
           codesign --force -s - "pack/${APP}/Typst-writer.app"
           cp README.md LICENSE "pack/${APP}/"
           mkdir -p dist

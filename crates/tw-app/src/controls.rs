@@ -129,7 +129,15 @@ pub(crate) fn with_zoom_gestures(
 
 /// Whether a scroll event is the Command-scroll zoom gesture.
 pub fn is_zoom_scroll(event: &ScrollEvent) -> bool {
-    event.modifiers.platform
+    zoom_modifier_active(event.modifiers, cfg!(target_os = "macos"))
+}
+
+fn zoom_modifier_active(modifiers: gpui::Modifiers, macos: bool) -> bool {
+    if macos {
+        modifiers.platform
+    } else {
+        modifiers.control
+    }
 }
 
 /// Zoom factor implied by a Command-scroll delta: scrolling toward the top
@@ -207,6 +215,22 @@ mod tests {
             },
         );
         assert!(is_zoom_scroll(&commanded));
+    }
+
+    #[test]
+    fn zoom_modifier_follows_platform_convention() {
+        let command = Modifiers {
+            platform: true,
+            ..Modifiers::default()
+        };
+        let control = Modifiers {
+            control: true,
+            ..Modifiers::default()
+        };
+        assert!(zoom_modifier_active(command, true));
+        assert!(!zoom_modifier_active(control, true));
+        assert!(zoom_modifier_active(control, false));
+        assert!(!zoom_modifier_active(command, false));
     }
 
     #[test]
