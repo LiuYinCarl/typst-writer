@@ -3544,6 +3544,219 @@ fn tree_root_stays_with_the_pin_after_its_tab_closes(cx: &mut TestAppContext) {
     );
 }
 
+/// A hand-pinned tree root (「固定目录树根…」) outranks everything: it
+/// holds across tab switches and even while the preview entry is pinned
+/// elsewhere. Unpinning hands the root to the pinned entry's folder, and
+/// dropping that pin too falls back to the active document's folder.
+#[gpui::test]
+fn tree_root_holds_the_manual_pin_across_tabs_and_preview_pins(cx: &mut TestAppContext) {
+    use tw_app::{PinPreviewEntry, UnpinPreviewEntry, UnpinTreeRoot};
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("entry")).unwrap();
+    let main = dir.path().join("entry/main.typ");
+    std::fs::write(&main, "= main\n").unwrap();
+    std::fs::create_dir(dir.path().join("other")).unwrap();
+    let side = dir.path().join("other/side.typ");
+    std::fs::write(&side, "= side\n").unwrap();
+    let entry_dir = dir.path().join("entry");
+
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    open_recent(vcx, main.clone());
+    open_recent(vcx, side.clone());
+    open_tree_panel(&view, vcx);
+    let _ = draw(vcx);
+    let visible = |view: &gpui::Entity<WorkspaceView>, vcx: &mut gpui::VisualTestContext| {
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.tree_visible_paths_for_testing()))
+    };
+    assert!(
+        visible(&view, vcx)
+            .iter()
+            .any(|path| path.ends_with("side.typ")),
+        "without a pin the tree roots at the active document's folder"
+    );
+
+    // Pinning the tree root to the entry folder by hand re-roots the tree
+    // right away, above the active document.
+    vcx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.pin_tree_root_for_testing(entry_dir.clone(), cx)
+        })
+    });
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.pinned_tree_root_for_testing())),
+        Some(entry_dir.clone())
+    );
+    let shown = visible(&view, vcx);
+    assert!(
+        shown.iter().any(|path| path.ends_with("main.typ")),
+        "the manual pin roots the tree at the chosen folder: {shown:?}"
+    );
+    assert!(
+        !shown.iter().any(|path| path.ends_with("side.typ")),
+        "the other folder no longer feeds the tree: {shown:?}"
+    );
+    assert!(
+        vcx.debug_bounds("tree-unpin").is_some(),
+        "unpin button shows"
+    );
+
+    // Switching back to the side tab must not drag the root along: the
+    // manual pin outranks the active document.
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| view.switch_to_tab_for_testing(2, window, cx))
+    });
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    let shown = visible(&view, vcx);
+    assert!(
+        shown.iter().any(|path| path.ends_with("main.typ")),
+        "the manual pin holds across tab switches: {shown:?}"
+    );
+
+    // Even pinning the preview entry to the side document cannot move the
+    // root: the manual pin sits above it in the priority chain.
+    vcx.dispatch_action(PinPreviewEntry);
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.pinned_entry_for_testing())),
+        Some(side.clone()),
+        "the preview entry pin took hold"
+    );
+    let shown = visible(&view, vcx);
+    assert!(
+        shown.iter().any(|path| path.ends_with("main.typ")),
+        "the manual pin outranks the pinned entry: {shown:?}"
+    );
+
+    // Switch to main so the fallback after unpinning is distinguishable:
+    // the active document (main) and the pinned entry (side) then root in
+    // different folders.
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| view.switch_to_tab_for_testing(1, window, cx))
+    });
+    let _ = draw(vcx);
+
+    // Unpinning the tree root falls back to the pinned entry's folder, not
+    // the active document's.
+    vcx.dispatch_action(UnpinTreeRoot);
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.pinned_tree_root_for_testing())),
+        None
+    );
+    let shown = visible(&view, vcx);
+    assert!(
+        shown.iter().any(|path| path.ends_with("side.typ")),
+        "after unpinning, the pinned entry's folder roots the tree: {shown:?}"
+    );
+    assert!(
+        !shown.iter().any(|path| path.ends_with("main.typ")),
+        "the active document must not win while the entry pin holds: {shown:?}"
+    );
+    assert!(
+        vcx.debug_bounds("tree-unpin").is_none(),
+        "unpin button hides"
+    );
+
+    // Dropping the entry pin too falls back to the active document.
+    vcx.dispatch_action(UnpinPreviewEntry);
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    let shown = visible(&view, vcx);
+    assert!(
+        shown.iter().any(|path| path.ends_with("main.typ")),
+        "with no pin left, the active document's folder roots the tree: {shown:?}"
+    );
+}
+
+/// The「固定目录树根…」command drives a directory chooser: the chosen
+/// folder pins the tree (with the unpin button appearing in the header) and
+/// canceling leaves everything untouched. The header button unpins.
+#[gpui::test]
+fn pin_tree_root_command_roots_the_tree_at_the_chosen_folder(cx: &mut TestAppContext) {
+    use tw_app::PinTreeRoot;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("entry")).unwrap();
+    let main = dir.path().join("entry/main.typ");
+    std::fs::write(&main, "= main\n").unwrap();
+    std::fs::create_dir(dir.path().join("other")).unwrap();
+    let side = dir.path().join("other/side.typ");
+    std::fs::write(&side, "= side\n").unwrap();
+    let entry_dir = dir.path().join("entry");
+
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    open_recent(vcx, side.clone());
+    open_tree_panel(&view, vcx);
+    let _ = draw(vcx);
+    let visible = |view: &gpui::Entity<WorkspaceView>, vcx: &mut gpui::VisualTestContext| {
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.tree_visible_paths_for_testing()))
+    };
+    assert!(
+        visible(&view, vcx)
+            .iter()
+            .any(|path| path.ends_with("side.typ")),
+        "the tree starts at the active document's folder"
+    );
+
+    // The command asks for exactly one directory and pins the choice.
+    vcx.dispatch_action(PinTreeRoot);
+    vcx.simulate_path_prompt_response(|options| {
+        assert!(
+            options.directories && !options.files && !options.multiple,
+            "the pin command asks for one directory"
+        );
+        Some(vec![entry_dir.clone()])
+    });
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.pinned_tree_root_for_testing())),
+        Some(entry_dir.clone()),
+        "the chosen folder is pinned"
+    );
+    let shown = visible(&view, vcx);
+    assert!(
+        shown.iter().any(|path| path.ends_with("main.typ")),
+        "the tree re-roots at the chosen folder: {shown:?}"
+    );
+    assert!(
+        vcx.debug_bounds("tree-unpin").is_some(),
+        "unpin button shows"
+    );
+
+    // Canceling the chooser changes nothing.
+    vcx.dispatch_action(PinTreeRoot);
+    vcx.simulate_path_prompt_response(|_| None);
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.pinned_tree_root_for_testing())),
+        Some(entry_dir.clone()),
+        "a canceled dialog keeps the pin"
+    );
+
+    // The header button drops the pin through the same path as the command.
+    let unpin = vcx.debug_bounds("tree-unpin").expect("unpin button");
+    vcx.simulate_click(unpin.center(), Modifiers::none());
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.pinned_tree_root_for_testing())),
+        None,
+        "the header button unpins"
+    );
+    let shown = visible(&view, vcx);
+    assert!(
+        shown.iter().any(|path| path.ends_with("side.typ")),
+        "the tree falls back to the active document's folder: {shown:?}"
+    );
+}
+
 /// Draw until the external-change note appears (or the deadline passes):
 /// the detection re-stats the disk when a compile lands, so the note shows
 /// up one engine round-trip after「重新编译」.

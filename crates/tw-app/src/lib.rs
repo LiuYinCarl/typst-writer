@@ -69,6 +69,10 @@ actions!(
         TogglePreviewSide,
         ToggleSymbols,
         ToggleTree,
+        // Real: fix the directory tree root to a chosen folder (see
+        // tree_panel.rs).
+        PinTreeRoot,
+        UnpinTreeRoot,
         ToggleDiagnostics,
         RefreshPreview,
         ZoomIn,
@@ -433,6 +437,8 @@ pub fn app_menus(settings: &Settings, view: ViewSwitches) -> Vec<Menu> {
                 MenuItem::separator(),
                 MenuItem::action("符号面板", ToggleSymbols),
                 MenuItem::action("目录树", ToggleTree).checked(settings.tree_visible),
+                MenuItem::action("固定目录树根…", PinTreeRoot),
+                MenuItem::action("解除固定目录树根", UnpinTreeRoot),
                 MenuItem::action("诊断面板", ToggleDiagnostics),
                 MenuItem::action("重新编译", RefreshPreview),
                 MenuItem::separator(),
@@ -775,6 +781,8 @@ mod tests {
             "切换预览位置",
             "符号面板",
             "目录树",
+            "固定目录树根…",
+            "解除固定目录树根",
             "诊断面板",
             "重新编译",
             "外观",
