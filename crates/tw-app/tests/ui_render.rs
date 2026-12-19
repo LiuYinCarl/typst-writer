@@ -364,6 +364,45 @@ fn pane_zoom_controls_adjust_editor_and_preview_independently(cx: &mut TestAppCo
 }
 
 #[gpui::test]
+fn zoom_settings_are_debounced_and_persisted(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let settings_path = dir.path().join("settings.json");
+
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        tw_app::register_typst_language(cx);
+        cx.bind_keys(tw_app::key_bindings());
+        cx.set_reduce_motion(true);
+    });
+    let (view, vcx) = cx.add_window_view(|window, cx| {
+        WorkspaceView::with_storage(window, cx, None, Some(settings_path.clone()), None)
+    });
+    vcx.update(|window, cx| view.update(cx, |view, cx| view.focus_editor(window, cx)));
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    let _ = draw(vcx);
+
+    vcx.dispatch_action(tw_app::ZoomIn);
+    vcx.dispatch_action(tw_app::ZoomIn);
+    vcx.run_until_parked();
+    assert!(
+        !settings_path.exists(),
+        "continuous zoom gestures must not write settings synchronously"
+    );
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.zoom_levels()))
+            .0,
+        1.2
+    );
+
+    vcx.executor().advance_clock(Duration::from_millis(250));
+    vcx.run_until_parked();
+    let saved = tw_app::settings::load(&settings_path);
+    assert_eq!(saved.editor_zoom, 1.2);
+    assert_eq!(saved.zoom, 1.0);
+}
+
+#[gpui::test]
 fn preview_pane_exposes_toolbar_actions(cx: &mut TestAppContext) {
     let (_view, vcx) = setup(cx);
     vcx.simulate_resize(size(px(1200.), px(800.)));

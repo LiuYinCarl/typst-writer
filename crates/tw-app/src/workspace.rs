@@ -94,6 +94,8 @@ const AUTO_SAVE_IDLE: Duration = Duration::from_secs(3);
 const AUTO_SAVE_NOTE: Duration = Duration::from_millis(1500);
 /// How long a non-compile command notice remains visible.
 const COMMAND_NOTICE_DURATION: Duration = Duration::from_secs(4);
+/// Coalesce continuous zoom gestures before persisting settings.
+const SETTINGS_SAVE_DEBOUNCE: Duration = Duration::from_millis(200);
 
 /// Compile status shown in the status bar and the preview footer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -296,6 +298,7 @@ pub struct WorkspaceView {
     pub(crate) stats: tw_editor_core::DocStats,
     pub(crate) settings: Settings,
     pub(crate) settings_path: Option<PathBuf>,
+    settings_save_generation: u64,
     pub(crate) catalog: SymbolCatalog,
     pub(crate) usage: tw_symbols::UsageStore,
     pub(crate) usage_path: Option<PathBuf>,
@@ -429,6 +432,7 @@ impl WorkspaceView {
             stats: DocumentBuffer::from_str(DEFAULT_DOC).stats(),
             settings: app_settings,
             settings_path,
+            settings_save_generation: 0,
             catalog: SymbolCatalog::build(),
             usage,
             usage_path,
@@ -1033,9 +1037,25 @@ impl WorkspaceView {
     }
 
     pub fn save_settings(&mut self) {
+        self.settings_save_generation = self.settings_save_generation.wrapping_add(1);
         if let Some(path) = self.settings_path.clone() {
             settings::save(&path, &self.settings).ok();
         }
+    }
+
+    fn schedule_settings_save(&mut self, cx: &mut Context<Self>) {
+        self.settings_save_generation = self.settings_save_generation.wrapping_add(1);
+        let generation = self.settings_save_generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SETTINGS_SAVE_DEBOUNCE).await;
+            this.update(cx, |this, _| {
+                if this.settings_save_generation == generation {
+                    this.save_settings();
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Record `path` at the front of the recent list, persist it, and
@@ -1781,7 +1801,10 @@ impl WorkspaceView {
             PendingFileAction::NewFromTemplate => self.open_template_picker(window, cx),
             PendingFileAction::Open => self.handle_open(cx),
             PendingFileAction::OpenRecent(path) => self.open_recent(path, window, cx),
-            PendingFileAction::Quit => cx.quit(),
+            PendingFileAction::Quit => {
+                self.save_settings();
+                cx.quit();
+            }
         }
     }
 
@@ -2148,7 +2171,7 @@ impl WorkspaceView {
             ZoomTarget::Editor => self.settings.editor_zoom = change(self.settings.editor_zoom),
             ZoomTarget::Preview => self.settings.zoom = change(self.settings.zoom),
         }
-        self.save_settings();
+        self.schedule_settings_save(cx);
         cx.notify();
     }
 
