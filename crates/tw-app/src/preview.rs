@@ -694,6 +694,20 @@ fn handle_page_click(
 mod tests {
     use super::*;
 
+    /// The follow logic assumes the caret debounce outlasts the compile
+    /// debounce, so a keystroke's compile usually lands before the follow
+    /// timer fires. The ordering was previously only stated in a comment;
+    /// this pins it so a constant change cannot silently break it.
+    #[test]
+    fn debounce_ordering_holds() {
+        assert!(
+            CURSOR_SYNC_DEBOUNCE > crate::workspace::COMPILE_DEBOUNCE,
+            "CURSOR_SYNC_DEBOUNCE ({CURSOR_SYNC_DEBOUNCE:?}) must exceed \
+             workspace::COMPILE_DEBOUNCE ({:?})",
+            crate::workspace::COMPILE_DEBOUNCE
+        );
+    }
+
     #[test]
     fn footer_names_the_page_count_or_the_problem() {
         assert_eq!(
