@@ -1616,14 +1616,20 @@ fn auto_save_skips_untitled_documents(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn unsaved_changes_guard_new_and_quit(cx: &mut TestAppContext) {
+fn unsaved_changes_guard_close_and_quit(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let doc = dir.path().join("doc.typ");
     std::fs::write(&doc, "= original\n").unwrap();
 
     let (view, vcx) = setup(cx);
     vcx.simulate_resize(size(px(1200.), px(800.)));
+    // The workspace starts with one demo tab; opening goes to a second one.
     open_recent(vcx, doc.clone());
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.document_count_for_testing())),
+        2,
+        "opening a file adds a tab"
+    );
     vcx.update(|window, cx| {
         view.update(cx, |view, cx| {
             view.editor_entity()
@@ -1633,28 +1639,67 @@ fn unsaved_changes_guard_new_and_quit(cx: &mut TestAppContext) {
     vcx.run_until_parked();
     let dirty_text = vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)));
 
+    // New and Open open their own tab and cannot lose the active edits, so
+    // they must not ask.
     vcx.dispatch_action(tw_app::New);
-    assert!(vcx.has_pending_prompt(), "dirty New must ask first");
-    vcx.simulate_prompt_answer("取消");
+    vcx.run_until_parked();
+    assert!(
+        !vcx.has_pending_prompt(),
+        "a new tab cannot lose the active document: no prompt"
+    );
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, cx| view.document_text_for_testing(2, cx))),
+        Some(String::new()),
+        "New lands in a fresh empty tab"
+    );
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| view.switch_to_tab_for_testing(1, window, cx));
+    });
     vcx.run_until_parked();
     assert_eq!(
         vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx))),
         dirty_text,
-        "cancel must keep the current document"
+        "switching back restores the dirty document untouched"
     );
-    assert!(editor_focused(&view, vcx));
 
-    vcx.dispatch_action(tw_app::New);
-    assert!(vcx.has_pending_prompt());
-    vcx.simulate_prompt_answer("不存储");
+    // Closing the dirty tab asks; cancel keeps it open.
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.request_close_document_for_testing(1, window, cx)
+        });
+    });
     vcx.run_until_parked();
-    assert!(
-        vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)))
-            .is_empty(),
-        "discard should continue to the new document"
+    assert!(vcx.has_pending_prompt(), "dirty close must ask first");
+    vcx.simulate_prompt_answer("取消");
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.document_count_for_testing())),
+        3,
+        "cancel keeps the tab open"
     );
     assert_eq!(std::fs::read_to_string(&doc).unwrap(), "= original\n");
 
+    // Discarding closes without writing.
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.request_close_document_for_testing(1, window, cx)
+        });
+    });
+    assert!(vcx.has_pending_prompt());
+    vcx.simulate_prompt_answer("不存储");
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.document_count_for_testing())),
+        2,
+        "discard closes the tab"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&doc).unwrap(),
+        "= original\n",
+        "discard must not write the file"
+    );
+
+    // Saving through the close prompt writes the file, then closes.
     open_recent(vcx, doc.clone());
     vcx.update(|window, cx| {
         view.update(cx, |view, cx| {
@@ -1664,17 +1709,22 @@ fn unsaved_changes_guard_new_and_quit(cx: &mut TestAppContext) {
     });
     vcx.run_until_parked();
     let text_to_save = vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)));
-    vcx.dispatch_action(tw_app::New);
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.request_close_document_for_testing(2, window, cx)
+        });
+    });
     assert!(vcx.has_pending_prompt());
     vcx.simulate_prompt_answer("存储");
     vcx.run_until_parked();
     assert_eq!(std::fs::read_to_string(&doc).unwrap(), text_to_save);
-    assert!(
-        vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)))
-            .is_empty(),
-        "save should continue to the new document after writing"
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.document_count_for_testing())),
+        2,
+        "save closes the tab after writing"
     );
 
+    // A dirty quit asks; cancelling keeps the app and the document open.
     open_recent(vcx, doc.clone());
     vcx.update(|window, cx| {
         view.update(cx, |view, cx| {
@@ -2637,5 +2687,298 @@ fn insert_table_opens_the_dialog_overlay_and_closes(cx: &mut TestAppContext) {
     assert!(
         vcx.debug_bounds("table-dialog-overlay").is_none(),
         "dialog should close via the test hook"
+    );
+}
+
+/// Poll a view predicate until it holds, so external compile-thread events
+/// (which the parked executor cannot flush) still land. Mirrors the polling
+/// style of `wait_for_version`.
+fn wait_until(
+    view: &gpui::Entity<WorkspaceView>,
+    vcx: &mut gpui::VisualTestContext,
+    what: &str,
+    predicate: impl Fn(&WorkspaceView) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        vcx.run_until_parked();
+        let satisfied = vcx.update(|_, cx| view.read_with(cx, |view, _| predicate(view)));
+        if satisfied {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn document_text(
+    view: &gpui::Entity<WorkspaceView>,
+    vcx: &mut gpui::VisualTestContext,
+    ix: usize,
+) -> String {
+    vcx.update(|_, cx| {
+        view.read_with(cx, |view, cx| {
+            view.document_text_for_testing(ix, cx).unwrap_or_default()
+        })
+    })
+}
+
+/// Two tabs must be fully independent worlds: editing one neither touches
+/// the other's buffer nor its dirty mark, and every tab carries its own
+/// undo history.
+#[gpui::test]
+fn two_tabs_keep_buffers_undo_and_dirty_marks_independent(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let alpha = dir.path().join("alpha.typ");
+    let beta = dir.path().join("beta.typ");
+    std::fs::write(&alpha, "= alpha\n").unwrap();
+    std::fs::write(&beta, "= beta\n").unwrap();
+
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    open_recent(vcx, alpha.clone());
+    open_recent(vcx, beta.clone());
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.document_count_for_testing())),
+        3,
+        "the demo tab plus the two opened documents"
+    );
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.active_tab_for_testing())),
+        2
+    );
+    assert_eq!(document_text(&view, vcx, 1), "= alpha\n");
+    assert_eq!(document_text(&view, vcx, 2), "= beta\n");
+
+    // Edit beta: only beta's dirty mark flips.
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.editor_entity()
+                .update(cx, |editor, cx| editor.insert("X".to_string(), window, cx));
+        });
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.document_dirty_for_testing(1))),
+        Some(false),
+        "alpha stays clean while beta is edited"
+    );
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.document_dirty_for_testing(2))),
+        Some(true)
+    );
+    assert_eq!(document_text(&view, vcx, 1), "= alpha\n");
+
+    // Undo in beta: its own history reverts it, alpha still untouched.
+    vcx.update(|window, cx| view.update(cx, |view, cx| view.focus_editor(window, cx)));
+    vcx.simulate_keystrokes("cmd-z");
+    vcx.run_until_parked();
+    assert_eq!(
+        document_text(&view, vcx, 2),
+        "= beta\n",
+        "undo reverts beta"
+    );
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.document_dirty_for_testing(2))),
+        Some(false),
+        "undo clears beta's dirty mark again"
+    );
+
+    // Edit alpha in its own tab, then return to beta: both keep their state.
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| view.switch_to_tab_for_testing(1, window, cx));
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.editor_entity()
+                .update(cx, |editor, cx| editor.insert("Y".to_string(), window, cx));
+        });
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| view.switch_to_tab_for_testing(2, window, cx));
+    });
+    vcx.run_until_parked();
+    assert_eq!(document_text(&view, vcx, 1), "Y= alpha\n");
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.document_dirty_for_testing(1))),
+        Some(true)
+    );
+    assert_eq!(document_text(&view, vcx, 2), "= beta\n");
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.document_dirty_for_testing(2))),
+        Some(false)
+    );
+}
+
+/// Opening the same path again must not duplicate a tab: the existing one
+/// is focused instead.
+#[gpui::test]
+fn opening_the_same_path_twice_reuses_one_tab(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let alpha = dir.path().join("alpha.typ");
+    std::fs::write(&alpha, "= alpha\n").unwrap();
+
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    open_recent(vcx, alpha.clone());
+    let labels = vcx.update(|_, cx| view.read_with(cx, |view, _| view.tab_labels_for_testing()));
+    assert!(labels.contains(&"alpha.typ".to_string()), "{labels:?}");
+
+    open_recent(vcx, alpha.clone());
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.document_count_for_testing())),
+        2,
+        "the second open reuses the tab"
+    );
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.active_tab_for_testing())),
+        1,
+        "the existing tab is focused"
+    );
+}
+
+/// The tab strip renders one tab per document and its clicks move the whole
+/// active-document context: preview pages, compile diagnostics and the
+/// status-bar statistics all follow the selected tab.
+#[gpui::test]
+fn tab_strip_switch_moves_preview_and_status_to_the_active_document(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let alpha = dir.path().join("alpha.typ");
+    let beta = dir.path().join("beta.typ");
+    // Alpha compiles to a single clean page; beta fails on a missing import.
+    std::fs::write(&alpha, "= 单页\n正文内容\n").unwrap();
+    std::fs::write(&beta, "#include \"no-such-part.typ\"\n").unwrap();
+
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    let _ = draw(vcx);
+    // The demo tab is there before anything is opened.
+    assert!(vcx.debug_bounds("doc-tab-0").is_some(), "demo tab renders");
+
+    open_recent(vcx, alpha.clone());
+    wait_until(&view, vcx, "alpha compile", |view| {
+        matches!(
+            view.compile_status_for_testing(),
+            tw_app::workspace::CompileStatus::Ok(_)
+        )
+    });
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.preview_page_count_for_testing())),
+        1,
+        "the preview shows the active document's pages"
+    );
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.engine_error_count_for_testing())),
+        0
+    );
+    let alpha_stats =
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.active_document_stats_for_testing()));
+
+    open_recent(vcx, beta.clone());
+    wait_until(&view, vcx, "beta compile failure", |view| {
+        view.engine_error_count_for_testing() > 0
+    });
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.preview_page_count_for_testing())),
+        0,
+        "a failed compile leaves the preview empty for this tab"
+    );
+    assert!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.active_document_stats_for_testing()))
+            != alpha_stats,
+        "the status bar reports the active tab's statistics"
+    );
+
+    // Switch back to alpha: pages, errors and stats follow the tab.
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| view.switch_to_tab_for_testing(1, window, cx));
+    });
+    wait_until(&view, vcx, "alpha recompile after the switch", |view| {
+        matches!(
+            view.compile_status_for_testing(),
+            tw_app::workspace::CompileStatus::Ok(_)
+        )
+    });
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.preview_page_count_for_testing())),
+        1
+    );
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.engine_error_count_for_testing())),
+        0
+    );
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.active_document_stats_for_testing())),
+        alpha_stats
+    );
+
+    // And forward to beta again: the failure context comes back with it.
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| view.switch_to_tab_for_testing(2, window, cx));
+    });
+    wait_until(&view, vcx, "beta recompile after the switch", |view| {
+        view.engine_error_count_for_testing() > 0
+    });
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.preview_page_count_for_testing())),
+        0
+    );
+
+    // Clicking the tab strip itself moves the context like the test hook.
+    let _ = draw(vcx);
+    let alpha_tab = vcx.debug_bounds("doc-tab-1").expect("alpha tab bounds");
+    vcx.simulate_click(alpha_tab.center(), Modifiers::none());
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.active_tab_for_testing())),
+        1,
+        "clicking a tab selects it"
+    );
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.editor_text(cx))),
+        "= 单页\n正文内容\n"
+    );
+
+    // The close button on the clean beta tab closes it without a prompt.
+    let beta_close = vcx
+        .debug_bounds("close-tab-2")
+        .expect("close button bounds");
+    vcx.simulate_click(beta_close.center(), Modifiers::none());
+    vcx.run_until_parked();
+    assert!(!vcx.has_pending_prompt(), "closing a clean tab never asks");
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.document_count_for_testing())),
+        2,
+        "the close button removes the tab"
+    );
+}
+
+/// The 关闭标签 command (cmd-w) closes the active tab through the same
+/// guarded path as the close button.
+#[gpui::test]
+fn close_command_closes_the_active_tab(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let alpha = dir.path().join("alpha.typ");
+    std::fs::write(&alpha, "= alpha\n").unwrap();
+
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    open_recent(vcx, alpha.clone());
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.active_tab_for_testing())),
+        1
+    );
+    vcx.dispatch_action(tw_app::Close);
+    vcx.run_until_parked();
+    assert!(
+        !vcx.has_pending_prompt(),
+        "a clean document closes without asking"
+    );
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.document_count_for_testing())),
+        1,
+        "the command closed the active tab"
     );
 }

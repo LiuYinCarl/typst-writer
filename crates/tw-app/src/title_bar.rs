@@ -27,8 +27,9 @@ pub const UNTITLED_NAME: &str = "未命名.typ";
 impl WorkspaceView {
     pub(crate) fn render_title_bar(&self, cx: &Context<Self>) -> TitleBar {
         let theme = cx.theme().clone();
-        let title = document_title(self.file_path.as_deref());
+        let title = document_title(self.active_doc().file_path.as_deref());
         let folder = self
+            .active_doc()
             .file_path
             .as_deref()
             .and_then(Path::parent)
@@ -73,7 +74,7 @@ impl WorkspaceView {
                             .child(folder)
                     }))
                     // The unsaved-changes mark document windows carry.
-                    .when(self.dirty, |this| {
+                    .when(self.active_doc().dirty, |this| {
                         this.child(
                             div()
                                 .id("dirty-marker")
