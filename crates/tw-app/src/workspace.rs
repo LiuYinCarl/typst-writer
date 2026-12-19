@@ -2411,6 +2411,7 @@ impl WorkspaceView {
             ));
 
         let content = v_flex()
+            .size_full()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _: &gpui::MouseDownEvent, window, cx| {

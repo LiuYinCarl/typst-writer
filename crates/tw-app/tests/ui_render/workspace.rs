@@ -355,3 +355,25 @@ fn command_errors_use_a_notice_without_changing_compile_status(cx: &mut TestAppC
     );
     assert!(vcx.debug_bounds("command-notice").is_none());
 }
+
+/// The editor fills the pane down to the footer, and the footer sits at the
+/// pane's bottom edge. Guards the group-container sizing: a wrapper without
+/// an explicit height once collapsed the editor to its content height and
+/// left the rest of the pane painted empty.
+#[gpui::test]
+fn editor_fills_the_pane_down_to_the_footer(cx: &mut TestAppContext) {
+    let (_view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    let _ = draw(vcx);
+
+    let pane = vcx.debug_bounds("editor-pane").expect("editor pane bounds");
+    let footer = vcx.debug_bounds("editor-footer").expect("footer bounds");
+    assert!(
+        (footer.bottom() - pane.bottom()).abs() < px(4.0),
+        "the footer must reach the pane's bottom edge: pane {pane:?}, footer {footer:?}"
+    );
+    assert!(
+        footer.top() > pane.top() + px(200.0),
+        "the editor keeps the space above the footer: pane {pane:?}, footer {footer:?}"
+    );
+}
