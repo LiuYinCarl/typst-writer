@@ -149,8 +149,10 @@ impl WorkspaceView {
     /// editor providers, the preview follow state and the cursor label.
     /// Called after a tab switch or a freshly opened tab. The compile entry
     /// is not the active tab while a pin points elsewhere: the preview keeps
-    /// compiling the pinned document across tab switches.
-    fn activate_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// compiling the pinned document across tab switches. Also the catch-up
+    /// path for the left group when a tab drag between the two groups swaps
+    /// the pointers from the right group's side.
+    pub(crate) fn activate_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ix = self.active;
         let text = self.documents[ix].editor_text(cx);
         self.documents[ix].compile_status = CompileStatus::Compiling;

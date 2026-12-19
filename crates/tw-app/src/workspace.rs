@@ -80,6 +80,7 @@ mod pickers;
 mod pins;
 mod save;
 mod split;
+mod tab_drag;
 mod view_switches;
 
 #[cfg(test)]
@@ -1700,6 +1701,39 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.switch_secondary_tab(ix, window, cx);
+    }
+
+    /// Test hooks that drive a document migration between the two groups
+    /// through the very entry the drag gesture's release lands in.
+    #[doc(hidden)]
+    pub fn move_document_between_groups_for_testing(
+        &mut self,
+        doc_id: u64,
+        target_secondary: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = if target_secondary {
+            PaneFocus::Secondary
+        } else {
+            PaneFocus::Primary
+        };
+        self.move_document_between_groups(doc_id, target, window, cx);
+    }
+
+    /// The stable id of the tab at `ix`, for naming documents in migration
+    /// calls without holding an index.
+    #[doc(hidden)]
+    pub fn document_id_for_testing(&self, ix: usize) -> Option<u64> {
+        self.documents.get(ix).map(|doc| doc.id)
+    }
+
+    /// Which group currently shows the tab at `ix`: `true` for the
+    /// secondary (right) group, `false` for the primary (left) group,
+    /// including background tabs.
+    #[doc(hidden)]
+    pub fn document_group_is_secondary_for_testing(&self, ix: usize) -> bool {
+        self.document_group(ix) == PaneFocus::Secondary
     }
 
     #[doc(hidden)]
