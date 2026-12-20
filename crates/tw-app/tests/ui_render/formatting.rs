@@ -532,3 +532,125 @@ fn insert_table_opens_the_dialog_overlay_and_closes(cx: &mut TestAppContext) {
         "dialog should close via the test hook"
     );
 }
+
+#[gpui::test]
+fn format_toolbar_renders_with_buttons_below_the_tab_strip(cx: &mut TestAppContext) {
+    let (_, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    let _ = draw(vcx);
+
+    let ribbon = vcx
+        .debug_bounds("ribbon")
+        .expect("format toolbar container bounds");
+    assert!(
+        ribbon.size.width > px(0.0) && ribbon.size.height > px(0.0),
+        "the toolbar must be laid out: {ribbon:?}"
+    );
+
+    // One representative button per group: headings, character styles,
+    // math, quick symbols and the insert commands.
+    for name in [
+        "ribbon-heading-1",
+        "ribbon-bold",
+        "ribbon-inline-math",
+        "ribbon-sym-alpha",
+        "ribbon-text-color",
+    ] {
+        let bounds = vcx
+            .debug_bounds(name)
+            .unwrap_or_else(|| panic!("{name} button bounds"));
+        assert!(bounds.size.width > px(0.0), "{name} must be laid out");
+        assert!(
+            bounds.origin.y >= ribbon.origin.y
+                && bounds.origin.y + bounds.size.height <= ribbon.origin.y + ribbon.size.height,
+            "{name} must sit inside the toolbar: button={bounds:?}, ribbon={ribbon:?}"
+        );
+    }
+}
+
+#[gpui::test]
+fn toolbar_bold_button_wraps_the_selection(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+
+    // Type a word and select it (词 = 3 bytes).
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.editor_entity().update(cx, |editor, cx| {
+                editor.set_value("词".to_string(), window, cx);
+                editor.set_selections(vec![(0..3, false)], cx);
+            });
+        });
+    });
+
+    let bold = vcx
+        .debug_bounds("ribbon-bold")
+        .expect("toolbar bold button");
+    vcx.simulate_click(bold.center(), Modifiers::none());
+    vcx.run_until_parked();
+
+    let text = vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)));
+    assert_eq!(
+        text, "*词*",
+        "the ribbon bold button wraps the selection: {text}"
+    );
+    assert!(
+        editor_focused(&view, vcx),
+        "clicking a ribbon button must not steal the editor's focus"
+    );
+}
+
+#[gpui::test]
+fn toolbar_heading_button_turns_the_line_into_a_heading(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+
+    // A two-line document with the first line covered (标题行 = 9 bytes).
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.editor_entity().update(cx, |editor, cx| {
+                editor.set_value("标题行\n正文".to_string(), window, cx);
+                editor.set_selections(vec![(0..9, false)], cx);
+            });
+        });
+    });
+
+    let heading = vcx
+        .debug_bounds("ribbon-heading-1")
+        .expect("toolbar heading button");
+    vcx.simulate_click(heading.center(), Modifiers::none());
+    vcx.run_until_parked();
+
+    let text = vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)));
+    assert!(
+        text.starts_with("= 标题行\n正文"),
+        "the ribbon heading button prefixes the line with `= `: {text}"
+    );
+}
+
+#[gpui::test]
+fn toolbar_symbol_button_inserts_at_the_caret(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.editor_entity().update(cx, |editor, cx| {
+                editor.set_value("A".to_string(), window, cx);
+                editor.set_selections(vec![(1..1, false)], cx);
+            });
+        });
+    });
+
+    let alpha = vcx
+        .debug_bounds("ribbon-sym-alpha")
+        .expect("toolbar alpha button");
+    vcx.simulate_click(alpha.center(), Modifiers::none());
+    vcx.run_until_parked();
+
+    let text = vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)));
+    assert_eq!(
+        text, "Aα",
+        "the ribbon symbol button inserts the character at the caret: {text}"
+    );
+}
