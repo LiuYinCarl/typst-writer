@@ -427,6 +427,12 @@ pub struct WorkspaceView {
     untitled_count: usize,
     /// Last id handed out by [`Self::open_document_tab`].
     next_document_id: u64,
+    /// The layout quadruple the resizable group's persisted slot sizes were
+    /// last derived for (preview side, split direction, both pane
+    /// visibilities). A change clears the group's keyed state: its pixel
+    /// sizes describe the previous axis/side and would stop the slots from
+    /// tiling the container.
+    split_layout_key: Option<(settings::PreviewSide, bool, bool, bool)>,
     pub(crate) cursor_status: Entity<CursorStatus>,
     /// The secondary group's own cursor label: it observes the document the
     /// right group shows, independent of [`Self::cursor_status`], which
@@ -636,6 +642,7 @@ impl WorkspaceView {
             pane_flip: None,
             untitled_count: 1,
             next_document_id: 1,
+            split_layout_key: None,
             cursor_status,
             secondary_cursor_status,
             symbol_query,
@@ -2919,6 +2926,26 @@ impl Render for WorkspaceView {
         }
         if self.pane_flip.is_some() && !cx.has_active_drag() {
             self.pane_flip = None;
+        }
+        // The resizable group persists pixel slot sizes along its current
+        // axis in window-keyed state. A direction flip or a preview side
+        // swap makes those pixel sizes describe the wrong geometry — the
+        // slots stop tiling the container and a gap shows at the window's
+        // edge. A layout change clears the group's state, so the slots
+        // re-derive equal halves on the next layout.
+        let layout_key = (
+            self.settings.preview_side,
+            self.settings.split_vertical,
+            self.settings.editor_visible,
+            self.settings.preview_visible,
+        );
+        if self.split_layout_key != Some(layout_key) {
+            let state =
+                window.use_keyed_state(gpui::ElementId::Name("main-split".into()), cx, |_, _| {
+                    gpui_component::ResizableState::default()
+                });
+            state.update(cx, |state, _| state.clear());
+            self.split_layout_key = Some(layout_key);
         }
 
         // The split area follows the two pane switches: both visible gets
