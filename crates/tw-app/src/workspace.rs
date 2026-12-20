@@ -2524,6 +2524,11 @@ impl WorkspaceView {
                 }),
             )
             .child(tab_strip)
+            // The persistent format toolbar sits between the tab strip and
+            // the document, spanning the group's full width. Its buttons
+            // dispatch the same actions as the menus, so they act on the
+            // focused document without a routing of their own.
+            .child(self.render_format_toolbar(cx))
             .child(div().flex_1().min_h_0().child(editor))
             .child(footer);
 

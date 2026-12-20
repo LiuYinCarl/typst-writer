@@ -238,6 +238,13 @@ impl WorkspaceView {
                     }),
                 )
                 .child(self.render_secondary_tab_strip(cx))
+                // The toolbar shows only where there is document content;
+                // the group's empty placeholder gets none.
+                .when_some(
+                    self.secondary_active
+                        .filter(|&ix| ix < self.documents.len()),
+                    |pane, _| pane.child(self.render_secondary_format_toolbar(cx)),
+                )
                 .child(content)
                 .child(footer)
                 // The highlight paints last, so it stays visible over the
