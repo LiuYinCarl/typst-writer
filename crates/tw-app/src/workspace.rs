@@ -1,4 +1,5 @@
-//! The main workspace: a unified title bar, a split of editor and preview
+//! The main workspace: a unified title bar, the directory tree column
+//! anchored to the window's far left edge, a split of editor and preview
 //! panes each with a footer, the diagnostics panel and the status bar.
 //!
 //! [`WorkspaceView`] is the hub every feature module plugs into. Its core
@@ -2433,63 +2434,45 @@ impl WorkspaceView {
         }
     }
 
-    fn render_editor_pane(
+    /// The editor groups row: the primary group plus, while the split is
+    /// open, the secondary group, arranged by the persisted split
+    /// direction. The row fills the whole main area beside the tree
+    /// column; it carries no tree of its own -- the tree anchors the
+    /// window's far left edge at the workspace root (see
+    /// [`Render::render`](Self::render)), so it stays leftmost no matter
+    /// which side the preview occupies or which panes are visible.
+    fn render_editor_group_row(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let pane = self.render_primary_editor_pane(window, cx);
-        let tree = self.render_tree_panel(window, cx);
-        let vertical = self.settings.split_vertical;
 
-        // The tree is a real column beside the pane, not a layer over it:
-        // an overlay would hide the gutter and the starts of every line.
-        // Opening it pushes the editor aside with the same slide motion.
-        // The secondary group sits beside the left group, so the tree keeps
-        // anchoring the far edge.
-        //
         // Only the pair of group containers follows the split direction:
-        // side by side horizontally, stacked vertically with the left group
-        // on top, while the tree stays put. The main axis decides which
-        // dimension `flex_1` distributes -- width in a row, height in a
-        // column.
-        let row = |column: Option<AnyElement>, extra: Option<Stateful<Div>>| {
-            let mut row = h_flex().size_full();
-            if let Some(column) = column {
-                row = row.child(column);
-            }
-            match extra {
-                Some(secondary) if vertical => {
-                    row = row.child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0()
-                            .child(pane.flex_1().min_h_0())
-                            .child(secondary.flex_1().min_h_0())
-                            .into_any_element(),
-                    );
-                }
-                _ => {
-                    row = row.child(pane.flex_1().min_w_0());
-                    if let Some(extra) = extra {
-                        row = row.child(extra.flex_1().min_w_0());
-                    }
-                }
-            }
-            row.into_any_element()
-        };
-        match (tree, self.split_open) {
-            (Some(column), true) => {
+        // side by side horizontally, stacked vertically with the left
+        // group on top. The main axis decides which dimension `flex_1`
+        // distributes -- width in a row, height in a column.
+        match self.split_open {
+            true if self.settings.split_vertical => {
                 let secondary = self.render_secondary_editor_pane(cx);
-                row(Some(column), Some(secondary))
+                v_flex()
+                    .size_full()
+                    .child(pane.flex_1().min_h_0())
+                    .child(secondary.flex_1().min_h_0())
+                    .into_any_element()
             }
-            (Some(column), false) => row(Some(column), None),
-            (None, true) => {
+            true => {
                 let secondary = self.render_secondary_editor_pane(cx);
-                row(None, Some(secondary))
+                h_flex()
+                    .size_full()
+                    .child(pane.flex_1().min_w_0())
+                    .child(secondary.flex_1().min_w_0())
+                    .into_any_element()
             }
-            (None, false) => row(None, None),
+            false => h_flex()
+                .size_full()
+                .child(pane.flex_1().min_w_0())
+                .into_any_element(),
         }
     }
 
@@ -2934,14 +2917,16 @@ impl Render for WorkspaceView {
         // pair falls back to the editor here as a last defense.
         let body = match (self.settings.editor_visible, self.settings.preview_visible) {
             (true, true) => {
-                let editor_pane = self.render_editor_pane(window, cx).into_any_element();
+                let editor_groups = self.render_editor_group_row(window, cx).into_any_element();
                 let preview_pane = self.render_preview_pane(window, cx).into_any_element();
                 let (left, right) = match self.settings.preview_side {
-                    PreviewSide::Right => (editor_pane, preview_pane),
-                    PreviewSide::Left => (preview_pane, editor_pane),
+                    PreviewSide::Right => (editor_groups, preview_pane),
+                    PreviewSide::Left => (preview_pane, editor_groups),
                 };
                 div()
                     .flex_1()
+                    .h_full()
+                    .min_w_0()
                     .min_h_0()
                     .debug_selector(|| "main-split-container".into())
                     .child(
@@ -2960,17 +2945,31 @@ impl Render for WorkspaceView {
             }
             (editor_visible, _) => {
                 let pane = if editor_visible {
-                    self.render_editor_pane(window, cx).into_any_element()
+                    self.render_editor_group_row(window, cx).into_any_element()
                 } else {
                     self.render_preview_pane(window, cx).into_any_element()
                 };
-                div().flex_1().min_h_0().child(pane)
+                div().flex_1().h_full().min_w_0().min_h_0().child(pane)
             }
         };
 
+        // The directory tree anchors the window's far left edge at the
+        // root level, beside the whole main area: whichever side the
+        // preview occupies and whichever panes are visible, the tree
+        // column never moves out of the leftmost slot, and it spans the
+        // full height between the title bar and the status bar instead of
+        // following the editor pane's own height.
+        let tree = self.render_tree_panel(window, cx);
+        let main_row = h_flex()
+            .flex_1()
+            .min_h_0()
+            .debug_selector(|| "main-row".into())
+            .children(tree)
+            .child(body);
+
         self.assemble_actions(cx)
             .child(self.render_title_bar(cx))
-            .child(body)
+            .child(main_row)
             .when(self.settings.diagnostics_visible, |this| {
                 this.child(self.render_diagnostics_panel(window, cx))
             })

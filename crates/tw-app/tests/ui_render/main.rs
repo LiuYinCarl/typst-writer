@@ -16,6 +16,7 @@ mod search;
 mod split;
 mod symbols;
 mod tabs;
+mod tree_anchor;
 mod workspace;
 
 use std::time::{Duration, Instant};
