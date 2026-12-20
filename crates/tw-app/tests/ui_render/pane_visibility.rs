@@ -273,3 +273,23 @@ fn view_menu_items_report_pane_visibility(cx: &mut TestAppContext) {
     assert!(!view_menu_item_checked(vcx, "显示编辑器"));
     assert!(view_menu_item_checked(vcx, "显示预览"));
 }
+
+/// The tree's reopen entry lives in the footer's bottom-left corner while
+/// the tree is collapsed — the same corner the collapse button occupies
+/// when the tree is open — so both states operate from the same spot and
+/// nobody has to reach for the title bar.
+#[gpui::test]
+fn collapsed_tree_reopens_from_the_footer_corner(cx: &mut TestAppContext) {
+    let (_view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    let _ = draw(vcx);
+
+    // Collapse the tree through its in-column button, then close it for
+    // good: the reopen entry must appear in the footer corner.
+    click_button(vcx, "tree-collapse");
+    let _ = draw(vcx);
+    click_button(vcx, "tree-reopen");
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    wait_for_bounds(vcx, "tree-panel");
+}

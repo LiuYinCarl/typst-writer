@@ -2514,6 +2514,23 @@ impl WorkspaceView {
 
         let footer = pane_footer(cx)
             .debug_selector(|| "editor-footer".into())
+            // With the tree collapsed, its reopen entry takes the window's
+            // bottom-left corner — the same corner the collapse button
+            // occupies inside the tree, so both states are operated from
+            // the same spot instead of reaching for the title bar.
+            .when(!self.settings.tree_visible, |footer| {
+                footer.child(
+                    Button::new("tree-reopen")
+                        .ghost()
+                        .xsmall()
+                        .debug_selector(|| "tree-reopen".to_string())
+                        .icon(crate::assets::Lucide::FolderTree)
+                        .tooltip("展开目录树")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.set_tree_visible(true, window, cx)
+                        })),
+                )
+            })
             // The pane's own collapse entry, leftmost like the preview
             // footer's. The icon follows the side the editor occupies,
             // which is the opposite of the preview's.
