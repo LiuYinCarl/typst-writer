@@ -1,0 +1,79 @@
+name: Bug 报告
+description: 报告一个缺陷（现象、复现步骤、证据）
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提交前请先按 `docs/bug-workflow.md` 确认 bug 是否可复现；截图 / 日志等证据
+        请存入 `docs/bugs/<日期>-<短名>/`，并在下方用仓库相对路径引用（如
+        `![截图](docs/bugs/xxx/shot.png)`）。表单只自动打 `bug` 标签；`confirmed` /
+        `needs-info` 按复现结论补（标签清单与补建见 `docs/bug-workflow.md`）。
+  - type: textarea
+    id: symptom
+    attributes:
+      label: 现象
+      description: 哪里、做了什么、发生了什么；与预期的差异单独一句。
+      placeholder: 在导出页选择「PDF · A4」后闪退。预期应生成 1 页 PDF。
+    validations:
+      required: true
+  - type: textarea
+    id: repro-steps
+    attributes:
+      label: 复现步骤
+      value: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+  - type: dropdown
+    id: repro-status
+    attributes:
+      label: 复现结论
+      description: 无法复现时请在「现象」里补充当时的环境与数据，并打 needs-info 标签。
+      options:
+        - 已复现
+        - 偶现
+        - 无法复现
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望 vs 实际
+      value: |
+        - 期望：
+        - 实际：
+  - type: textarea
+    id: environment
+    attributes:
+      label: 环境
+      value: |
+        - 版本 / build：
+        - 系统 / 设备：
+        - 入口：本地 Debug / TestFlight / App Store / 生产环境：
+  - type: textarea
+    id: evidence
+    attributes:
+      label: 证据
+      description: 截图、日志、触发问题的数据等，用仓库相对路径引用 docs/bugs/ 下的文件。
+      placeholder: "- ![截图](docs/bugs/xxx/shot.png)"
+  - type: dropdown
+    id: suspect-module
+    attributes:
+      label: 疑似模块
+      options:
+        - 未知
+        - 界面 / UI
+        - 数据模型 / 存储
+        - 网络 / 接口
+        - 渲染 / 图形
+        - 导出 / 文件
+        - 订阅 / 支付
+        - 构建与脚本
+  - type: textarea
+    id: extra
+    attributes:
+      label: 其他
+      description: 关联 issue、平台工单号、首次出现的版本等。

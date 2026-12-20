@@ -92,3 +92,13 @@ scripts/coverage.sh 90             # 临时提高覆盖率阈值
 - 合并前门禁全绿：fmt / clippy / test / coverage。
 - 多代理并行开发时按 crate 目录划分所有权，不跨目录改动；workspace 级文件
   （根 Cargo.toml、CI、scripts）由主会话统一维护。
+
+# <!-- bug-workflow: BEGIN -->
+## Bug 流程
+
+用户报告 bug 后按 docs/bug-workflow.md 走：先确认复现；
+
+证据入 docs/bugs/（布局见该目录 README.md）；gh issue 立案；
+
+修复后评论根因与验证结果再关闭。
+
