@@ -11,6 +11,7 @@ pub mod goto_dialog;
 pub mod link_dialog;
 pub mod preview;
 pub mod providers;
+pub mod ribbon;
 pub mod semantic_tokens;
 pub mod settings;
 pub mod status_bar;
