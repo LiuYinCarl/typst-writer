@@ -105,6 +105,27 @@ lucide_icons! {
     File => "file.svg",
     Replace => "replace.svg",
     WholeWord => "whole-word.svg",
+    // Drawn by the format ribbon (see ribbon.rs).
+    AlignCenter => "align-center.svg",
+    AlignLeft => "align-left.svg",
+    AlignRight => "align-right.svg",
+    Bold => "bold.svg",
+    BookOpen => "book-open.svg",
+    CodeXml => "code-xml.svg",
+    Eraser => "eraser.svg",
+    FunctionSquare => "function-square.svg",
+    Heading1 => "heading-1.svg",
+    Heading2 => "heading-2.svg",
+    Image => "image.svg",
+    Italic => "italic.svg",
+    Link => "link.svg",
+    List => "list.svg",
+    ListOrdered => "list-ordered.svg",
+    Palette => "palette.svg",
+    Strikethrough => "strikethrough.svg",
+    Table => "table.svg",
+    TextQuote => "text-quote.svg",
+    Underline => "underline.svg",
 }
 
 /// Asset source that answers with the bundled [`Lucide`] icons.
