@@ -280,7 +280,7 @@ fn view_menu_items_report_pane_visibility(cx: &mut TestAppContext) {
 /// nobody has to reach for the title bar.
 #[gpui::test]
 fn collapsed_tree_reopens_from_the_footer_corner(cx: &mut TestAppContext) {
-    let (view, vcx) = setup(cx);
+    let (_view, vcx) = setup(cx);
     vcx.simulate_resize(size(px(1200.), px(800.)));
     let _ = draw(vcx);
 
