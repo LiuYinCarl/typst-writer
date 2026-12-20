@@ -17,6 +17,10 @@ impl WorkspaceView {
             // insert link): scoped entries rank below the editor's own
             // context, so its cmd-f / ctrl-k keep working while typing.
             .key_context("Workspace")
+            // The root tracks a focus handle of its own, so it can take the
+            // keyboard when the editor pane hides; the dispatch path through
+            // this element is what carries every workspace action.
+            .track_focus(&self.workspace_focus)
             .size_full()
             .text_color(theme.foreground)
             // New and open land in their own tab, so they cannot discard
@@ -81,6 +85,12 @@ impl WorkspaceView {
             .on_action(cx.listener(|this, _: &SaveAs, window, cx| this.handle_save_as(window, cx)))
             .on_action(cx.listener(|this, _: &ExportPdf, _, cx| this.handle_export_pdf(cx)))
             .on_action(cx.listener(|this, _: &TogglePreviewSide, _, cx| this.toggle_side(cx)))
+            .on_action(cx.listener(|this, _: &ToggleEditorPane, window, cx| {
+                this.toggle_editor_pane(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &TogglePreviewPane, window, cx| {
+                this.toggle_preview_pane(window, cx)
+            }))
             .on_action(
                 cx.listener(|this, _: &ToggleSymbols, window, cx| this.toggle_symbols(window, cx)),
             )

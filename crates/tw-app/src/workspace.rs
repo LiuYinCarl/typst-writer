@@ -49,7 +49,8 @@ use tw_typst_engine::{Engine, EngineError, EngineEvent, Severity};
 
 use crate::bridge;
 use crate::controls::{
-    FOOTER_HEIGHT, PANEL_HEADER_HEIGHT, SMALL_TEXT, pane_footer, with_zoom_gestures, zoom_stepper,
+    FOOTER_HEIGHT, PANEL_HEADER_HEIGHT, SMALL_TEXT, pane_footer, pane_hide_button,
+    with_zoom_gestures, zoom_stepper,
 };
 use crate::diagnostics_panel::DiagEntry;
 use crate::settings::{self, PreviewSide, Settings};
@@ -62,10 +63,10 @@ use crate::{
     InsertTable, New, NewFromTemplate, Open, OpenRecent, OpenTypstDocs, OrderedList,
     PinPreviewEntry, PinTreeRoot, Quit, RefreshPreview, Replace, RevealInFinder, Save, SaveAs,
     SetThemeDark, SetThemeLight, SetThemeSystem, SplitHorizontal, SplitVertical, TextColor,
-    ToggleAutoSave, ToggleBold, ToggleDiagnostics, ToggleHighlight, ToggleItalic,
-    ToggleLineNumbers, ToggleLivePreview, TogglePreviewSide, ToggleScrollSync, ToggleSoftWrap,
-    ToggleSplit, ToggleStrike, ToggleSymbols, ToggleTree, ToggleUnderline, UnpinPreviewEntry,
-    UnpinTreeRoot, ViewSwitches, ZoomIn, ZoomOut, ZoomReset,
+    ToggleAutoSave, ToggleBold, ToggleDiagnostics, ToggleEditorPane, ToggleHighlight, ToggleItalic,
+    ToggleLineNumbers, ToggleLivePreview, TogglePreviewPane, TogglePreviewSide, ToggleScrollSync,
+    ToggleSoftWrap, ToggleSplit, ToggleStrike, ToggleSymbols, ToggleTree, ToggleUnderline,
+    UnpinPreviewEntry, UnpinTreeRoot, ViewSwitches, ZoomIn, ZoomOut, ZoomReset,
 };
 use tw_markup::outline::OutlineEntry;
 
@@ -76,6 +77,7 @@ mod documents;
 mod export;
 mod external_change;
 mod lsp;
+mod pane_visibility;
 mod pickers;
 mod pins;
 mod save;
@@ -454,6 +456,12 @@ pub struct WorkspaceView {
     pub(crate) reverse_scroll_baseline_y: f64,
     pub(crate) settings: Settings,
     pub(crate) settings_path: Option<PathBuf>,
+    /// Focus handle of the workspace root. It takes the keyboard whenever
+    /// the editor pane hides (its focused editor unmounts with the pane), so
+    /// window-dispatched actions -- the view menu above all -- keep a
+    /// dispatch path through the workspace's own handlers instead of dying
+    /// on a focus handle that is no longer in the rendered frame.
+    pub(crate) workspace_focus: gpui::FocusHandle,
     settings_save_generation: u64,
     pub(crate) catalog: SymbolCatalog,
     pub(crate) usage: tw_symbols::UsageStore,
@@ -635,6 +643,7 @@ impl WorkspaceView {
             preview_width: Arc::new(Mutex::new(None)),
             settings: app_settings,
             settings_path,
+            workspace_focus: cx.focus_handle(),
             settings_save_generation: 0,
             catalog: SymbolCatalog::build(),
             usage,
@@ -2505,6 +2514,14 @@ impl WorkspaceView {
 
         let footer = pane_footer(cx)
             .debug_selector(|| "editor-footer".into())
+            // The pane's own collapse entry, leftmost like the preview
+            // footer's. The icon follows the side the editor occupies,
+            // which is the opposite of the preview's.
+            .child(pane_hide_button(
+                ZoomTarget::Editor,
+                self.settings.preview_side,
+                cx,
+            ))
             .child(self.cursor_status.clone())
             .child(div().flex_1())
             .child(zoom_stepper(
@@ -2892,30 +2909,51 @@ impl Render for WorkspaceView {
             self.tab_drag = None;
         }
 
-        let editor_pane = self.render_editor_pane(window, cx).into_any_element();
-        let preview_pane = self.render_preview_pane(window, cx).into_any_element();
-        let (left, right) = match self.settings.preview_side {
-            PreviewSide::Right => (editor_pane, preview_pane),
-            PreviewSide::Left => (preview_pane, editor_pane),
+        // The split area follows the two pane switches: both visible gets
+        // the resizable two-panel layout, either pane alone fills the whole
+        // area with no divider. The invariant「至少一个面板可见」keeps
+        // (false, false) unreachable through the commands; a hand-edited
+        // settings file is repaired at load (Settings::sanitized), and that
+        // pair falls back to the editor here as a last defense.
+        let body = match (self.settings.editor_visible, self.settings.preview_visible) {
+            (true, true) => {
+                let editor_pane = self.render_editor_pane(window, cx).into_any_element();
+                let preview_pane = self.render_preview_pane(window, cx).into_any_element();
+                let (left, right) = match self.settings.preview_side {
+                    PreviewSide::Right => (editor_pane, preview_pane),
+                    PreviewSide::Left => (preview_pane, editor_pane),
+                };
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .debug_selector(|| "main-split-container".into())
+                    .child(
+                        h_resizable("main-split")
+                            .child(
+                                resizable_panel()
+                                    .size_range(px(280.0)..px(5000.0))
+                                    .child(left),
+                            )
+                            .child(
+                                resizable_panel()
+                                    .size_range(px(280.0)..px(5000.0))
+                                    .child(right),
+                            ),
+                    )
+            }
+            (editor_visible, _) => {
+                let pane = if editor_visible {
+                    self.render_editor_pane(window, cx).into_any_element()
+                } else {
+                    self.render_preview_pane(window, cx).into_any_element()
+                };
+                div().flex_1().min_h_0().child(pane)
+            }
         };
 
         self.assemble_actions(cx)
             .child(self.render_title_bar(cx))
-            .child(
-                div().flex_1().min_h_0().child(
-                    h_resizable("main-split")
-                        .child(
-                            resizable_panel()
-                                .size_range(px(280.0)..px(5000.0))
-                                .child(left),
-                        )
-                        .child(
-                            resizable_panel()
-                                .size_range(px(280.0)..px(5000.0))
-                                .child(right),
-                        ),
-                ),
-            )
+            .child(body)
             .when(self.settings.diagnostics_visible, |this| {
                 this.child(self.render_diagnostics_panel(window, cx))
             })

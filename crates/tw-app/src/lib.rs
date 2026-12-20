@@ -65,6 +65,11 @@ actions!(
         ExportHtml,
         // View and preview commands.
         TogglePreviewSide,
+        // Real: independent visibility of the editor and preview panes, with
+        // the「至少一个面板可见」invariant (see
+        // workspace/pane_visibility.rs).
+        ToggleEditorPane,
+        TogglePreviewPane,
         // Real: split the editor into two groups over one document pool
         // (see workspace.rs).
         ToggleSplit,
@@ -455,6 +460,8 @@ pub fn app_menus(
             disabled: false,
             items: vec![
                 MenuItem::action("切换预览位置", TogglePreviewSide),
+                MenuItem::action("显示编辑器", ToggleEditorPane).checked(settings.editor_visible),
+                MenuItem::action("显示预览", TogglePreviewPane).checked(settings.preview_visible),
                 MenuItem::action("分屏", ToggleSplit).checked(split_open),
                 MenuItem::submenu(Menu {
                     name: "分屏方向".into(),
@@ -817,6 +824,8 @@ mod tests {
             "大纲",
             "分隔线",
             "切换预览位置",
+            "显示编辑器",
+            "显示预览",
             "分屏",
             "分屏方向",
             "水平",
@@ -870,6 +879,9 @@ mod tests {
         assert!(item_checked(&menus, "视图", "滚动联动"));
         assert!(item_checked(&menus, "视图", "行号"));
         assert!(item_checked(&menus, "视图", "软换行"));
+        // Both panes ship visible, so the pane switches report checked.
+        assert!(item_checked(&menus, "视图", "显示编辑器"));
+        assert!(item_checked(&menus, "视图", "显示预览"));
         // The directory tree ships open; the other panels start closed.
         assert!(item_checked(&menus, "视图", "目录树"));
         // The split starts closed too.
@@ -909,6 +921,8 @@ mod tests {
             scroll_sync: false,
             tree_visible: true,
             split_vertical: true,
+            editor_visible: true,
+            preview_visible: false,
             ..Settings::default()
         };
         let view = ViewSwitches {
@@ -922,6 +936,9 @@ mod tests {
         assert!(!item_checked(&menus, "视图", "行号"));
         assert!(item_checked(&menus, "视图", "软换行"));
         assert!(item_checked(&menus, "视图", "目录树"));
+        // The pane switches report exactly the visibility they were given.
+        assert!(item_checked(&menus, "视图", "显示编辑器"));
+        assert!(!item_checked(&menus, "视图", "显示预览"));
         assert!(item_checked(&menus, "视图", "分屏"));
         assert!(!submenu_checked(&menus, "分屏方向", "水平"));
         assert!(submenu_checked(&menus, "分屏方向", "垂直"));

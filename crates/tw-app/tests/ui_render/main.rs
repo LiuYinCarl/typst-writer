@@ -9,6 +9,7 @@
 
 mod files;
 mod formatting;
+mod pane_visibility;
 mod panels;
 mod preview_follow;
 mod search;

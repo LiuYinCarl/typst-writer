@@ -10,7 +10,7 @@ use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::{ActiveTheme, Disableable, Sizable, h_flex};
 
 use crate::assets::Lucide;
-use crate::settings::{MAX_ZOOM, MIN_ZOOM, ZOOM_STEP};
+use crate::settings::{MAX_ZOOM, MIN_ZOOM, PreviewSide, ZOOM_STEP};
 use crate::workspace::{WorkspaceView, ZoomTarget};
 use crate::{ZoomIn, ZoomOut};
 
@@ -105,6 +105,43 @@ fn step_button(
         .disabled(!enabled)
         .tooltip_with_action(tooltip, action, None)
         .on_click(cx.listener(move |this, _, _, cx| this.adjust_zoom(target, delta, cx)))
+}
+
+/// The collapse quick button of a pane footer, placed leftmost: clicking it
+/// hides the pane it lives in. The icon is the panel-close mark of the side
+/// that pane currently occupies (the editor sits opposite the preview), so
+/// the arrow reads as folding that side away. This button only ever hides;
+/// a hidden pane brings its footer down with it, and showing the pane
+/// again is the toolbar buttons' and the view menu's job.
+pub(crate) fn pane_hide_button(
+    target: ZoomTarget,
+    side: PreviewSide,
+    cx: &mut Context<WorkspaceView>,
+) -> Button {
+    let (icon, tooltip, selector) = match (target, side) {
+        (ZoomTarget::Preview, PreviewSide::Right) => {
+            (Lucide::PanelRightClose, "隐藏预览", "preview-hide")
+        }
+        (ZoomTarget::Preview, PreviewSide::Left) => {
+            (Lucide::PanelLeftClose, "隐藏预览", "preview-hide")
+        }
+        (ZoomTarget::Editor, PreviewSide::Right) => {
+            (Lucide::PanelLeftClose, "隐藏编辑器", "editor-hide")
+        }
+        (ZoomTarget::Editor, PreviewSide::Left) => {
+            (Lucide::PanelRightClose, "隐藏编辑器", "editor-hide")
+        }
+    };
+    Button::new(gpui::ElementId::Name(selector.into()))
+        .ghost()
+        .xsmall()
+        .debug_selector(move || selector.to_string())
+        .icon(icon)
+        .tooltip(tooltip)
+        .on_click(cx.listener(move |this, _, window, cx| match target {
+            ZoomTarget::Editor => this.set_editor_visible(false, window, cx),
+            ZoomTarget::Preview => this.set_preview_visible(false, window, cx),
+        }))
 }
 
 /// Give a pane the system's zoom gestures: Command-scroll and pinch both

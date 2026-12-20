@@ -17,7 +17,8 @@ use crate::assets::Lucide;
 use crate::controls::SMALL_TEXT;
 use crate::workspace::WorkspaceView;
 use crate::{
-    BlockMath, ExportPdf, ToggleDiagnostics, TogglePreviewSide, ToggleSymbols, ToggleTree,
+    BlockMath, ExportPdf, ToggleDiagnostics, ToggleEditorPane, TogglePreviewPane,
+    TogglePreviewSide, ToggleSymbols, ToggleTree,
 };
 
 /// Height of the unified title bar.
@@ -129,6 +130,22 @@ impl WorkspaceView {
         } else {
             theme.warning
         };
+        // The pane switches' icons follow both the visibility (close marks
+        // a pane that can be folded away, open one that can come back) and
+        // the side that pane occupies: the preview takes the preview_side
+        // side, the editor the opposite one.
+        let editor_icon = match (self.settings.editor_visible, self.settings.preview_side) {
+            (true, crate::settings::PreviewSide::Right) => Lucide::PanelLeftClose,
+            (true, crate::settings::PreviewSide::Left) => Lucide::PanelRightClose,
+            (false, crate::settings::PreviewSide::Right) => Lucide::PanelLeftOpen,
+            (false, crate::settings::PreviewSide::Left) => Lucide::PanelRightOpen,
+        };
+        let preview_icon = match (self.settings.preview_visible, self.settings.preview_side) {
+            (true, crate::settings::PreviewSide::Right) => Lucide::PanelRightClose,
+            (true, crate::settings::PreviewSide::Left) => Lucide::PanelLeftClose,
+            (false, crate::settings::PreviewSide::Right) => Lucide::PanelRightOpen,
+            (false, crate::settings::PreviewSide::Left) => Lucide::PanelLeftOpen,
+        };
 
         h_flex()
             .flex_none()
@@ -154,6 +171,26 @@ impl WorkspaceView {
                     Some(self.settings.symbols_visible),
                 )
                 .on_click(cx.listener(|this, _, window, cx| this.toggle_symbols(window, cx))),
+            )
+            .child(
+                Self::toolbar_button(
+                    "btn-editor-toggle",
+                    editor_icon,
+                    "显示/隐藏编辑器",
+                    &ToggleEditorPane,
+                    Some(self.settings.editor_visible),
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_editor_pane(window, cx))),
+            )
+            .child(
+                Self::toolbar_button(
+                    "btn-preview-toggle",
+                    preview_icon,
+                    "显示/隐藏预览",
+                    &TogglePreviewPane,
+                    Some(self.settings.preview_visible),
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_preview_pane(window, cx))),
             )
             .child(
                 Self::toolbar_button(
