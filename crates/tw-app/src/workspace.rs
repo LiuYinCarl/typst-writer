@@ -422,6 +422,10 @@ pub struct WorkspaceView {
     /// In-flight preview footer drag that flips the preview's side, `None`
     /// while no gesture is running. See [`pane_flip::PaneFlipDrag`].
     pub(crate) pane_flip: Option<pane_flip::PaneFlipDrag>,
+    /// In-flight preview pan gesture, `None` while no press is anchored on
+    /// the preview scroll area. See
+    /// [`crate::preview::PreviewPanDrag`].
+    pub(crate) preview_pan: Option<crate::preview::PreviewPanDrag>,
     /// How many untitled documents have been created; mints unique
     /// synthetic URIs and tab labels.
     untitled_count: usize,
@@ -640,6 +644,7 @@ impl WorkspaceView {
             focused_pane: PaneFocus::Primary,
             tab_drag: None,
             pane_flip: None,
+            preview_pan: None,
             untitled_count: 1,
             next_document_id: 1,
             split_layout_key: None,
@@ -890,6 +895,9 @@ impl WorkspaceView {
         self.page_bounds.lock().unwrap().clear();
         self.preview_scroll
             .set_offset(gpui::point(px(0.0), px(0.0)));
+        // The anchored offset of a running pan describes the previous
+        // output; the gesture dies with it.
+        self.preview_pan = None;
         self.synced_cursor_byte = None;
         self.scheduled_cursor_byte = None;
         self.reverse_scroll_version += 1;
@@ -2379,6 +2387,22 @@ impl WorkspaceView {
     #[doc(hidden)]
     pub fn preview_scroll_y(&self) -> f32 {
         f32::from(self.preview_scroll.offset().y)
+    }
+
+    /// Horizontal scroll offset of the preview viewport (nonzero only when
+    /// zoomed pages overflow the pane width), exposed for UI verification.
+    #[doc(hidden)]
+    pub fn preview_scroll_x(&self) -> f32 {
+        f32::from(self.preview_scroll.offset().x)
+    }
+
+    /// Horizontal scroll extent of the preview viewport: how far the
+    /// content box reaches past its right edge. Zero means the horizontal
+    /// overflow never entered the scroll extent, so no input could pan to
+    /// it. Exposed for UI verification.
+    #[doc(hidden)]
+    pub fn preview_scroll_max_x(&self) -> f32 {
+        f32::from(self.preview_scroll.max_offset().x)
     }
 
     /// Cursor-follow internals for UI verification: the last attempted

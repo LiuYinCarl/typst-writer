@@ -20,6 +20,20 @@ const PAGE_PADDING: f32 = 24.0;
 const PAGE_GAP: f32 = 20.0;
 /// Width assumed before the pane has been measured.
 const FALLBACK_PANE_WIDTH: f32 = 560.0;
+/// Pointer displacement above which a press turns into a pan instead of a
+/// click. Larger than the framework's own drag threshold (2 px) so a shaky
+/// click still lands as a click-to-source jump.
+const PAN_LIFT_THRESHOLD_PX: f64 = 4.0;
+
+/// In-flight preview pan: where the press anchored in window coordinates
+/// and the scroll offset at that moment. `lifted` flips once the pointer
+/// passes [`PAN_LIFT_THRESHOLD_PX`], which turns the gesture from a
+/// candidate click into a pan.
+pub(crate) struct PreviewPanDrag {
+    anchor_position: gpui::Point<Pixels>,
+    anchor_offset: gpui::Point<Pixels>,
+    lifted: bool,
+}
 
 impl WorkspaceView {
     pub(crate) fn render_preview_pane(
@@ -70,7 +84,35 @@ impl WorkspaceView {
                                 return;
                             }
                             this.note_preview_user_scroll(cx);
-                        })),
+                        }))
+                        // Press-drag pans the viewport on both axes -- the one
+                        // input path a desktop mouse has to reach zoomed
+                        // overflow. The release is judged in `end_preview_pan`:
+                        // past the lift threshold it was a pan, below it the
+                        // gesture stays a click-to-source jump. A release that
+                        // lands outside the pane's bounds clears the gesture
+                        // through the out listener.
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, event: &gpui::MouseDownEvent, _, _| {
+                                this.begin_preview_pan(event.position);
+                            }),
+                        )
+                        .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
+                            this.drag_preview_pan(event, cx);
+                        }))
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|this, event: &gpui::MouseUpEvent, window, cx| {
+                                this.end_preview_pan(event.position, window, cx);
+                            }),
+                        )
+                        .on_mouse_up_out(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, _| {
+                                this.cancel_preview_pan();
+                            }),
+                        ),
                     ZoomTarget::Preview,
                     cx,
                 )
@@ -98,7 +140,16 @@ impl WorkspaceView {
                     .inset_0(),
                 )
                 .child(
+                    // The scrollable content box is as wide as its widest
+                    // page: a stretched box only overflows visually, the
+                    // paint clamp would zero every horizontal pan, and no
+                    // input (wheel or drag) could ever reach the sides.
+                    // flex_none keeps the explicit width -- the default
+                    // shrink would squeeze the box back to the viewport.
                     v_flex()
+                        .debug_selector(|| "preview-content".into())
+                        .flex_none()
+                        .w(self.preview_content_width())
                         .p(px(PAGE_PADDING))
                         .gap(px(PAGE_GAP))
                         .children(self.render_pages(&pages, &bounds_store, cx)),
@@ -153,7 +204,6 @@ impl WorkspaceView {
         cx: &mut gpui::Context<Self>,
     ) -> Vec<gpui::AnyElement> {
         let theme = cx.theme().clone();
-        let view = cx.entity().downgrade();
         // Display width: measured pane width minus padding, clamped; a
         // sensible default applies before the first measurement lands.
         let pane_w = self.preview_pane_content_width();
@@ -166,7 +216,6 @@ impl WorkspaceView {
             let (display_w, display_h) =
                 crate::bridge::display_page_size(pane_w, zoom as f32, w_pt, h_pt);
             let page_bounds = Arc::clone(bounds_store);
-            let view = view.clone();
             items.push(
                 div()
                     .id(gpui::ElementId::Name(format!("page-{i}").into()))
@@ -201,19 +250,10 @@ impl WorkspaceView {
                             .object_fit(gpui::ObjectFit::Fill)
                             .rounded(px(3.0)),
                     )
-                    .on_mouse_down(MouseButton::Left, {
-                        let index = i;
-                        let page_bounds = Arc::clone(bounds_store);
-                        let view = view.clone();
-                        move |event: &gpui::MouseDownEvent, window, cx| {
-                            let bounds = page_bounds.lock().unwrap().get(index).copied().flatten();
-                            let position = event.position;
-                            view.update(cx, |this, cx| {
-                                handle_page_click(this, index, bounds, position, window, cx);
-                            })
-                            .ok();
-                        }
-                    })
+                    // Press handling lives on the scroll area above: it owns
+                    // the pan gesture and the below-threshold click-to-source
+                    // jump, which it resolves through the page bounds the
+                    // canvas here records.
                     .into_any_element(),
             );
         }
@@ -230,6 +270,115 @@ impl WorkspaceView {
             );
         }
         items
+    }
+
+    /// Width of the preview's scrollable content box: the widest page's
+    /// display width, at least the pane content width, plus the side
+    /// padding. Pages narrower than the pane center against the pane width
+    /// through their auto margins, exactly as before; a zoomed page wider
+    /// than the pane widens the box, which is what puts its overflow into
+    /// the scroll extent in the first place.
+    fn preview_content_width(&self) -> Pixels {
+        let pane_w = self.preview_pane_content_width();
+        let zoom = f64::from(self.settings.zoom);
+        let widest = self
+            .entry_page_sizes()
+            .iter()
+            .map(|(w_pt, h_pt)| {
+                let (w, _) = crate::bridge::display_page_size(pane_w, zoom as f32, *w_pt, *h_pt);
+                w
+            })
+            .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+            .unwrap_or(pane_w);
+        if widest > pane_w {
+            widest + px(2.0 * PAGE_PADDING)
+        } else {
+            pane_w + px(2.0 * PAGE_PADDING)
+        }
+    }
+
+    /// Anchor a press on the scroll area as a pan candidate. The release
+    /// still decides: below the lift threshold it is a click-to-source
+    /// jump, past it the gesture has been panning since the pointer crossed.
+    fn begin_preview_pan(&mut self, position: gpui::Point<Pixels>) {
+        self.preview_pan = Some(PreviewPanDrag {
+            anchor_position: position,
+            anchor_offset: self.preview_scroll.offset(),
+            lifted: false,
+        });
+    }
+
+    /// Fold one pointer move into the in-flight pan. Below the lift
+    /// threshold nothing moves yet, so a shaky click never reads as a drag;
+    /// past it the scroll offset tracks the press anchor, which makes the
+    /// content follow the pointer on both axes -- the only input path a
+    /// desktop mouse has to reach zoomed overflow. Each applied move arms
+    /// the same settle timer as a wheel burst, with the baseline recorded
+    /// before the offset moves, so a finished pan feeds the reverse editor
+    /// follow exactly like scrolling does.
+    fn drag_preview_pan(&mut self, event: &gpui::MouseMoveEvent, cx: &mut gpui::Context<Self>) {
+        // Take the gesture out of the field while it is being judged, so
+        // the sync and scroll calls below can borrow the view; every path
+        // puts it back unless the gesture ended.
+        let Some(mut pan) = self.preview_pan.take() else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            // The button came up while the pointer was outside the pane's
+            // listeners; wherever it happened, the gesture is over.
+            return;
+        }
+        let delta = event.position - pan.anchor_position;
+        if !pan.lifted {
+            if delta.magnitude() <= PAN_LIFT_THRESHOLD_PX {
+                self.preview_pan = Some(pan);
+                return;
+            }
+            pan.lifted = true;
+        }
+        self.note_preview_user_scroll(cx);
+        self.preview_scroll.set_offset(pan.anchor_offset + delta);
+        self.preview_pan = Some(pan);
+        cx.notify();
+    }
+
+    /// Close the pan on a release inside the pane. A lifted gesture was a
+    /// pan and ends there. A release that never lifted is a click, which
+    /// jumps to the source under the pointer through the page bounds the
+    /// paint pass records -- the same jump the pages used to handle on
+    /// press themselves.
+    fn end_preview_pan(
+        &mut self,
+        position: gpui::Point<Pixels>,
+        window: &mut Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        let Some(pan) = self.preview_pan.take() else {
+            return;
+        };
+        if pan.lifted {
+            return;
+        }
+        let hit = self
+            .page_bounds
+            .lock()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .find_map(|(index, slot)| {
+                let bounds = (*slot)?;
+                bounds.contains(&position).then_some((index, bounds))
+            });
+        let Some((index, bounds)) = hit else {
+            return;
+        };
+        handle_page_click(self, index, Some(bounds), position, window, cx);
+    }
+
+    /// Drop the pan gesture without judging it: the release landed outside
+    /// the pane's bounds, or a recompile made the anchored offset stale.
+    fn cancel_preview_pan(&mut self) {
+        self.preview_pan = None;
     }
 
     /// Width available to a page: the measured pane width minus the side

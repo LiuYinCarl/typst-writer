@@ -13,6 +13,7 @@ mod pane_flip;
 mod pane_visibility;
 mod panels;
 mod preview_follow;
+mod preview_pan;
 mod search;
 mod split;
 mod split_fill;
@@ -375,6 +376,12 @@ fn editor_cursor_byte(
     vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_entity().read(cx).cursor()))
 }
 
+/// The preview viewport's horizontal scroll offset, read through the live
+/// entity (only nonzero when zoomed pages overflow the pane width).
+fn preview_scroll_x(view: &gpui::Entity<WorkspaceView>, vcx: &mut gpui::VisualTestContext) -> f32 {
+    vcx.update(|_, cx| view.read_with(cx, |view, _| view.preview_scroll_x()))
+}
+
 /// Wheel-scroll the preview pane by `dy` pixel units (negative scrolls
 /// toward the later pages). The pointer is parked over the pane first so
 /// the hit test routes the event there, and the offset is left clamped by
@@ -395,6 +402,20 @@ fn wheel_preview(vcx: &mut gpui::VisualTestContext, dy: f32) {
         touch_phase: TouchPhase::Moved,
         source: ScrollSource::default(),
     });
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+}
+
+/// Zoom the preview in with `clicks` stepper presses (one step per click).
+/// Zoomed pages overflow the pane width, which is the shape of content a
+/// drag-to-pan gesture exists for.
+fn zoom_preview_in(vcx: &mut gpui::VisualTestContext, clicks: usize) {
+    for _ in 0..clicks {
+        let button = vcx
+            .debug_bounds("preview-zoom-in")
+            .expect("preview zoom-in");
+        vcx.simulate_click(button.center(), Modifiers::none());
+    }
     vcx.run_until_parked();
     let _ = draw(vcx);
 }
