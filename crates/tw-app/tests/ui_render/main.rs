@@ -14,6 +14,8 @@ mod panels;
 mod preview_follow;
 mod search;
 mod split;
+mod split_fill;
+mod split_fill_probe;
 mod symbols;
 mod tabs;
 mod tree_anchor;
