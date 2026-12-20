@@ -503,9 +503,13 @@ impl WorkspaceView {
         self.set_tree_visible(visible, window, cx);
     }
 
-    /// The directory tree as a layer over the editor pane, or `None` while
-    /// it is fully hidden. Same slide-in treatment as the symbol panel,
-    /// anchored to the pane's left edge.
+    /// The directory tree as the window's leftmost column, mounted at the
+    /// workspace root beside the whole main area, or `None` while it is
+    /// fully hidden. Same slide-in treatment as the symbol panel: the
+    /// column widens with the slide progress, pushing the main area aside
+    /// instead of covering it. The tree lives outside the editor pane and
+    /// the preview pane, so its position is independent of the preview
+    /// side and of the panes' visibility.
     pub(crate) fn render_tree_panel(
         &mut self,
         window: &mut Window,
@@ -681,9 +685,10 @@ impl WorkspaceView {
                 .flex_none()
                 .h_full()
                 .overflow_hidden()
-                // The column widens with the slide progress, so the editor
-                // pane is pushed aside instead of covered: the gutter and
-                // the line starts stay readable while the tree is open.
+                // The column widens with the slide progress, so the main
+                // area beside it is pushed aside instead of covered: the
+                // gutter and the line starts stay readable while the tree
+                // is open.
                 .w(px(PANEL_WIDTH * progress))
                 .child(h_flex().size_full().justify_start().child(panel))
                 .into_any_element(),

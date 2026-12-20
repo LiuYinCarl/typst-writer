@@ -155,7 +155,7 @@ fn editor_only_layout_fills_the_width_without_a_divider(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
-fn preview_only_layout_fills_the_width_and_keeps_rendering(cx: &mut TestAppContext) {
+fn preview_only_layout_keeps_the_tree_and_fills_the_rest(cx: &mut TestAppContext) {
     let (_view, vcx) = setup(cx);
     vcx.simulate_resize(size(px(1200.), px(800.)));
     wait_for_bounds(vcx, "page-0");
@@ -163,21 +163,30 @@ fn preview_only_layout_fills_the_width_and_keeps_rendering(cx: &mut TestAppConte
     vcx.dispatch_action(tw_app::ToggleEditorPane);
     vcx.run_until_parked();
     let _ = draw(vcx);
+    // The tree is anchored at the window root, independent of the editor
+    // pane: it stays in the leftmost slot, and the preview fills the rest.
+    let tree = vcx
+        .debug_bounds("tree-panel")
+        .expect("tree stays in preview-only");
     let preview = vcx
         .debug_bounds("preview-pane")
-        .expect("preview pane fills alone");
+        .expect("preview pane fills beside the tree");
     assert!(
-        (preview.size.width - px(1200.)).abs() < px(2.0),
-        "the preview takes the whole width: {preview:?}"
+        vcx.debug_bounds("editor-pane").is_none(),
+        "the editor pane is hidden"
     );
-    assert!(vcx.debug_bounds("editor-pane").is_none());
     assert!(
         vcx.debug_bounds("main-split-container").is_none(),
         "a single pane has no split, hence no divider"
     );
-    // The tree lives inside the editor area, so it hides with it; the
-    // preview keeps compiling and painting pages.
-    assert!(vcx.debug_bounds("tree-panel").is_none());
+    assert!(
+        (tree.size.width + preview.size.width - px(1200.)).abs() < px(4.0),
+        "tree and preview share the width: tree {tree:?}, preview {preview:?}"
+    );
+    assert!(
+        (preview.left() - tree.right()).abs() < px(2.0),
+        "the preview starts at the tree's right edge: tree {tree:?}, preview {preview:?}"
+    );
     wait_for_bounds(vcx, "page-0");
 
     // Showing the editor again restores the dual layout with the tree.

@@ -184,6 +184,22 @@ fn preview_follow_retries_when_compile_finishes_after_the_cursor_timer(cx: &mut 
     }
 }
 
+/// Zoom the preview in twice (zoom 1.2). At the default zoom the eight
+/// pages are shorter than the viewport, so the fully scrolled viewport
+/// center would sit in the inter-page margin past the last page's top,
+/// where no source position exists for the reverse follow to resolve.
+/// Taller pages keep that center over the last page's text.
+fn zoom_preview_in_twice(vcx: &mut gpui::VisualTestContext) {
+    for _ in 0..2 {
+        let button = vcx
+            .debug_bounds("preview-zoom-in")
+            .expect("preview zoom-in");
+        vcx.simulate_click(button.center(), Modifiers::none());
+    }
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+}
+
 #[gpui::test]
 fn preview_scroll_reverse_syncs_the_editor_without_moving_the_caret(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -197,14 +213,16 @@ fn preview_scroll_reverse_syncs_the_editor_without_moving_the_caret(cx: &mut Tes
     // page-7 bounds exist only once the opened eight-page output landed.
     wait_for_version(&view, vcx, 1);
     wait_for_bounds(vcx, "page-7");
-    let _ = draw(vcx);
+    zoom_preview_in_twice(vcx);
 
     let caret_before = editor_cursor_byte(&view, vcx);
     let editor_before = editor_scroll_y(&view, vcx);
     let preview_before = preview_scroll_y(&view, vcx);
 
     // Wheel the preview toward the last page: the offset must move right
-    // away, while the editor stays put until the preview has settled.
+    // away, while the editor stays put until the preview has settled. The
+    // burst overshoots the scroll end (like a hard trackpad fling), so the
+    // final offset is the paint clamp of the content extent.
     wheel_preview(vcx, -3000.0);
     let preview_after_wheel = preview_scroll_y(&view, vcx);
     assert!(
@@ -259,6 +277,7 @@ fn preview_reverse_sync_respects_the_toggle(cx: &mut TestAppContext) {
     open_recent(vcx, doc);
     wait_for_version(&view, vcx, 1);
     wait_for_bounds(vcx, "page-7");
+    zoom_preview_in_twice(vcx);
     let _ = draw(vcx);
 
     // Sync off: wheeling still scrolls the preview, but the editor viewport
@@ -296,7 +315,9 @@ fn preview_reverse_sync_respects_the_toggle(cx: &mut TestAppContext) {
         "the toggle should turn scroll sync back on"
     );
     let caret_before = editor_cursor_byte(&view, vcx);
-    wheel_preview(vcx, -2400.0);
+    // Same fling as the first reverse-sync test: the burst overshoots into
+    // the scroll end, whose viewport center sits over the last page's text.
+    wheel_preview(vcx, -3000.0);
     let preview_on = preview_scroll_y(&view, vcx);
     assert!(
         preview_on < preview_after_wheel - 100.0,

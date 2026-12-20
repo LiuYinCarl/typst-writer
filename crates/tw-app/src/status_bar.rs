@@ -47,6 +47,7 @@ impl WorkspaceView {
 
         h_flex()
             .flex_none()
+            .debug_selector(|| "status-bar".into())
             .items_center()
             .h(px(STATUS_BAR_HEIGHT))
             .px_3()
