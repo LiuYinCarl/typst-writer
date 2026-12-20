@@ -10,7 +10,9 @@ use gpui::{
 };
 use gpui_component::{ActiveTheme, v_flex};
 
-use crate::controls::{SMALL_TEXT, is_zoom_scroll, pane_footer, with_zoom_gestures, zoom_stepper};
+use crate::controls::{
+    SMALL_TEXT, is_zoom_scroll, pane_footer, pane_hide_button, with_zoom_gestures, zoom_stepper,
+};
 use crate::workspace::{CompileStatus, WorkspaceView, ZoomTarget};
 
 /// Space around and between pages, in logical pixels.
@@ -105,6 +107,13 @@ impl WorkspaceView {
             .child(
                 pane_footer(cx)
                     .debug_selector(|| "preview-footer".into())
+                    // The pane's own collapse entry, leftmost like the
+                    // editor footer's.
+                    .child(pane_hide_button(
+                        ZoomTarget::Preview,
+                        self.settings.preview_side,
+                        cx,
+                    ))
                     .child(
                         div()
                             .text_size(px(SMALL_TEXT))

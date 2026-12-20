@@ -50,6 +50,8 @@ const MOTION: Duration = Duration::from_millis(220);
 const ROW_HEIGHT: f32 = 24.0;
 /// Extra left padding per depth level.
 const DEPTH_INDENT: f32 = 14.0;
+/// Height of the collapse strip pinned under the tree.
+const COLLAPSE_STRIP_HEIGHT: f32 = 28.0;
 
 /// What a scanned file-system entry is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -650,6 +652,28 @@ impl WorkspaceView {
                     })),
             );
         }
+
+        // The bottom collapse strip: a short bar along the panel's lower
+        // edge with its own「收起目录树」button, so the tree can be folded
+        // from inside it as well as through the header's close button.
+        panel = panel.child(
+            h_flex()
+                .flex_none()
+                .h(px(COLLAPSE_STRIP_HEIGHT))
+                .items_center()
+                .px(px(6.0))
+                .child(
+                    Button::new("tree-collapse")
+                        .ghost()
+                        .xsmall()
+                        .debug_selector(|| "tree-collapse".to_string())
+                        .icon(Lucide::PanelLeftClose)
+                        .tooltip_with_action("收起目录树", &ToggleTree, None)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.set_tree_visible(false, window, cx)
+                        })),
+                ),
+        );
 
         Some(
             div()

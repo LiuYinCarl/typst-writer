@@ -49,7 +49,8 @@ use tw_typst_engine::{Engine, EngineError, EngineEvent, Severity};
 
 use crate::bridge;
 use crate::controls::{
-    FOOTER_HEIGHT, PANEL_HEADER_HEIGHT, SMALL_TEXT, pane_footer, with_zoom_gestures, zoom_stepper,
+    FOOTER_HEIGHT, PANEL_HEADER_HEIGHT, SMALL_TEXT, pane_footer, pane_hide_button,
+    with_zoom_gestures, zoom_stepper,
 };
 use crate::diagnostics_panel::DiagEntry;
 use crate::settings::{self, PreviewSide, Settings};
@@ -2513,6 +2514,14 @@ impl WorkspaceView {
 
         let footer = pane_footer(cx)
             .debug_selector(|| "editor-footer".into())
+            // The pane's own collapse entry, leftmost like the preview
+            // footer's. The icon follows the side the editor occupies,
+            // which is the opposite of the preview's.
+            .child(pane_hide_button(
+                ZoomTarget::Editor,
+                self.settings.preview_side,
+                cx,
+            ))
             .child(self.cursor_status.clone())
             .child(div().flex_1())
             .child(zoom_stepper(
