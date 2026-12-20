@@ -667,7 +667,7 @@ impl WorkspaceView {
                         .ghost()
                         .xsmall()
                         .debug_selector(|| "tree-collapse".to_string())
-                        .icon(Lucide::PanelLeftClose)
+                        .icon(Lucide::FolderTree)
                         .tooltip_with_action("收起目录树", &ToggleTree, None)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.set_tree_visible(false, window, cx)
