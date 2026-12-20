@@ -2381,6 +2381,22 @@ impl WorkspaceView {
         f32::from(self.preview_scroll.offset().y)
     }
 
+    /// Horizontal scroll offset of the preview viewport (nonzero only when
+    /// zoomed pages overflow the pane width), exposed for UI verification.
+    #[doc(hidden)]
+    pub fn preview_scroll_x(&self) -> f32 {
+        f32::from(self.preview_scroll.offset().x)
+    }
+
+    /// Horizontal scroll extent of the preview viewport: how far the
+    /// content box reaches past its right edge. Zero means the horizontal
+    /// overflow never entered the scroll extent, so no input could pan to
+    /// it. Exposed for UI verification.
+    #[doc(hidden)]
+    pub fn preview_scroll_max_x(&self) -> f32 {
+        f32::from(self.preview_scroll.max_offset().x)
+    }
+
     /// Cursor-follow internals for UI verification: the last attempted
     /// cursor byte, the viewport's scroll range and the viewport height.
     #[doc(hidden)]
