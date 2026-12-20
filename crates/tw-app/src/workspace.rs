@@ -422,6 +422,10 @@ pub struct WorkspaceView {
     /// In-flight preview footer drag that flips the preview's side, `None`
     /// while no gesture is running. See [`pane_flip::PaneFlipDrag`].
     pub(crate) pane_flip: Option<pane_flip::PaneFlipDrag>,
+    /// In-flight preview pan gesture, `None` while no press is anchored on
+    /// the preview scroll area. See
+    /// [`crate::preview::PreviewPanDrag`].
+    pub(crate) preview_pan: Option<crate::preview::PreviewPanDrag>,
     /// How many untitled documents have been created; mints unique
     /// synthetic URIs and tab labels.
     untitled_count: usize,
@@ -640,6 +644,7 @@ impl WorkspaceView {
             focused_pane: PaneFocus::Primary,
             tab_drag: None,
             pane_flip: None,
+            preview_pan: None,
             untitled_count: 1,
             next_document_id: 1,
             split_layout_key: None,
@@ -890,6 +895,9 @@ impl WorkspaceView {
         self.page_bounds.lock().unwrap().clear();
         self.preview_scroll
             .set_offset(gpui::point(px(0.0), px(0.0)));
+        // The anchored offset of a running pan describes the previous
+        // output; the gesture dies with it.
+        self.preview_pan = None;
         self.synced_cursor_byte = None;
         self.scheduled_cursor_byte = None;
         self.reverse_scroll_version += 1;
