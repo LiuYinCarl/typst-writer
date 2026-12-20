@@ -55,6 +55,13 @@ pub struct DocumentViewOverride {
 #[serde(default)]
 pub struct Settings {
     pub preview_side: PreviewSide,
+    /// Whether the source editor pane is shown. The commands that flip this
+    /// keep the invariant「至少一个面板可见」: they never let this and
+    /// [`Self::preview_visible`] both be false.
+    pub editor_visible: bool,
+    /// Whether the preview pane is shown, subject to the same invariant as
+    /// [`Self::editor_visible`].
+    pub preview_visible: bool,
     pub diagnostics_visible: bool,
     /// Preview zoom multiplier applied on top of fit-width.
     pub zoom: f32,
@@ -107,6 +114,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             preview_side: PreviewSide::Right,
+            editor_visible: true,
+            preview_visible: true,
             diagnostics_visible: false,
             zoom: 1.0,
             editor_zoom: 1.0,
@@ -131,6 +140,12 @@ impl Settings {
     pub fn sanitized(mut self) -> Self {
         self.zoom = clamped_zoom(self.zoom);
         self.editor_zoom = clamped_zoom(self.editor_zoom);
+        // The pane switches cannot both be off; a hand-edited file that
+        // hides both is repaired by keeping the editor, the primary
+        // surface, so the window always has something to render.
+        if !self.editor_visible && !self.preview_visible {
+            self.editor_visible = true;
+        }
         // Recent colors written by the app are already canonical and newest
         // first; a hand-edited file may hold anything, so re-normalize while
         // keeping the stored order, dropping duplicates (first occurrence
@@ -296,6 +311,9 @@ mod tests {
     fn defaults_are_sane() {
         let s = Settings::default();
         assert_eq!(s.preview_side, PreviewSide::Right);
+        // Both panes ship visible; the commands keep at least one on.
+        assert!(s.editor_visible);
+        assert!(s.preview_visible);
         assert!(!s.diagnostics_visible);
         assert_eq!(s.zoom, 1.0);
         assert_eq!(s.editor_zoom, 1.0);
@@ -318,6 +336,8 @@ mod tests {
         let path = dir.path().join("settings.json");
         let s = Settings {
             preview_side: PreviewSide::Left,
+            editor_visible: true,
+            preview_visible: false,
             diagnostics_visible: true,
             zoom: 1.5,
             editor_zoom: 1.2,
@@ -436,6 +456,61 @@ mod tests {
         assert!(loaded.recent_files.is_empty());
         // View overrides written before the list existed load empty too.
         assert!(loaded.document_view_overrides.is_empty());
+    }
+
+    #[test]
+    fn legacy_settings_load_without_pane_visibility_fields() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "preview_side": "Right",
+                "diagnostics_visible": false,
+                "zoom": 1.0
+            }"#,
+        )
+        .unwrap();
+        let loaded = load(&path);
+        // Files written before the pane switches existed show both panes.
+        assert!(loaded.editor_visible);
+        assert!(loaded.preview_visible);
+        // A file that hides both is repaired at load time: the editor, the
+        // primary surface, stays.
+        std::fs::write(
+            &path,
+            r#"{
+                "preview_side": "Right",
+                "editor_visible": false,
+                "preview_visible": false
+            }"#,
+        )
+        .unwrap();
+        let loaded = load(&path);
+        assert!(loaded.editor_visible);
+        assert!(!loaded.preview_visible);
+    }
+
+    #[test]
+    fn sanitize_restores_the_editor_when_both_panes_are_hidden() {
+        let s = Settings {
+            editor_visible: false,
+            preview_visible: false,
+            ..Settings::default()
+        };
+        let sanitized = s.sanitized();
+        assert!(sanitized.editor_visible);
+        assert!(!sanitized.preview_visible);
+
+        // A single hidden pane is left alone.
+        let s = Settings {
+            editor_visible: true,
+            preview_visible: false,
+            ..Settings::default()
+        };
+        let sanitized = s.sanitized();
+        assert!(sanitized.editor_visible);
+        assert!(!sanitized.preview_visible);
     }
 
     #[test]
