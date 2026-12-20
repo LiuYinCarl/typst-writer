@@ -78,6 +78,7 @@ mod documents;
 mod export;
 mod external_change;
 mod lsp;
+mod pane_flip;
 mod pane_visibility;
 mod pickers;
 mod pins;
@@ -92,6 +93,9 @@ use self::cursor_history::CursorHistory;
 use self::external_change::DiskSnapshot;
 #[cfg(test)]
 use self::external_change::{disk_differs, snapshot_differs};
+pub(crate) use self::pane_flip::{
+    PaneSlot, draggable_preview_footer, pane_flip_drop_target, pane_flip_highlight,
+};
 use self::tab_drag::{draggable_tab, drop_target_pane, tab_drag_highlight};
 
 /// Document shown for a new/empty workspace.
@@ -415,6 +419,9 @@ pub struct WorkspaceView {
     /// In-flight tab drag between the two groups, `None` while no gesture
     /// is running. See [`tab_drag::TabDragMove`].
     pub(crate) tab_drag: Option<tab_drag::TabDragMove>,
+    /// In-flight preview footer drag that flips the preview's side, `None`
+    /// while no gesture is running. See [`pane_flip::PaneFlipDrag`].
+    pub(crate) pane_flip: Option<pane_flip::PaneFlipDrag>,
     /// How many untitled documents have been created; mints unique
     /// synthetic URIs and tab labels.
     untitled_count: usize,
@@ -626,6 +633,7 @@ impl WorkspaceView {
             secondary_active: None,
             focused_pane: PaneFocus::Primary,
             tab_drag: None,
+            pane_flip: None,
             untitled_count: 1,
             next_document_id: 1,
             cursor_status,
@@ -2904,9 +2912,13 @@ impl Render for WorkspaceView {
         // A drag that ended outside both groups (or outside the window,
         // whose release never reaches a pane) leaves its state behind once
         // the framework has cleared the active drag: drop it here, so no
-        // later release over a pane can mistake itself for the drop.
+        // later release over a pane can mistake itself for the drop. The
+        // pane flip drag follows the same rule.
         if self.tab_drag.is_some() && !cx.has_active_drag() {
             self.tab_drag = None;
+        }
+        if self.pane_flip.is_some() && !cx.has_active_drag() {
+            self.pane_flip = None;
         }
 
         // The split area follows the two pane switches: both visible gets
@@ -2917,11 +2929,43 @@ impl Render for WorkspaceView {
         // pair falls back to the editor here as a last defense.
         let body = match (self.settings.editor_visible, self.settings.preview_visible) {
             (true, true) => {
-                let editor_groups = self.render_editor_group_row(window, cx).into_any_element();
-                let preview_pane = self.render_preview_pane(window, cx).into_any_element();
+                // The two slots double as pane flip drop targets while the
+                // preview footer drag is in flight: each claims its own
+                // hover, and the hovered slot paints a translucent accent
+                // overlay as the drop indicator. The release lands in the
+                // capture phase on the slots, so the panes' own mouse
+                // handling cannot swallow the drop.
+                let editor_area = pane_flip_drop_target(
+                    self.render_editor_group_row(window, cx),
+                    PaneSlot::Editor,
+                    cx,
+                )
+                .when(self.pane_flip_hovering(PaneSlot::Editor), |area| {
+                    area.child(pane_flip_highlight(
+                        cx.theme().accent,
+                        "pane-flip-highlight-editor",
+                    ))
+                });
+                let preview_area = pane_flip_drop_target(
+                    self.render_preview_pane(window, cx),
+                    PaneSlot::Preview,
+                    cx,
+                )
+                .when(self.pane_flip_hovering(PaneSlot::Preview), |area| {
+                    area.child(pane_flip_highlight(
+                        cx.theme().accent,
+                        "pane-flip-highlight-preview",
+                    ))
+                });
                 let (left, right) = match self.settings.preview_side {
-                    PreviewSide::Right => (editor_groups, preview_pane),
-                    PreviewSide::Left => (preview_pane, editor_groups),
+                    PreviewSide::Right => (
+                        editor_area.into_any_element(),
+                        preview_area.into_any_element(),
+                    ),
+                    PreviewSide::Left => (
+                        preview_area.into_any_element(),
+                        editor_area.into_any_element(),
+                    ),
                 };
                 div()
                     .flex_1()

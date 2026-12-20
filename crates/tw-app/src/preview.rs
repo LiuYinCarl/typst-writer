@@ -6,14 +6,14 @@ use std::sync::Arc;
 use gpui::{
     Bounds, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels,
     ScrollEvent, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, canvas,
-    div, hsla, point, px,
+    div, hsla, point, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{ActiveTheme, v_flex};
 
 use crate::controls::{
     SMALL_TEXT, is_zoom_scroll, pane_footer, pane_hide_button, with_zoom_gestures, zoom_stepper,
 };
-use crate::workspace::{CompileStatus, WorkspaceView, ZoomTarget};
+use crate::workspace::{CompileStatus, WorkspaceView, ZoomTarget, draggable_preview_footer};
 
 /// Space around and between pages, in logical pixels.
 const PAGE_PADDING: f32 = 24.0;
@@ -105,33 +105,44 @@ impl WorkspaceView {
                 ),
             )
             .child(
-                pane_footer(cx)
-                    .debug_selector(|| "preview-footer".into())
-                    // The pane's own collapse entry, leftmost like the
-                    // editor footer's.
-                    .child(pane_hide_button(
-                        ZoomTarget::Preview,
-                        self.settings.preview_side,
-                        cx,
-                    ))
-                    .child(
-                        div()
-                            .text_size(px(SMALL_TEXT))
-                            .text_color(if failed {
-                                theme.danger
-                            } else {
-                                theme.muted_foreground
-                            })
-                            .child(footer_text),
-                    )
-                    .child(div().flex_1())
-                    .child(zoom_stepper(
-                        "preview",
-                        "渲染区",
-                        self.settings.zoom,
-                        ZoomTarget::Preview,
-                        cx,
-                    )),
+                // The footer strip doubles as the flip handle: dragging it
+                // to the other half of the window moves the preview there
+                // (see `workspace::pane_flip`). The handle is the strip
+                // itself, so the zoom gestures on the scroll area above
+                // never compete for the same press; while the drag is in
+                // flight the handle dims, marking the source it was
+                // lifted from.
+                draggable_preview_footer(
+                    pane_footer(cx)
+                        .debug_selector(|| "preview-footer".into())
+                        .when(self.pane_flip.is_some(), |footer| footer.opacity(0.45))
+                        // The pane's own collapse entry, leftmost like the
+                        // editor footer's.
+                        .child(pane_hide_button(
+                            ZoomTarget::Preview,
+                            self.settings.preview_side,
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(SMALL_TEXT))
+                                .text_color(if failed {
+                                    theme.danger
+                                } else {
+                                    theme.muted_foreground
+                                })
+                                .child(footer_text),
+                        )
+                        .child(div().flex_1())
+                        .child(zoom_stepper(
+                            "preview",
+                            "渲染区",
+                            self.settings.zoom,
+                            ZoomTarget::Preview,
+                            cx,
+                        )),
+                    cx,
+                ),
             )
     }
 
