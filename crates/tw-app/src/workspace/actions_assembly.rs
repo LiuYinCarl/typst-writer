@@ -23,6 +23,7 @@ impl WorkspaceView {
             .track_focus(&self.workspace_focus)
             .size_full()
             .text_color(theme.foreground)
+            .on_action(cx.listener(Self::accept_completion))
             // New and open land in their own tab, so they cannot discard
             // the current document and need no confirmation.
             .on_action(cx.listener(|this, _: &New, window, cx| {

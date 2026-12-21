@@ -736,7 +736,11 @@ fn client_capabilities() -> Value {
             "hover": { "contentFormat": ["markdown", "plaintext"] },
             "completion": {
                 "completionItem": {
-                    "snippetSupport": false,
+                    // tinymist answers every request in snippet format
+                    // regardless of this flag (verified 2026-12-21); the
+                    // app bridge expands snippets before insertion, so the
+                    // advertised capability is honest.
+                    "snippetSupport": true,
                     "documentationFormat": ["markdown", "plaintext"]
                 }
             },
