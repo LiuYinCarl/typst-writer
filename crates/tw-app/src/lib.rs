@@ -9,6 +9,7 @@ pub mod diagnostics_panel;
 pub mod export;
 pub mod goto_dialog;
 pub mod link_dialog;
+pub mod logger;
 pub mod preview;
 pub mod providers;
 pub mod ribbon;
@@ -142,6 +143,8 @@ actions!(
         // Help menu.
         OpenTypstDocs,
         About,
+        // Real: Tab confirms an open completion menu (see workspace.rs).
+        AcceptCompletion,
     ]
 );
 
@@ -293,6 +296,22 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         InsertLink,
         Some("Workspace"),
     ));
+    // Completion keys scope to the editor-mode context so they never
+    // shadow Tab or Ctrl+Space in other text fields (search, dialogs).
+    // Tab confirms an open completion menu; with the menu closed the
+    // action re-dispatches the editor's own inline indent, preserving its
+    // behavior. Ctrl+Space summons the menu by hand (the editor registers
+    // the ShowCompletions handler).
+    keys.push(KeyBinding::new(
+        "tab",
+        AcceptCompletion,
+        Some("Input && mode == editor"),
+    ));
+    keys.push(KeyBinding::new(
+        "ctrl-space",
+        gpui_component::input::ShowCompletions,
+        Some("Input && mode == editor"),
+    ));
     keys
 }
 
@@ -396,6 +415,11 @@ pub fn app_menus(
                 MenuItem::separator(),
                 MenuItem::action("查找…", Find),
                 MenuItem::action("替换…", Replace),
+                MenuItem::separator(),
+                // Completion: Tab confirms while the menu is open (and
+                // indents as before when it is not), Ctrl+Space summons it.
+                MenuItem::action("确认补全", AcceptCompletion),
+                MenuItem::action("唤起补全", gpui_component::input::ShowCompletions),
             ],
         },
         Menu {

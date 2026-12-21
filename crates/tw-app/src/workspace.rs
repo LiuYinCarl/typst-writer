@@ -970,6 +970,43 @@ impl WorkspaceView {
             .update(cx, |editor, cx| editor.focus(window, cx));
     }
 
+    /// Tab with an open completion menu confirms the highlighted item, by
+    /// dispatching the editor's own Enter through its focus (the editor
+    /// routes Enter to the completion menu while one is open, so the
+    /// accept path is exactly the Enter-accept path). With no menu open,
+    /// Tab re-dispatches the editor's inline indent so its existing
+    /// behavior is unchanged. Everything else -- no editor focused, a
+    /// read-only buffer -- keeps the editor's own responses.
+    fn accept_completion(
+        &mut self,
+        _: &crate::AcceptCompletion,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The binding rides the "Input" context, which any text field
+        // carries (search fields, dialogs). Only the document editor owns
+        // this gesture; everywhere else Tab does nothing rather than
+        // reaching into an unrelated buffer.
+        let editor = self.focus_doc().editor.clone();
+        let focus = editor.read(cx).focus_handle(cx).clone();
+        if !focus.is_focused(window) {
+            return;
+        }
+        let menu_open = editor.read(cx).completion_menu_state().open;
+        if menu_open {
+            focus.dispatch_action(
+                &gpui_component::input::Enter {
+                    secondary: false,
+                    shift: false,
+                },
+                window,
+                cx,
+            );
+        } else {
+            focus.dispatch_action(&gpui_component::input::IndentInline, window, cx);
+        }
+    }
+
     /// Open the editor's built-in search overlay; `replace_mode` adds the
     /// replacement row. The overlay focuses its query field on the frame
     /// that follows, seeds the query from the selection, and hands focus
