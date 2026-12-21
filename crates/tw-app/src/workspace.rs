@@ -2426,6 +2426,13 @@ impl WorkspaceView {
         f32::from(self.preview_scroll.offset().y)
     }
 
+    /// Whether the tinymist subprocess is connected and providers are
+    /// attached, exposed for UI verification of the completion round trip.
+    #[doc(hidden)]
+    pub fn lsp_ready(&self) -> bool {
+        self.lsp_bridge_ready
+    }
+
     /// Horizontal scroll offset of the preview viewport (nonzero only when
     /// zoomed pages overflow the pane width), exposed for UI verification.
     #[doc(hidden)]

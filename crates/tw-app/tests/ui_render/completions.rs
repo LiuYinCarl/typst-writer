@@ -203,3 +203,83 @@ fn ctrl_space_summons_the_menu_without_a_trigger(cx: &mut TestAppContext) {
         "the summoned menu lists the provider's items: {items}"
     );
 }
+
+/// The real round trip: the harness spawns the actual tinymist subprocess,
+/// an opened disk document rides the same provider attachment the app
+/// takes, and typing a trigger character must surface server-backed items
+/// in the menu. Skips where tinymist is not installed (CI runners).
+#[gpui::test]
+fn tinymist_completions_arrive_when_typing_a_trigger(cx: &mut TestAppContext) {
+    if std::process::Command::new("tinymist")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        return; // no language server on PATH: nothing to exercise here
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let doc = dir.path().join("e2e.typ");
+    std::fs::write(
+        &doc,
+        "#set page(width: 400pt, height: 300pt, margin: 10pt)\n\n\n",
+    )
+    .unwrap();
+
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    open_recent(vcx, doc);
+
+    // The server rides a real process: poll its readiness instead of
+    // assuming a parked executor sees it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        vcx.run_until_parked();
+        let ready = vcx.update(|_, cx| view.read_with(cx, |view, _| view.lsp_ready()));
+        if ready {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "tinymist never became ready"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let _ = draw(vcx);
+    }
+    let _ = draw(vcx);
+
+    // Type the trigger character and a prefix; the server-backed menu must
+    // open with figure completions reachable through the prefix.
+    vcx.simulate_keystrokes("#fig");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        vcx.run_until_parked();
+        let _ = draw(vcx);
+        let (open, items) = menu_state(&view, vcx);
+        if open && items > 0 {
+            let labels = vcx.update(|_, cx| {
+                view.read_with(cx, |view, _| {
+                    view.editor_entity()
+                        .read(cx)
+                        .completion_menu_state()
+                        .items
+                        .iter()
+                        .map(|item| item.label.to_string())
+                        .collect::<Vec<_>>()
+                })
+            });
+            let matched = labels.iter().filter(|l| l.contains("fig")).count();
+            assert!(
+                matched > 0,
+                "the menu must offer figure completions from tinymist: {labels:?}"
+            );
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "typing a trigger character must open the menu with server items \
+             (open={open}, items={items})"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
