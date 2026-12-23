@@ -17,6 +17,10 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Pinned tinymist build bundled into every release artifact (AGENTS.md
+  # "版本锁定纪律"); keep in step with the typst lock and run the full gate
+  # when bumping, since upstream minors carry breaking changes.
+  TINYMIST_VERSION: v0.15.14
 
 jobs:
   gate:
@@ -44,10 +48,13 @@ jobs:
         include:
           - os: macos-15
             target: aarch64-apple-darwin
+            tinymist_asset: tinymist-aarch64-apple-darwin.tar.gz
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
+            tinymist_asset: tinymist-x86_64-unknown-linux-gnu.tar.gz
           - os: windows-latest
             target: x86_64-pc-windows-msvc
+            tinymist_asset: tinymist-x86_64-pc-windows-msvc.zip
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -83,6 +90,38 @@ jobs:
       - name: build (release)
         run: cargo build --release -p tw-app --target ${{ matrix.target }}
 
+      # Fetch the pinned tinymist build and verify it against the upstream
+      # checksum manifest before it goes anywhere near a package.
+      - name: download bundled tinymist
+        env:
+          TINYMIST_ASSET: ${{ matrix.tinymist_asset }}
+        run: |
+          test -n "${TINYMIST_VERSION}"
+          mkdir -p .tinymist
+          curl -fsSL --retry 3 -o ".tinymist/${TINYMIST_ASSET}" \
+            "https://github.com/Myriad-Dreamin/tinymist/releases/download/${TINYMIST_VERSION}/${TINYMIST_ASSET}"
+          curl -fsSL --retry 3 -o .tinymist/sha256.sum \
+            "https://github.com/Myriad-Dreamin/tinymist/releases/download/${TINYMIST_VERSION}/sha256.sum"
+          grep "${TINYMIST_ASSET}\$" .tinymist/sha256.sum > .tinymist/want.sum
+          test -s .tinymist/want.sum
+          if command -v sha256sum > /dev/null 2>&1; then
+            (cd .tinymist && sha256sum -c want.sum)
+          else
+            (cd .tinymist && shasum -a 256 -c want.sum)
+          fi
+          if [[ "${TINYMIST_ASSET}" == *.zip ]]; then
+            mkdir -p .tinymist/extract
+            powershell -NoProfile -Command \
+              "Expand-Archive -Path '.tinymist/${TINYMIST_ASSET}' -DestinationPath '.tinymist/extract' -Force"
+            SERVER="$(find .tinymist/extract -type f -name tinymist.exe)"
+          else
+            tar -xzf ".tinymist/${TINYMIST_ASSET}" -C .tinymist
+            SERVER="$(find .tinymist -type f -name tinymist)"
+          fi
+          test -n "${SERVER}" && test -f "${SERVER}"
+          mv "${SERVER}" .tinymist/tinymist
+          chmod +x .tinymist/tinymist
+
       - name: package (macOS .app bundle)
         if: runner.os == 'macOS'
         env:
@@ -96,6 +135,7 @@ jobs:
           mkdir -p "pack/${APP}/Typst-writer.app/Contents/MacOS"
           cp "target/${{ matrix.target }}/release/typst-writer" \
             "pack/${APP}/Typst-writer.app/Contents/MacOS/"
+          cp .tinymist/tinymist "pack/${APP}/Typst-writer.app/Contents/MacOS/tinymist"
           sed -e "s/@VERSION@/${VERSION}/" -e "s/@BUILD@/${BUILD}/" \
             .github/app-Info.plist > "pack/${APP}/Typst-writer.app/Contents/Info.plist"
           plutil -lint "pack/${APP}/Typst-writer.app/Contents/Info.plist"
@@ -105,6 +145,9 @@ jobs:
             "pack/${APP}/Typst-writer.app/Contents/Info.plist")"
           test "${SHORT_VERSION}" = "${VERSION}"
           test "${BUNDLE_VERSION}" = "${BUILD}"
+          # Sign the nested server binary first, then the bundle, so the
+          # outer signature seals a valid inner one.
+          codesign --force -s - "pack/${APP}/Typst-writer.app/Contents/MacOS/tinymist"
           codesign --force -s - "pack/${APP}/Typst-writer.app"
           cp README.md LICENSE "pack/${APP}/"
           mkdir -p dist
@@ -118,6 +161,7 @@ jobs:
           DIR="typst-writer-${TAG}-linux-x86_64"
           mkdir -p "pack/${DIR}"
           cp "target/${{ matrix.target }}/release/typst-writer" "pack/${DIR}/"
+          cp .tinymist/tinymist "pack/${DIR}/tinymist"
           cp README.md LICENSE "pack/${DIR}/"
           mkdir -p dist
           tar -czf "dist/${DIR}.tar.gz" -C pack "${DIR}"
@@ -130,6 +174,7 @@ jobs:
           DIR="typst-writer-${TAG}-windows-x86_64"
           mkdir -p "pack/${DIR}"
           cp "target/${{ matrix.target }}/release/typst-writer.exe" "pack/${DIR}/"
+          cp .tinymist/tinymist "pack/${DIR}/tinymist.exe"
           cp README.md LICENSE "pack/${DIR}/"
           mkdir -p dist
           powershell -NoProfile -Command \
