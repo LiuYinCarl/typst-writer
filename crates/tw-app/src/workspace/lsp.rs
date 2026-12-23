@@ -16,7 +16,12 @@ impl WorkspaceView {
                 .map(|dir| tw_lsp::LspStderr::File(dir.join("logs").join("lsp-stderr.log")))
                 .unwrap_or(tw_lsp::LspStderr::Null),
         };
+        // Release packages bundle tinymist next to the executable and that
+        // copy wins; the bare PATH name only serves development builds.
+        let server_command = tw_lsp::ServerCommand::from_environment();
+        log::info!("tw-app: language server: {}", server_command.program);
         let config = tw_lsp::ClientConfig {
+            server_command,
             stderr,
             ..tw_lsp::ClientConfig::default()
         };

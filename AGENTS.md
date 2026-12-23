@@ -59,11 +59,16 @@ scripts/coverage.sh 90             # 临时提高覆盖率阈值
 - gpui 升级必须与 gpui_platform 系 crate 成对进行；gpui-component 1.0.0 官方依赖
   `gpui =0.3.0`，升级 gpui 前先确认 gpui-component 是否已跟进。
 - ropey 使用 `=2.0.0-beta.1`（gpui-component 1.0.0 同款，rope 类型可能跨 crate 交互）。
+- tinymist 通过 release.yml 的 `TINYMIST_VERSION` 锁定随包版本（当前 `v0.15.14`，
+  与 typst 0.15 同代）；升级时核对该锁与 typst 版本的配套关系并跑全量测试。
 
 ## 领域约束
 
 - tinymist 以外部子进程（`tinymist lsp`，stdio JSON-RPC）接入，位置编码硬编码 UTF-16；
   所有 LSP 位置 ↔ 编辑器字节偏移的换算必须经过 tw-text 的坐标工具，禁止散落手写换算。
+- tinymist 二进制随发布产物附带：release 工作流按 `TINYMIST_VERSION` 下载并嵌入
+  （macOS 在 `.app/Contents/MacOS`，Linux/Windows 与主程序同目录）；运行时经
+  `tw_lsp::ServerCommand::from_environment` 优先取可执行文件同目录副本，PATH 仅作开发兜底。
 - typst 编译必须运行在专用线程（comemo 记忆化是 thread-local 的），禁止在多线程间共享
   同一 World 实例并发编译。
 - 预览渲染管线：typst compile -> typst-render(Pixmap RGBA) -> GPUI RenderImage，页级缓存。

@@ -2,7 +2,7 @@
 //! automatic answers for server-to-client requests.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -21,7 +21,7 @@ use crate::types::{
 };
 
 /// How to launch the tinymist server process.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerCommand {
     /// Executable name or path, e.g. `tinymist` or `/opt/homebrew/bin/tinymist`.
     pub program: String,
@@ -36,6 +36,48 @@ impl Default for ServerCommand {
             args: vec!["lsp".to_owned()],
         }
     }
+}
+
+impl ServerCommand {
+    /// Command for the current installation: the tinymist binary bundled next
+    /// to the running executable when one exists, otherwise the bare program
+    /// name resolved through PATH. Release packages embed the server next to
+    /// the host binary (inside the macOS `.app` bundle's `Contents/MacOS`, or
+    /// the same directory on Linux and Windows), so bundled hosts never touch
+    /// the machine's own installation; the PATH fallback only fires in
+    /// development builds, which bundle nothing.
+    pub fn from_environment() -> Self {
+        match bundled_server_path() {
+            Some(path) => Self {
+                program: path.display().to_string(),
+                args: vec!["lsp".to_owned()],
+            },
+            None => Self::default(),
+        }
+    }
+}
+
+/// File name of the tinymist binary bundled next to the host executable.
+pub fn bundled_server_binary_name() -> &'static str {
+    if cfg!(windows) {
+        "tinymist.exe"
+    } else {
+        "tinymist"
+    }
+}
+
+/// Path of the tinymist binary shipped alongside the running executable, if
+/// any; see [`ServerCommand::from_environment`] for how hosts consume it.
+pub fn bundled_server_path() -> Option<PathBuf> {
+    let dir = std::env::current_exe().ok()?.parent()?.to_owned();
+    bundled_server_path_in(&dir)
+}
+
+/// [`bundled_server_path`] restricted to an explicit directory; split out so
+/// the lookup is testable without depending on where the test binary runs.
+fn bundled_server_path_in(dir: &Path) -> Option<PathBuf> {
+    let candidate = dir.join(bundled_server_binary_name());
+    candidate.is_file().then_some(candidate)
 }
 
 /// Configuration for [`spawn`].
@@ -1468,5 +1510,27 @@ mod tests {
                 .is_some_and(|text| text.contains("code 0")),
             "unexpected exit reason: {reason:?}"
         );
+    }
+
+    #[test]
+    fn bundled_server_path_in_picks_regular_files_only() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(bundled_server_path_in(dir.path()), None);
+
+        std::fs::write(dir.path().join(bundled_server_binary_name()), b"stub").unwrap();
+        let found = bundled_server_path_in(dir.path()).unwrap();
+        assert_eq!(found, dir.path().join(bundled_server_binary_name()));
+
+        std::fs::remove_file(&found).unwrap();
+        std::fs::create_dir(dir.path().join(bundled_server_binary_name())).unwrap();
+        assert_eq!(bundled_server_path_in(dir.path()), None);
+    }
+
+    #[test]
+    fn from_environment_falls_back_to_path_name_without_a_bundle() {
+        // Test executables live in target/debug/deps and bundle nothing, so
+        // the resolution must degrade to the bare PATH name.
+        assert!(bundled_server_path().is_none());
+        assert_eq!(ServerCommand::from_environment(), ServerCommand::default());
     }
 }

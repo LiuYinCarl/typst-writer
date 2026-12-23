@@ -30,9 +30,8 @@ libfreetype6 libfontconfig1`）。
 
 ---
 
-可选：把 `tinymist` 放入 PATH 以启用补全 / hover / 跳转定义
-（macOS：`brew install tinymist`）。未安装时仍可编辑、实时预览与导出
-PDF，诊断来自进程内编译器。
+补全 / hover / 跳转定义由随包附带的 tinymist 语言服务器提供，开箱即用，
+无需另行安装；诊断与实时预览来自进程内编译器。
 
 发布前已在工作流中执行门禁（fmt / clippy / test）；本版本对应的 commit
 列表见发布页上方的 Commits 区域。
