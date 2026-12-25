@@ -1417,8 +1417,11 @@ impl WorkspaceView {
                 // those files and must not be painted onto the main editor.
                 .filter(|d| d.file.is_none())
                 .filter_map(|d| {
+                    // A diagnostic without a span has nothing to underline;
+                    // one whose span no longer fits the text is pulled back
+                    // onto it.
                     let range = d.range.clone()?;
-                    let lsp = bridge::byte_range_to_lsp_range(text, range)?;
+                    let lsp = bridge::clamped_byte_range_to_lsp_range(text, range);
                     let severity = match d.severity {
                         Severity::Error => 1,
                         Severity::Warning => 2,
@@ -3336,83 +3339,89 @@ fn convert_engine_diagnostics(
     text: &str,
     other_file_text: &dyn Fn(&std::path::Path) -> Option<String>,
 ) -> Vec<DiagEntry> {
-    let mut entries = Vec::new();
-    for d in diagnostics {
-        let (range, line_label) = if let Some(file) = &d.file {
-            match other_file_target(file, d.range.clone(), other_file_text) {
-                Some((range, line_label)) => (range, line_label),
-                // The other file's content is unavailable: keep the row as
-                // an informative pointer to the file (opening it still
-                // works; the position degrades to the file start).
-                None => (
-                    lsp_types::Range {
-                        start: lsp_types::Position::default(),
-                        end: lsp_types::Position::default(),
-                    },
-                    String::new(),
-                ),
-            }
-        } else {
-            let Some(byte_range) = d.range.clone() else {
-                continue;
+    diagnostics
+        .iter()
+        .map(|d| {
+            let target = match (&d.file, &d.range) {
+                // Another file's diagnostic is located against that file's
+                // own content.
+                (Some(file), _) => other_file_target(file, d.range.clone(), other_file_text),
+                // A diagnostic without a span has no location to show, but
+                // still belongs in the list.
+                (None, None) => None,
+                // A span that no longer fits the text -- from before the
+                // latest edit -- is pulled back onto the text.
+                (None, Some(byte_range)) => Some(located(text, byte_range.clone())),
             };
-            let Some(range) = bridge::byte_range_to_lsp_range(text, byte_range) else {
-                continue;
-            };
-            (range, (range.start.line + 1).to_string())
-        };
-        entries.push(DiagEntry {
-            severity: match d.severity {
-                Severity::Error => 1,
-                Severity::Warning => 2,
-            },
-            message: d.message.clone(),
-            range,
-            line_label,
-            file: d.file.clone(),
-        });
-    }
-    entries
+            engine_row(d, target.unwrap_or_else(unpositioned))
+        })
+        .collect()
 }
 
 /// The panel rows for engine diagnostics that belong to files other than
 /// the entry itself. The language server reports the entry file only, so
 /// these rows are appended to its diagnostics — by construction the two
-/// sources never describe the same file twice.
+/// sources never describe the same file twice. A row whose file cannot be
+/// read, or that carries no span, stays as a pointer to the file.
 fn cross_file_engine_entries(
     diagnostics: &[tw_typst_engine::Diagnostic],
     other_file_text: &dyn Fn(&std::path::Path) -> Option<String>,
 ) -> Vec<DiagEntry> {
-    diagnostics
-        .iter()
-        .filter_map(|d| {
-            let file = d.file.as_ref()?;
-            let (range, line_label) = other_file_target(file, d.range.clone(), other_file_text)?;
-            Some(DiagEntry {
-                severity: match d.severity {
-                    Severity::Error => 1,
-                    Severity::Warning => 2,
-                },
-                message: d.message.clone(),
-                range,
-                line_label,
-                file: Some(file.clone()),
-            })
-        })
-        .collect()
+    let mut rows = Vec::new();
+    for d in diagnostics {
+        let Some(file) = d.file.as_ref() else {
+            continue;
+        };
+        let target =
+            other_file_target(file, d.range.clone(), other_file_text).unwrap_or_else(unpositioned);
+        rows.push(engine_row(d, target));
+    }
+    rows
 }
 
-/// Convert a byte range in `file` to an LSP range against that file's
-/// content, plus the one-based line label for the row.
+/// One panel row for an engine diagnostic, pointing at `target`.
+fn engine_row(
+    diagnostic: &tw_typst_engine::Diagnostic,
+    (range, line_label): (lsp_types::Range, String),
+) -> DiagEntry {
+    DiagEntry {
+        severity: match diagnostic.severity {
+            Severity::Error => 1,
+            Severity::Warning => 2,
+        },
+        message: diagnostic.message.clone(),
+        range,
+        line_label,
+        file: diagnostic.file.clone(),
+    }
+}
+
+/// The target of a row that names no position: the diagnostic carries no
+/// span, or its file cannot be read. The row keeps the message and the
+/// panel shows it without a location.
+fn unpositioned() -> (lsp_types::Range, String) {
+    (lsp_types::Range::default(), String::new())
+}
+
+/// `byte_range` of `text` as the target of a row: the LSP range and the
+/// one-based line label. A range that no longer fits `text` is pulled back
+/// onto it rather than dropped.
+fn located(text: &str, byte_range: std::ops::Range<usize>) -> (lsp_types::Range, String) {
+    let range = bridge::clamped_byte_range_to_lsp_range(text, byte_range);
+    let line_label = (range.start.line + 1).to_string();
+    (range, line_label)
+}
+
+/// Convert a byte range in `file` to the target of a row, against that
+/// file's content. `None` when the content is unavailable or the
+/// diagnostic carries no span.
 fn other_file_target(
     file: &std::path::Path,
     byte_range: Option<std::ops::Range<usize>>,
     other_file_text: &dyn Fn(&std::path::Path) -> Option<String>,
 ) -> Option<(lsp_types::Range, String)> {
     let target = other_file_text(file)?;
-    let byte_range = byte_range?;
-    let range = bridge::byte_range_to_lsp_range(&target, byte_range)?;
-    Some((range, (range.start.line + 1).to_string()))
+    Some(located(&target, byte_range?))
 }
 
 #[cfg(test)]
@@ -3577,6 +3586,86 @@ mod tests {
             }
         );
         assert_eq!(counts.total(), 3);
+    }
+
+    fn engine_diagnostic(
+        severity: Severity,
+        message: &str,
+        range: Option<std::ops::Range<usize>>,
+    ) -> tw_typst_engine::Diagnostic {
+        tw_typst_engine::Diagnostic {
+            severity,
+            message: message.to_string(),
+            range,
+            file: None,
+        }
+    }
+
+    fn no_file_text(_: &std::path::Path) -> Option<String> {
+        None
+    }
+
+    /// Every diagnostic of the entry file becomes a row: one that carries
+    /// no span, and one whose span no longer fits the text because it
+    /// points into the text as it stood before the latest edit. The stale
+    /// span lands on the nearest place that still exists.
+    #[test]
+    fn engine_rows_keep_diagnostics_without_a_usable_span() {
+        // 你 takes bytes 0..3 and one UTF-16 unit, 好 3..6 and one.
+        let text = "你好";
+        let diagnostics = [
+            engine_diagnostic(Severity::Error, "没有范围", None),
+            engine_diagnostic(Severity::Warning, "越界", Some(4..99)),
+            engine_diagnostic(Severity::Error, "正常", Some(0..3)),
+        ];
+        let rows = convert_engine_diagnostics(&diagnostics, text, &no_file_text);
+        assert_eq!(rows.len(), 3, "no diagnostic is dropped");
+        let [no_span, stale, fits] = [&rows[0], &rows[1], &rows[2]];
+
+        assert_eq!(no_span.message, "没有范围");
+        assert_eq!(
+            no_span.location(),
+            "",
+            "a row without a span shows no location"
+        );
+        assert_eq!(stale.location(), "行 1");
+        // Byte 4 falls inside 好, 99 past the end: both ends pull back.
+        assert_eq!(
+            (stale.range.start.line, stale.range.start.character),
+            (0, 1)
+        );
+        assert_eq!((stale.range.end.line, stale.range.end.character), (0, 2));
+        assert_eq!(fits.location(), "行 1");
+        assert_eq!(
+            (fits.range.start.character, fits.range.end.character),
+            (0, 1)
+        );
+    }
+
+    #[test]
+    fn cross_file_rows_stay_as_file_pointers_when_the_file_is_unreadable() {
+        let file = PathBuf::from("/tmp/lib.typ");
+        let mut unreadable = engine_diagnostic(Severity::Error, "读取失败", Some(0..2));
+        unreadable.file = Some(file.clone());
+
+        let rows = cross_file_engine_entries(std::slice::from_ref(&unreadable), &no_file_text);
+        assert_eq!(rows.len(), 1, "the row outlives its unreadable file");
+        assert_eq!(rows[0].file.as_deref(), Some(file.as_path()));
+        assert_eq!(rows[0].line_label, "");
+        assert_eq!(
+            rows[0].location(),
+            "lib.typ",
+            "the file alone names the row"
+        );
+
+        // With the file's text at hand the span is located in it.
+        let rows =
+            cross_file_engine_entries(std::slice::from_ref(&unreadable), &|_| Some("ab".into()));
+        assert_eq!(rows[0].line_label, "1");
+
+        // Diagnostics of the entry file itself are not cross-file rows.
+        let own = engine_diagnostic(Severity::Error, "本文件", Some(0..2));
+        assert!(cross_file_engine_entries(&[own], &no_file_text).is_empty());
     }
 
     #[test]

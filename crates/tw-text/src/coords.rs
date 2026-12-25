@@ -10,8 +10,9 @@
 //! - display line/column for the status bar and diagnostics lists.
 //!
 //! Every conversion in the codebase between these systems must go through
-//! this module. All functions are total: they return `None` for invalid
-//! input instead of panicking.
+//! this module. All functions are total: the strict ones return `None`
+//! for input that names no real place in the text, and the `_clamped`
+//! ones resolve such input to the nearest place that is real.
 
 /// A position measured the way LSP does: zero-based `line` and zero-based
 /// `character` counted in UTF-16 code units.
@@ -56,56 +57,55 @@ pub fn line_count(text: &str) -> usize {
     }
 }
 
+/// Convert an LSP-style UTF-16 position to a byte offset, clamped into
+/// `text` the way an editor resolves a position it did not produce -- a
+/// server diagnostic, a range that outlived the edit that invalidated it.
+/// A line past the end lands on the last line, a column past the end of
+/// its line on the end of that line, and a column inside a multi-code-unit
+/// scalar on the scalar's start. The result always names a real place in
+/// `text`; [`utf16_pos_to_byte`] is the strict form.
+pub fn utf16_pos_to_byte_clamped(text: &str, pos: Utf16Pos) -> usize {
+    let starts = line_starts(text);
+    let line_idx = (pos.line as usize).min(starts.len() - 1);
+    let line_start = starts[line_idx];
+    let line_end = starts.get(line_idx + 1).copied().unwrap_or(text.len());
+    let target = pos.character as usize;
+    let mut units = 0;
+    for (offset, ch) in text[line_start..line_end].char_indices() {
+        if units == target || ch == '\n' {
+            return line_start + offset;
+        }
+        let width = ch.len_utf16();
+        if units + width > target {
+            // Inside this scalar.
+            return line_start + offset;
+        }
+        units += width;
+    }
+    line_end
+}
+
 /// Convert an LSP-style UTF-16 position to a byte offset.
 ///
 /// Returns `None` when `pos.line` is beyond the last line, or when
 /// `pos.character` lands inside a multi-code-unit scalar (e.g. the middle
 /// of an emoji surrogate pair) or beyond the end of the line. Position
-/// exactly at end of line is valid.
+/// exactly at end of line is valid. The strict answer is the clamped one
+/// ([`utf16_pos_to_byte_clamped`]) whenever it leads back to `pos`.
 pub fn utf16_pos_to_byte(text: &str, pos: Utf16Pos) -> Option<usize> {
-    let line_idx = usize::try_from(pos.line).ok()?;
-    let target = usize::try_from(pos.character).ok()?;
+    let byte = utf16_pos_to_byte_clamped(text, pos);
+    (byte_to_utf16_pos(text, byte) == Some(pos)).then_some(byte)
+}
 
-    let mut units_seen: usize = 0;
-    let mut line_start: usize = 0;
-    let mut current_line: usize = 0;
-
-    for (i, ch) in text.char_indices() {
-        if current_line == line_idx {
-            if units_seen == target {
-                return Some(i);
-            }
-            let width = ch.len_utf16();
-            if units_seen + width > target {
-                // Target points inside this scalar.
-                return None;
-            }
-            units_seen += width;
-        }
-        if ch == '\n' {
-            current_line += 1;
-            line_start = i + 1;
-            if current_line == line_idx {
-                // Continue loop; next char_indices iteration is the line body.
-                units_seen = 0;
-            }
-        }
+/// The byte offset nearest to `byte` that is a character boundary of
+/// `text`: one past the end pulls back to the end, one inside a multi-byte
+/// character to the character's start.
+pub fn clamp_byte(text: &str, byte: usize) -> usize {
+    let mut byte = byte.min(text.len());
+    while !text.is_char_boundary(byte) {
+        byte -= 1;
     }
-
-    // The last line has no trailing '\n' (or the target line is the
-    // final empty line after a trailing newline).
-    if current_line == line_idx {
-        if units_seen == target {
-            return Some(text.len());
-        }
-        return None;
-    }
-    if current_line < line_idx && line_start == text.len() {
-        // Target is the empty final line after a trailing newline.
-        return None;
-    }
-    let _ = line_start;
-    None
+    byte
 }
 
 /// Convert a byte offset to an LSP-style UTF-16 position.
@@ -139,6 +139,15 @@ pub fn byte_to_utf16_pos(text: &str, byte: usize) -> Option<Utf16Pos> {
         });
     }
     None
+}
+
+/// Convert a byte offset to an LSP-style UTF-16 position, clamped into
+/// `text` (see [`clamp_byte`]): a byte past the end or inside a multi-byte
+/// character resolves to the nearest earlier boundary, the way an editor
+/// resolves a range that outlived the edit that invalidated it.
+/// [`byte_to_utf16_pos`] is the strict form.
+pub fn byte_to_utf16_pos_clamped(text: &str, byte: usize) -> Utf16Pos {
+    byte_to_utf16_pos(text, clamp_byte(text, byte)).expect("a character boundary always converts")
 }
 
 /// Convert a byte offset to a display line/column (byte column).
@@ -346,6 +355,96 @@ mod tests {
             ),
             None
         );
+    }
+
+    fn pos(line: u32, character: u32) -> Utf16Pos {
+        Utf16Pos { line, character }
+    }
+
+    #[test]
+    fn clamped_position_resolves_to_the_nearest_real_place() {
+        // 你 and 好 take 3 bytes and 1 UTF-16 unit each, the emoji 4 bytes
+        // and 2 units; line 1 is "ab".
+        let text = "你好👍\nab";
+        // Positions that exist convert exactly like the strict form.
+        for (position, byte) in [
+            (pos(0, 0), 0),
+            (pos(0, 2), 6),
+            (pos(0, 4), 10),
+            (pos(1, 0), 11),
+            (pos(1, 2), 13),
+        ] {
+            assert_eq!(utf16_pos_to_byte_clamped(text, position), byte);
+            assert_eq!(utf16_pos_to_byte(text, position), Some(byte));
+        }
+        // Inside the surrogate pair: the emoji's first unit.
+        assert_eq!(utf16_pos_to_byte_clamped(text, pos(0, 3)), 6);
+        // Past the end of the line: its end, before the line break.
+        assert_eq!(utf16_pos_to_byte_clamped(text, pos(0, 7)), 10);
+        // Past the end of the last line: the end of the text.
+        assert_eq!(utf16_pos_to_byte_clamped(text, pos(1, 9)), 13);
+        // Past the last line: the last line, with its column clamped too.
+        assert_eq!(utf16_pos_to_byte_clamped(text, pos(7, 1)), 12);
+        assert_eq!(utf16_pos_to_byte_clamped(text, pos(u32::MAX, u32::MAX)), 13);
+        // An empty text has one position.
+        assert_eq!(utf16_pos_to_byte_clamped("", pos(3, 5)), 0);
+        // A trailing line break starts an empty last line, as in LSP.
+        assert_eq!(utf16_pos_to_byte_clamped("a\n", pos(0, 9)), 1);
+        assert_eq!(utf16_pos_to_byte_clamped("a\n", pos(9, 3)), 2);
+    }
+
+    #[test]
+    fn clamped_byte_lands_on_a_character_boundary() {
+        let text = "你好👍\nab";
+        for (byte, boundary) in [
+            (0, 0),
+            (7, 6),
+            (10, 10),
+            (11, 11),
+            (12, 12),
+            (14, 13),
+            (usize::MAX, 13),
+        ] {
+            assert_eq!(clamp_byte(text, byte), boundary);
+            assert_eq!(
+                byte_to_utf16_pos_clamped(text, byte),
+                byte_to_utf16_pos(text, boundary).unwrap()
+            );
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn clamped_position_always_names_a_real_place(
+            text in prop::string::string_regex("[你好👍a\n]{0,20}").unwrap(),
+            line in 0u32..8,
+            character in 0u32..8,
+        ) {
+            let byte = utf16_pos_to_byte_clamped(&text, pos(line, character));
+            prop_assert!(text.is_char_boundary(byte));
+            prop_assert_eq!(utf16_pos_to_byte(&text, byte_to_utf16_pos(&text, byte).unwrap()), Some(byte));
+        }
+
+        #[test]
+        fn strict_position_is_the_clamped_one_that_leads_back(
+            text in prop::string::string_regex("[你好👍a\n]{0,20}").unwrap(),
+            line in 0u32..8,
+            character in 0u32..8,
+        ) {
+            let position = pos(line, character);
+            let strict = utf16_pos_to_byte(&text, position);
+            if let Some(byte) = strict {
+                // A strict answer leads back to where it came from.
+                prop_assert_eq!(byte_to_utf16_pos(&text, byte), Some(position));
+            } else {
+                // Clamping repairs a rejected position into a different,
+                // real one.
+                let clamped = utf16_pos_to_byte_clamped(&text, position);
+                let repaired = byte_to_utf16_pos(&text, clamped).unwrap();
+                prop_assert_ne!(repaired, position);
+                prop_assert_eq!(utf16_pos_to_byte(&text, repaired), Some(clamped));
+            }
+        }
     }
 
     #[test]

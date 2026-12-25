@@ -13,8 +13,9 @@ pub mod words;
 
 pub use buffer::{TextBuffer, TextError};
 pub use coords::{
-    LineCol, Utf16Pos, byte_to_line_col, byte_to_utf16_offset, byte_to_utf16_pos, line_count,
-    line_starts, utf16_offset_to_byte, utf16_pos_to_byte,
+    LineCol, Utf16Pos, byte_to_line_col, byte_to_utf16_offset, byte_to_utf16_pos,
+    byte_to_utf16_pos_clamped, clamp_byte, line_count, line_starts, utf16_offset_to_byte,
+    utf16_pos_to_byte, utf16_pos_to_byte_clamped,
 };
 pub use stats::DocStats;
 pub use words::{
