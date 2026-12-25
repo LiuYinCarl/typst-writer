@@ -205,6 +205,59 @@ fn outline_panel_toggles_and_entry_clicks_jump_with_history(cx: &mut TestAppCont
     );
 }
 
+/// A byte outside the text is no jump: the cursor stays, and neither stack
+/// of the history is touched. With the record step ahead of the range
+/// check, the failed jump pushed the departure point a second time (so
+/// `back` re-landed on the line the cursor was already on) and wiped the
+/// forward step.
+#[gpui::test]
+fn out_of_range_jump_leaves_the_cursor_history_untouched(cx: &mut TestAppContext) {
+    use tw_app::{CursorBack, CursorForward};
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    let text = "= 一级标题\n正文段落\n== 二级标题\n";
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.editor_entity().update(cx, |editor, cx| {
+                editor.set_value(text.to_string(), window, cx);
+                editor.set_selections(vec![(0..0, false)], cx);
+            });
+        });
+    });
+    let _ = draw(vcx);
+    assert_eq!(cursor_line(&view, vcx), 0, "the cursor starts on line 0");
+    let jump = |view: &gpui::Entity<WorkspaceView>, vcx: &mut gpui::VisualTestContext, byte| {
+        vcx.update(|window, cx| view.update(cx, |view, cx| view.jump_to_byte(byte, window, cx)));
+    };
+
+    // A real jump to the second heading leaves line 0 one back step away.
+    let heading = text.find("== ").expect("second heading");
+    jump(&view, vcx, heading);
+    assert_eq!(cursor_line(&view, vcx), 2, "the valid jump lands on line 2");
+
+    // The out-of-range byte must not add a step: back goes straight to
+    // line 0 instead of re-landing on line 2.
+    jump(&view, vcx, text.len() + 100);
+    assert_eq!(
+        cursor_line(&view, vcx),
+        2,
+        "the failed jump leaves the cursor"
+    );
+    vcx.dispatch_action(CursorBack);
+    vcx.run_until_parked();
+    assert_eq!(
+        cursor_line(&view, vcx),
+        0,
+        "back skips the failed jump and returns to the departure point"
+    );
+
+    // Nor may it clear the forward stack: forward still re-applies the jump.
+    jump(&view, vcx, usize::MAX);
+    vcx.dispatch_action(CursorForward);
+    vcx.run_until_parked();
+    assert_eq!(cursor_line(&view, vcx), 2, "forward survives a failed jump");
+}
+
 /// The directory tree sidebar: toggling, clicking a file to open it in a
 /// tab, lazy folder expansion, and highlight / dirty-dot sync with the
 /// active tab.

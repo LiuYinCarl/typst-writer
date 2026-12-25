@@ -55,14 +55,16 @@ impl CursorHistory {
 impl WorkspaceView {
     /// Jump the cursor to a byte offset, first recording where it departs
     /// from. Outline entries, diagnostics and preview clicks all come
-    /// through here, so every jump leaves one back step behind.
+    /// through here, so every jump leaves one back step behind. A byte
+    /// outside the text is no jump at all: the cursor, the back stack and
+    /// the forward stack all stay as they were.
     pub fn jump_to_byte(&mut self, byte: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let current = self.focus_doc().editor.read(cx).cursor_position();
-        self.focus_doc_mut().cursor_history.record(current);
         let text = self.editor_text(cx);
         let Some(pos) = tw_text::byte_to_utf16_pos(&text, byte) else {
             return;
         };
+        let current = self.focus_doc().editor.read(cx).cursor_position();
+        self.focus_doc_mut().cursor_history.record(current);
         self.move_cursor_to(
             lsp_types::Position {
                 line: pos.line,
