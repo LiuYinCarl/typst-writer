@@ -1,0 +1,24 @@
+{
+  "roots": [
+    "crates"
+  ],
+  "exclude": [
+    "**/tests/**",
+    "**/*.md",
+    "**/*.json",
+    "**/*.toml",
+    "**/testdata/**"
+  ],
+  "groups": {
+    "crates/tw-app/src/theme.rs": "外观主题",
+    "crates/tw-app/src/lib.rs": "外观主题",
+    "crates/tw-app/src/workspace/cursor_history.rs": "光标历史",
+    "crates/tw-app/src/diagnostics_panel.rs": "诊断定位",
+    "crates/tw-app/src/bridge.rs": "诊断定位",
+    "crates/tw-text/src/coords.rs": "诊断定位",
+    "crates/tw-app/src/settings.rs": "设置",
+    "crates/tw-app/src/workspace/external_change.rs": "外部修改感知",
+    "crates/tw-typst-engine/src/actor.rs": "编译落地"
+  },
+  "docs_dir": "docs/testing/cases"
+}
