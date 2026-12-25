@@ -20,6 +20,7 @@ pub mod symbols_panel;
 pub mod table_dialog;
 pub mod template_dialog;
 pub mod templates;
+pub mod theme;
 pub mod title_bar;
 pub mod tree_panel;
 pub mod workspace;
@@ -95,7 +96,7 @@ actions!(
         ToggleScrollSync,
         ToggleLineNumbers,
         ToggleSoftWrap,
-        // Appearance (real: see `apply_theme_preference`).
+        // Real: appearance in the bundled warm pair (see theme.rs).
         SetThemeSystem,
         SetThemeLight,
         SetThemeDark,
@@ -157,17 +158,6 @@ actions!(
 pub struct OpenRecent {
     /// Absolute path of the document to open.
     pub path: PathBuf,
-}
-
-/// Apply an appearance preference to the global theme. Every window,
-/// including ones opened afterwards, picks up the change.
-pub fn apply_theme_preference(preference: settings::ThemeModeSetting, cx: &mut App) {
-    use gpui_component::theme::{Theme, ThemeMode};
-    match preference {
-        settings::ThemeModeSetting::System => Theme::sync_system_appearance(None, cx),
-        settings::ThemeModeSetting::Light => Theme::change(ThemeMode::Light, None, cx),
-        settings::ThemeModeSetting::Dark => Theme::change(ThemeMode::Dark, None, cx),
-    }
 }
 
 /// Register the Typst tree-sitter grammar and its queries so the editor
@@ -625,27 +615,17 @@ pub fn run(on_started: impl FnOnce(&mut App) + 'static) {
         .with_assets(assets::Assets)
         .run(|cx: &mut App| {
             gpui_component::init(cx);
-            // Follow the system light/dark appearance; `TW_THEME=dark|light`
-            // overrides it for screenshots and theme debugging.
-            gpui_component::theme::Theme::sync_system_appearance(None, cx);
+            theme::install(cx);
+            // The bundled warm pair is the theme in both modes. Follow the
+            // system light/dark appearance; `TW_THEME=dark|light` overrides
+            // it for screenshots and theme debugging, and without the
+            // override the appearance the user picked in the view menu wins
+            // (the workspace persists it into settings).
+            let saved = settings::settings_path()
+                .map(|path| settings::load(&path).theme_mode)
+                .unwrap_or_default();
             let env_theme = std::env::var("TW_THEME").ok();
-            match env_theme.as_deref() {
-                Some("dark") => {
-                    gpui_component::theme::Theme::change(gpui_component::ThemeMode::Dark, None, cx)
-                }
-                Some("light") => {
-                    gpui_component::theme::Theme::change(gpui_component::ThemeMode::Light, None, cx)
-                }
-                _ => {}
-            }
-            // Without an env override, restore the appearance the user picked
-            // in the view menu (the workspace persists it into settings).
-            if env_theme.is_none() {
-                let preference = settings::settings_path()
-                    .map(|path| settings::load(&path).theme_mode)
-                    .unwrap_or_default();
-                apply_theme_preference(preference, cx);
-            }
+            theme::apply(theme::startup_preference(env_theme.as_deref(), saved), cx);
             register_typst_language(cx);
 
             cx.bind_keys(key_bindings());
