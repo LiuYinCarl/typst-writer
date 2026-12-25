@@ -62,6 +62,16 @@ pub(crate) fn startup_preference(
     }
 }
 
+/// Bring the theme layer up the way the app starts: once
+/// `gpui_component::init` has created it, install the warm pair and apply
+/// the appearance the launch asks for. `env_theme` is `TW_THEME`
+/// (see [`startup_preference`]); `saved` is the preference the user picked
+/// in the view menu, which the workspace persists into the settings.
+pub fn init(env_theme: Option<&str>, saved: ThemeModeSetting, cx: &mut App) {
+    install(cx);
+    apply(startup_preference(env_theme, saved), cx);
+}
+
 /// Apply an appearance preference in the warm pair. The pair is swapped in
 /// as both per-mode configs first; the mode load that follows (the system
 /// appearance included) then reads its colors from the pair. The reverse
@@ -93,6 +103,29 @@ mod tests {
 
     fn background(cx: &App) -> gpui::Hsla {
         Theme::global(cx).colors.background
+    }
+
+    /// The startup entry on a fresh theme layer: `TW_THEME` wins over the
+    /// saved preference, and without it the saved one is restored -- each
+    /// time painting the warm pair, so the very first frame is already warm.
+    #[gpui::test]
+    fn startup_applies_the_launch_appearance_in_the_pair(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        for (env_theme, saved, expected) in [
+            (Some("dark"), ThemeModeSetting::Light, warm(0x262220)),
+            (Some("light"), ThemeModeSetting::Dark, warm(0xfaf6ea)),
+            (None, ThemeModeSetting::Dark, warm(0x262220)),
+            (None, ThemeModeSetting::Light, warm(0xfaf6ea)),
+        ] {
+            cx.update(|cx| {
+                init(env_theme, saved, cx);
+                assert_eq!(
+                    background(cx),
+                    expected,
+                    "{env_theme:?} over the saved {saved:?}"
+                );
+            });
+        }
     }
 
     /// The pair must actually project onto the global theme: dark resolves

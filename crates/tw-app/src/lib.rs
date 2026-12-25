@@ -616,17 +616,15 @@ pub fn run(on_started: impl FnOnce(&mut App) + 'static) {
         .with_assets(assets::Assets)
         .run(|cx: &mut App| {
             gpui_component::init(cx);
-            theme::install(cx);
-            // The bundled warm pair is the theme in both modes. Follow the
-            // system light/dark appearance; `TW_THEME=dark|light` overrides
-            // it for screenshots and theme debugging, and without the
-            // override the appearance the user picked in the view menu wins
-            // (the workspace persists it into settings).
+            // The bundled warm pair is the theme in both modes. `TW_THEME`
+            // overrides the starting appearance for screenshots and theme
+            // debugging; without it the appearance the user picked in the
+            // view menu wins (the workspace persists it into settings).
             let saved = settings::settings_path()
                 .map(|path| settings::load(&path).theme_mode)
                 .unwrap_or_default();
             let env_theme = std::env::var("TW_THEME").ok();
-            theme::apply(theme::startup_preference(env_theme.as_deref(), saved), cx);
+            theme::init(env_theme.as_deref(), saved, cx);
             register_typst_language(cx);
 
             cx.bind_keys(key_bindings());
