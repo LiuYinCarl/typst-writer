@@ -1,4 +1,6 @@
-//! Persisted application settings (JSON, atomic write).
+//! Persisted application settings (JSON, atomic write). Saved whole; read
+//! back field by field, so that a damaged file costs only the fields that
+//! do not read, and a copy of it survives the next save.
 
 use std::path::{Path, PathBuf};
 
@@ -50,9 +52,9 @@ pub struct DocumentViewOverride {
     pub soft_wrap: bool,
 }
 
-/// User settings persisted across runs.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+/// User settings persisted across runs. Saved whole; read back by [`parse`]
+/// field by field, never as one all-or-nothing document.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Settings {
     pub preview_side: PreviewSide,
     /// Whether the source editor pane is shown. The commands that flip this
@@ -106,7 +108,6 @@ pub struct Settings {
     /// first. Opening a stored document seeds its tab from the entry of its
     /// path when one exists and from the global defaults otherwise; toggling
     /// a view switch in a stored document writes the entry back.
-    #[serde(deserialize_with = "deserialize_view_overrides")]
     pub document_view_overrides: Vec<DocumentViewOverride>,
 }
 
@@ -244,22 +245,6 @@ impl Settings {
     }
 }
 
-/// Deserialize the override list entry by entry, so one corrupted entry in a
-/// hand-edited file is skipped instead of losing every setting; unknown
-/// fields inside an entry are ignored.
-fn deserialize_view_overrides<'de, D>(
-    deserializer: D,
-) -> Result<Vec<DocumentViewOverride>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let raw: Vec<serde_json::Value> = serde::Deserialize::deserialize(deserializer)?;
-    Ok(raw
-        .into_iter()
-        .filter_map(|entry| serde_json::from_value(entry).ok())
-        .collect())
-}
-
 /// Clamp a zoom factor to the supported range and round it to whole-percent
 /// precision so repeated +/- steps do not accumulate floating-point drift.
 pub fn clamped_zoom(zoom: f32) -> f32 {
@@ -274,14 +259,149 @@ pub fn adjusted_zoom(current: f32, delta: f32) -> f32 {
     clamped_zoom(current + delta)
 }
 
-/// Load settings from `path`; missing or corrupt files yield defaults.
-pub fn load(path: &Path) -> Settings {
-    match std::fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str::<Settings>(&text)
-            .map(Settings::sanitized)
-            .unwrap_or_default(),
-        Err(_) => Settings::default(),
+/// How one field of the settings file read: complete, complete but for
+/// entries that had to be skipped, or not at all.
+enum Read<T> {
+    Whole(T),
+    Partial(T),
+    Unreadable,
+}
+
+/// Anything serde reads on its own: a switch, a number, an enum variant.
+fn plain<T: serde::de::DeserializeOwned>(value: &serde_json::Value) -> Read<T> {
+    serde_json::from_value(value.clone())
+        .map(Read::Whole)
+        .unwrap_or(Read::Unreadable)
+}
+
+/// A list entry by entry, so one bad item in a hand-edited list costs that
+/// item alone. A value that is not a list does not read.
+fn entries<T: serde::de::DeserializeOwned>(value: &serde_json::Value) -> Read<Vec<T>> {
+    let Some(items) = value.as_array() else {
+        return Read::Unreadable;
+    };
+    let mut kept = Vec::new();
+    let mut skipped = 0;
+    for item in items {
+        match serde_json::from_value(item.clone()) {
+            Ok(item) => kept.push(item),
+            Err(_) => skipped += 1,
+        }
     }
+    if skipped == 0 {
+        Read::Whole(kept)
+    } else {
+        Read::Partial(kept)
+    }
+}
+
+/// The fields of one settings file, read onto the defaults one by one.
+struct Loader {
+    raw: serde_json::Map<String, serde_json::Value>,
+    /// Names of the fields that did not read in full.
+    damaged: Vec<String>,
+}
+
+impl Loader {
+    /// Field `name` as the file holds it, or `fallback` when the file does
+    /// not carry it. A field that cannot be read keeps `fallback` as well,
+    /// and one that lost entries is kept with its readable rest; both are
+    /// remembered as damaged. Unknown fields are not damage: they come from
+    /// a newer version of the app.
+    fn field<T>(
+        &mut self,
+        name: &str,
+        fallback: T,
+        read: impl Fn(&serde_json::Value) -> Read<T>,
+    ) -> T {
+        let Some(value) = self.raw.get(name) else {
+            return fallback;
+        };
+        match read(value) {
+            Read::Whole(value) => value,
+            Read::Partial(value) => {
+                self.damaged.push(name.to_string());
+                value
+            }
+            Read::Unreadable => {
+                self.damaged.push(name.to_string());
+                fallback
+            }
+        }
+    }
+}
+
+/// What [`parse`] reports when the text is not a settings file at all.
+const WHOLE_FILE: &str = "(whole file)";
+
+/// Parse a settings file field by field. Returns the settings and the names
+/// of the fields that did not read in full ([`WHOLE_FILE`] when the text is
+/// not a JSON object), so the caller can keep a copy before the next save
+/// writes over whatever was lost.
+fn parse(text: &str) -> (Settings, Vec<String>) {
+    let raw = match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(serde_json::Value::Object(raw)) => raw,
+        _ => return (Settings::default(), vec![WHOLE_FILE.to_string()]),
+    };
+    let defaults = Settings::default();
+    let mut file = Loader {
+        raw,
+        damaged: Vec::new(),
+    };
+    let settings = Settings {
+        preview_side: file.field("preview_side", defaults.preview_side, plain),
+        editor_visible: file.field("editor_visible", defaults.editor_visible, plain),
+        preview_visible: file.field("preview_visible", defaults.preview_visible, plain),
+        diagnostics_visible: file.field("diagnostics_visible", defaults.diagnostics_visible, plain),
+        zoom: file.field("zoom", defaults.zoom, plain),
+        editor_zoom: file.field("editor_zoom", defaults.editor_zoom, plain),
+        symbols_visible: file.field("symbols_visible", defaults.symbols_visible, plain),
+        tree_visible: file.field("tree_visible", defaults.tree_visible, plain),
+        split_vertical: file.field("split_vertical", defaults.split_vertical, plain),
+        theme_mode: file.field("theme_mode", defaults.theme_mode, plain),
+        live_preview: file.field("live_preview", defaults.live_preview, plain),
+        scroll_sync: file.field("scroll_sync", defaults.scroll_sync, plain),
+        line_numbers: file.field("line_numbers", defaults.line_numbers, plain),
+        soft_wrap: file.field("soft_wrap", defaults.soft_wrap, plain),
+        auto_save: file.field("auto_save", defaults.auto_save, plain),
+        recent_colors: file.field("recent_colors", defaults.recent_colors, entries),
+        recent_files: file.field("recent_files", defaults.recent_files, entries),
+        document_view_overrides: file.field(
+            "document_view_overrides",
+            defaults.document_view_overrides,
+            entries,
+        ),
+    };
+    (settings.sanitized(), file.damaged)
+}
+
+/// Where [`load`] keeps a damaged settings file: `settings.json.bak` next
+/// to `settings.json`.
+pub fn backup_path(path: &Path) -> PathBuf {
+    path.with_extension("json.bak")
+}
+
+/// Load settings from `path`. A missing file yields the defaults. A damaged
+/// file -- not JSON, or holding a field of the wrong type -- keeps every
+/// setting that still reads and falls back to the default for the rest,
+/// and the original is copied to [`backup_path`] first, so that the next
+/// save does not erase what was lost.
+pub fn load(path: &Path) -> Settings {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Settings::default();
+    };
+    let (settings, damaged) = parse(&text);
+    if !damaged.is_empty() {
+        log::warn!(
+            "tw-app: settings at {} damaged ({}); the original is kept at {}",
+            path.display(),
+            damaged.join(", "),
+            backup_path(path).display()
+        );
+        // Best effort: failing to copy must not keep the app from starting.
+        let _ = std::fs::copy(path, backup_path(path));
+    }
+    settings
 }
 
 /// Save settings atomically (write temp file, then rename over `path`).
@@ -330,11 +450,10 @@ mod tests {
         assert!(s.document_view_overrides.is_empty());
     }
 
-    #[test]
-    fn roundtrip_preserves_fields() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("settings.json");
-        let s = Settings {
+    /// A settings value with every field off its default (the editor stays
+    /// visible because the preview is hidden; both hidden is repaired).
+    fn settings_with_every_field_set() -> Settings {
+        Settings {
             preview_side: PreviewSide::Left,
             editor_visible: true,
             preview_visible: false,
@@ -342,7 +461,7 @@ mod tests {
             zoom: 1.5,
             editor_zoom: 1.2,
             symbols_visible: true,
-            tree_visible: true,
+            tree_visible: false,
             split_vertical: true,
             theme_mode: ThemeModeSetting::Dark,
             live_preview: false,
@@ -367,7 +486,14 @@ mod tests {
                     soft_wrap: false,
                 },
             ],
-        };
+        }
+    }
+
+    #[test]
+    fn roundtrip_preserves_fields() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let s = settings_with_every_field_set();
         save(&path, &s).unwrap();
         let loaded = load(&path);
         assert_eq!(loaded, s);
@@ -381,11 +507,76 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_file_gives_defaults() {
+    fn unreadable_file_gives_defaults_and_is_kept_as_backup() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("settings.json");
         std::fs::write(&path, "{ not json").unwrap();
         assert_eq!(load(&path), Settings::default());
+        // The next save writes the defaults over the file; what was in it
+        // survives next to it.
+        save(&path, &Settings::default()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(backup_path(&path)).unwrap(),
+            "{ not json"
+        );
+    }
+
+    #[test]
+    fn a_damaged_field_falls_back_to_its_default_and_keeps_the_rest() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut expected = settings_with_every_field_set();
+        // `zoom` hand-edited into a string, and a recent file that is not a
+        // path: both fields are damaged, nothing else is.
+        let mut raw = serde_json::to_value(&expected).unwrap();
+        raw["zoom"] = serde_json::json!("1.5");
+        raw["recent_files"] = serde_json::json!([expected.recent_files[0], 42]);
+        expected.zoom = 1.0;
+        expected.recent_files.truncate(1);
+        std::fs::write(&path, raw.to_string()).unwrap();
+
+        assert_eq!(load(&path), expected);
+        assert_eq!(
+            parse(&raw.to_string()).1,
+            vec!["zoom".to_string(), "recent_files".to_string()],
+            "the damaged fields are named"
+        );
+        assert_eq!(
+            std::fs::read_to_string(backup_path(&path)).unwrap(),
+            raw.to_string(),
+            "the original is kept as it was"
+        );
+    }
+
+    #[test]
+    fn unknown_fields_load_without_a_backup() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        // A field from a newer version is not damage: everything known
+        // reads, and no copy is made.
+        std::fs::write(&path, r#"{"zoom": 1.5, "right_tab": "Symbols"}"#).unwrap();
+        let loaded = load(&path);
+        assert_eq!(loaded.zoom, 1.5);
+        assert!(!backup_path(&path).exists());
+    }
+
+    #[test]
+    fn every_field_of_the_file_reads_on_its_own() {
+        // Walks the file format itself, so a field added to `Settings` must
+        // also be read by `parse`: an unreadable value for it would go
+        // unexamined otherwise.
+        let format = serde_json::to_value(Settings::default()).unwrap();
+        for (name, _) in format.as_object().unwrap() {
+            let mut raw = serde_json::Map::new();
+            raw.insert(name.clone(), serde_json::json!({"not": "a value"}));
+            let (settings, damaged) = parse(&serde_json::Value::Object(raw).to_string());
+            assert_eq!(
+                damaged,
+                vec![name.clone()],
+                "{name} must be examined by the loader"
+            );
+            assert_eq!(settings, Settings::default(), "{name} alone falls back");
+        }
     }
 
     #[test]
@@ -780,6 +971,8 @@ mod tests {
             Some((true, false)),
             "unknown fields inside an entry are ignored"
         );
+        // Entries were lost, so the original is kept before the next save.
+        assert!(backup_path(&path).is_file());
     }
 
     #[test]
