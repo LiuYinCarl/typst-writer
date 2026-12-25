@@ -91,6 +91,7 @@ mod view_switches;
 use self::cursor_history::CURSOR_HISTORY_LIMIT;
 use self::cursor_history::CursorHistory;
 use self::external_change::DiskSnapshot;
+pub use self::external_change::EXTERNAL_CHANGE_POLL;
 #[cfg(test)]
 use self::external_change::{disk_differs, snapshot_differs};
 pub(crate) use self::pane_flip::{
@@ -753,6 +754,7 @@ impl WorkspaceView {
 
         this.spawn_engine_pump(cx);
         this.spawn_lsp(cx);
+        Self::spawn_external_change_watch(cx);
         this
     }
 
@@ -1130,10 +1132,10 @@ impl WorkspaceView {
                         this.sync_preview_to_cursor(cx);
                     }
                     // A landed compile is the steady moment to re-stat the
-                    // disk: edits have settled, and the moment also follows
-                    // tab switches, pin changes and refresh commands. The UI
-                    // toolkit keeps window-activation notifications private,
-                    // so compile landings stand in for re-focus checks.
+                    // disk right away: edits have settled, and the moment
+                    // also follows tab switches, pin changes and refresh
+                    // commands. Between compiles the periodic watch
+                    // (`spawn_external_change_watch`) does the same pass.
                     this.refresh_external_changes(cx);
                     cx.notify();
                 })
