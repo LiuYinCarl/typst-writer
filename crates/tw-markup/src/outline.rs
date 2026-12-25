@@ -1,9 +1,10 @@
 //! Document outline extraction: the heading entries the outline sidebar
 //! lists, parsed from the raw source with line-level scans.
 //!
-//! The parser is a pure function over the document text. It mirrors the
-//! regex shapes `^(=+) (.+)$` and bare `^(=+)$` (a heading marker still
-//! being typed), with one deliberate deviation: the captured title is
+//! The parser is a pure function over the document text, scanning line by
+//! line for the two shapes typst gives a heading: a run of `=` at column
+//! zero followed by a space and a title, and a bare run of `=` (a heading
+//! marker still being typed). One deliberate deviation: the title is
 //! trimmed, so `=   标题` and `= 标题` yield the same entry the way typst
 //! collapses the whitespace after the marker. Lines inside a fenced raw
 //! block (` ``` `) never parse as headings, because the fence state is

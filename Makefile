@@ -46,7 +46,7 @@ deps-dup: ## 盘点依赖图中的多版本 crate（重复版本清单）
 	@cargo tree -d 2>/dev/null | grep -E '^[a-zA-Z0-9_-]+ v[0-9]' | \
 		awk '{print $$1}' | sort | uniq -c | sort -rn | head -30
 	@echo ""
-	@echo "关键锁定的单一版本不变量（typst/gpui/ropey/lsp-types）："
+	@echo "关键依赖的版本（typst/gpui/ropey 为 = 精确锁定，lsp-types 为语义化约束）："
 	@cargo tree 2>/dev/null | grep -oE '(typst|gpui[a-z_-]*|ropey|lsp-types) v[0-9.]+' | \
 		sort -u || true
 

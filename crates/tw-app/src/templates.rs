@@ -103,8 +103,10 @@ const THUMBNAIL_TIMEOUT: Duration = Duration::from_secs(60);
 /// All failures (engine creation, compile timeout, empty output) collapse to
 /// `None`; the picker simply shows no thumbnail then.
 ///
-/// Long-term this should run on a background executor and feed the dialog via
-/// a task, not block; the dialog keeps a slot for such pre-rendered images.
+/// The function blocks its caller until the page is ready; the picker
+/// prefetches every thumbnail off the UI thread
+/// (`WorkspaceView::open_template_picker`) and fills its slots in as they
+/// arrive.
 pub fn render_thumbnail(id: &str) -> Option<Arc<RenderImage>> {
     let source = content(id);
     if source.is_empty() {

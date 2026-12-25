@@ -54,8 +54,9 @@ scripts/coverage.sh 90             # 临时提高覆盖率阈值
 
 ## 版本锁定纪律（重要）
 
-- typst 全家桶（typst / typst-assets / typst-ide / typst-pdf / typst-render）使用 `=0.15.1`
-  精确锁定，升级时必须整体同步升级并跑全量测试（上游 minor 含破坏性变更）。
+- typst 全家桶（typst / typst-assets / typst-ide / typst-layout / typst-pdf / typst-render）使用 `=0.15.1`
+  精确锁定（typst-layout 只被 tw-typst-engine 直接依赖，在它自己的 Cargo.toml 里锁定同一版本），
+  升级时必须整体同步升级并跑全量测试（上游 minor 含破坏性变更）。
 - gpui 升级必须与 gpui_platform 系 crate 成对进行；gpui-component 1.0.0 官方依赖
   `gpui =0.3.0`，升级 gpui 前先确认 gpui-component 是否已跟进。
 - ropey 使用 `=2.0.0-beta.1`（gpui-component 1.0.0 同款，rope 类型可能跨 crate 交互）。

@@ -60,9 +60,10 @@ actions!(
         // Real: fix the preview compile entry to a document (see workspace.rs).
         PinPreviewEntry,
         UnpinPreviewEntry,
-        // Placeholder: template gallery (later issue).
+        // Real: start a document from the template gallery (see
+        // workspace/dialogs.rs).
         NewFromTemplate,
-        // Placeholder: alternate export formats (later issue).
+        // Real: export formats besides PDF (see workspace/export.rs).
         ExportPng,
         ExportHtml,
         // View and preview commands.
@@ -100,18 +101,19 @@ actions!(
         SetThemeSystem,
         SetThemeLight,
         SetThemeDark,
-        // Placeholder: editor find/replace UI (later issue). While the
-        // editor has focus its built-in search keeps owning cmd-f.
+        // Real: the editor's built-in search overlay, in its find and its
+        // replace shape (see workspace.rs).
         Find,
         Replace,
-        // Placeholder: character formatting (later issue).
+        // Real: character formatting as tw-markup edit plans (see
+        // workspace.rs and workspace/actions_assembly.rs).
         ToggleBold,
         ToggleItalic,
         ToggleUnderline,
         ToggleStrike,
         ToggleHighlight,
         ClearFormatting,
-        // Placeholder: paragraph structure (later issue).
+        // Real: paragraph structure, by the same edit-plan channel.
         Heading1,
         Heading2,
         Heading3,
@@ -125,9 +127,11 @@ actions!(
         AlignCenter,
         AlignLeft,
         AlignRight,
-        // Placeholder: text color (later issue).
+        // Real: the text color palette (see workspace/dialogs.rs and
+        // color_palette.rs).
         TextColor,
-        // Placeholder: insert commands (later issue).
+        // Real: insert commands; the table and link ones open dialogs first
+        // (see workspace/dialogs.rs).
         InlineMath,
         BlockMath,
         InsertTable,
@@ -337,9 +341,6 @@ impl From<&Settings> for ViewSwitches {
 /// and the checkable items report the current switch states: the view
 /// switches come from `view` (the focused tab), `split_open` and
 /// `split_vertical` report the split view, the rest from `settings`.
-/// Items whose features are not implemented yet are bound to placeholder
-/// actions so the skeleton and shortcuts are stable while later issues
-/// fill them in.
 pub fn app_menus(
     settings: &Settings,
     view: ViewSwitches,
