@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::{Receiver, Sender, TrySendError};
 use typst::diag::SourceResult;
 use typst::utils::Scalar;
 use typst_layout::PagedDocument;
@@ -20,6 +20,19 @@ use crate::world::{FontStore, TwWorld};
 
 /// Bounded queue of events handed to consumers via [`crate::Engine::events`].
 pub(crate) const EVENT_CAPACITY: usize = 16;
+
+/// Hand an event to the consumers. The queue is bounded so a stalled
+/// consumer cannot pile up outputs; when it is full anyway, the oldest
+/// queued event gives way to the newest -- a preview must settle on the
+/// latest compile, never stay on an older one for want of room. `rx` is the
+/// actor's own copy of the consumer side, used only to drop that oldest
+/// event.
+fn publish<T>(tx: &Sender<T>, rx: &Receiver<T>, event: T) {
+    if let Err(TrySendError::Full(event)) = tx.try_send(event) {
+        let _ = rx.try_recv();
+        let _ = tx.try_send(event);
+    }
+}
 
 pub(crate) enum Cmd {
     /// Replace the main source. `buffers` are in-memory replacements for
@@ -49,6 +62,10 @@ pub(crate) struct Actor {
     pub pixel_per_pt: f64,
     pub cmd_rx: Receiver<Cmd>,
     pub events_tx: Sender<EngineEvent>,
+    /// The actor's copy of the event queue's consumer side; only
+    /// [`publish`] reads from it, to drop the oldest event when the queue
+    /// is full.
+    pub events_rx: Receiver<EngineEvent>,
     pub last: Arc<Mutex<Option<Arc<CompileOutput>>>>,
     pub package_cache_dirs: Arc<Vec<PathBuf>>,
 }
@@ -72,6 +89,7 @@ fn run(actor: Actor) {
         pixel_per_pt,
         cmd_rx,
         events_tx,
+        events_rx,
         last,
         package_cache_dirs,
     } = actor;
@@ -146,7 +164,11 @@ fn run(actor: Actor) {
             current_submission,
         ));
         *last.lock().expect("engine last_output lock") = Some(Arc::clone(&output));
-        let _ = events_tx.try_send(EngineEvent::Compiled(Arc::clone(&output)));
+        publish(
+            &events_tx,
+            &events_rx,
+            EngineEvent::Compiled(Arc::clone(&output)),
+        );
         for reply in waiters.drain(..) {
             let _ = reply.try_send(Arc::clone(&output));
         }
@@ -226,4 +248,35 @@ fn export_pdf(output: &CompileOutput) -> Result<Vec<u8>, EngineError> {
         let messages: Vec<String> = errors.iter().map(|diag| diag.message.to_string()).collect();
         EngineError::Pdf(messages.join("; "))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stalled consumer must not make the preview settle on an older
+    /// compile: once the queue is full, each new event displaces the oldest
+    /// one, and the consumer still meets the events in order.
+    #[test]
+    fn a_full_queue_drops_its_oldest_event_for_the_newest() {
+        let (tx, rx) = crossbeam_channel::bounded::<u64>(2);
+        for version in 0..5 {
+            publish(&tx, &rx, version);
+        }
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![3, 4]);
+        // With room again, nothing is dropped.
+        for version in 5..7 {
+            publish(&tx, &rx, version);
+        }
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), vec![5, 6]);
+    }
+
+    /// A consumer that went away is not an error: the event is dropped
+    /// and the actor thread goes on.
+    #[test]
+    fn publishing_without_a_consumer_is_harmless() {
+        let (tx, rx) = crossbeam_channel::bounded::<u64>(2);
+        drop(rx);
+        publish(&tx, &crossbeam_channel::bounded::<u64>(1).1, 1);
+    }
 }
