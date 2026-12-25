@@ -47,9 +47,12 @@ scripts/coverage.sh 90             # 临时提高覆盖率阈值
 
 ## 覆盖率口径
 
-- 门禁对象：`--workspace --exclude tw-app`（即全部 library crate）。
-- `tw-app`（GPUI UI 壳）不计入：其代码绑定窗口/GPU 状态，无法在单元测试环境执行；
-  可抽出的纯逻辑应放到对应 library crate 中接受测试。
+- 门禁对象：`--workspace` 的全部 library crate（`scripts/coverage.sh` 以
+  `--ignore-filename-regex` 把 tw-app 的源码排除在报表之外；不能用 `--exclude`，
+  否则 tw-app 不重建，其过期二进制会把 library 的旧 coverage mapping 带进报表）。
+- `tw-app`（GPUI UI 壳）的源码不计入报表：其代码绑定窗口/GPU 状态，无法在单元测试环境
+  执行；可抽出的纯逻辑应放到对应 library crate 中接受测试。它的测试照常构建并运行，
+  所以其对 library crate 的覆盖也计入。
 - 工具：cargo-llvm-cov；阈值写死在 `scripts/coverage.sh`（默认 85，按实测留余量上调）。
 
 ## 版本锁定纪律（重要）
