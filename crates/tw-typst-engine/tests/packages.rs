@@ -28,26 +28,37 @@ fn install_fake_package(cache: &TempDir) {
     std::fs::write(root.join("src/lib.typ"), LIB).unwrap();
 }
 
-#[test]
-fn package_from_cache_compiles() {
-    let cache = TempDir::new().unwrap();
-    install_fake_package(&cache);
-
+/// An engine whose package cache roots are `roots`, with the document
+/// submitted and compiled through to its output.
+fn compile_with_caches(
+    roots: &[std::path::PathBuf],
+) -> std::sync::Arc<tw_typst_engine::CompileOutput> {
     let engine = Engine::new(EngineConfig {
-        package_cache_dirs: vec![cache.path().to_path_buf()],
+        package_cache_dirs: roots.to_vec(),
         ..Default::default()
     })
     .unwrap();
-
     engine.submit(DOC.to_string());
-    let output = engine
+    engine
         .compile_blocking(Duration::from_secs(30))
-        .expect("compile should succeed");
+        .expect("compile returns an output, with or without the package")
+}
 
+/// The package's text reached the page: at least one page, every page
+/// carrying non-white pixels, and no error diagnostic. The contrast is the
+/// blank output of `missing_package_yields_graceful_diagnostic`.
+fn assert_package_text_rendered(output: &tw_typst_engine::CompileOutput) {
     assert!(
-        output.pages.iter().all(|p| !p.rgba.is_empty()),
-        "rendered pages must contain pixels"
+        !output.pages.is_empty(),
+        "the import resolved: the document renders pages"
     );
+    for (i, page) in output.pages.iter().enumerate() {
+        let white = [255_u8, 255, 255, 255];
+        assert!(
+            page.rgba.as_chunks::<4>().0.iter().any(|px| px != &white),
+            "page {i} should carry the package's text pixels"
+        );
+    }
     assert!(
         output
             .diagnostics
@@ -56,31 +67,28 @@ fn package_from_cache_compiles() {
         "unexpected error diagnostics: {:?}",
         output.diagnostics
     );
-    let text = String::from_utf8_lossy(&output.pages[0].rgba).to_string();
-    assert!(!text.is_empty());
+}
+
+#[test]
+fn package_from_cache_compiles() {
+    let cache = TempDir::new().unwrap();
+    install_fake_package(&cache);
+
+    assert_package_text_rendered(&compile_with_caches(&[cache.path().to_path_buf()]));
 }
 
 #[test]
 fn missing_package_yields_graceful_diagnostic() {
-    let engine = Engine::new(EngineConfig {
-        package_cache_dirs: vec![TempDir::new().unwrap().path().to_path_buf()],
-        ..Default::default()
-    })
-    .unwrap();
-
-    engine.submit(DOC.to_string());
-    let output = engine
-        .compile_blocking(Duration::from_secs(30))
-        .expect("compile returns an output even on failure");
+    let output = compile_with_caches(&[TempDir::new().unwrap().path().to_path_buf()]);
 
     assert!(output.pages.is_empty(), "no pages without the package");
-    let has_package_error = output.diagnostics.iter().any(|d| {
-        d.severity == Severity::Error
-            && (d.message.contains("fake-pkg") || d.message.contains("package"))
-    });
+    let names_the_package = output
+        .diagnostics
+        .iter()
+        .any(|d| d.severity == Severity::Error && d.message.contains("fake-pkg"));
     assert!(
-        has_package_error,
-        "expected a package-related error, got: {:?}",
+        names_the_package,
+        "expected an error naming the missing package, got: {:?}",
         output.diagnostics
     );
 }
@@ -91,23 +99,10 @@ fn second_cache_root_is_searched() {
     let populated = TempDir::new().unwrap();
     install_fake_package(&populated);
 
-    let engine = Engine::new(EngineConfig {
-        package_cache_dirs: vec![empty.path().to_path_buf(), populated.path().to_path_buf()],
-        ..Default::default()
-    })
-    .unwrap();
-
-    engine.submit(DOC.to_string());
-    let output = engine
-        .compile_blocking(Duration::from_secs(30))
-        .expect("compile should search all cache roots");
-
-    assert!(
-        output
-            .diagnostics
-            .iter()
-            .all(|d| d.severity != Severity::Error),
-        "unexpected error diagnostics: {:?}",
-        output.diagnostics
-    );
+    // The first root alone yields nothing; only the second one has the
+    // package, so a rendered page proves the engine went on to search it.
+    assert_package_text_rendered(&compile_with_caches(&[
+        empty.path().to_path_buf(),
+        populated.path().to_path_buf(),
+    ]));
 }

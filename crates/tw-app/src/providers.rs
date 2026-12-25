@@ -346,11 +346,19 @@ mod tests {
         assert!(definitions_from_value(Some(json!(null))).is_empty());
     }
 
+    /// The URI is a percent-encoded file URL, exactly as LSP requires:
+    /// tinymist resolves it back to the path, so an unencoded space or CJK
+    /// character in it would not name the file.
     #[test]
     fn path_to_uri_encodes() {
-        let uri = path_to_uri(std::path::Path::new("/tmp/hello world.typ"));
-        assert!(uri.starts_with("file:///"));
-        assert!(uri.contains("hello%20world.typ") || uri.contains("hello world.typ"));
+        assert_eq!(
+            path_to_uri(std::path::Path::new("/tmp/hello world.typ")),
+            "file:///tmp/hello%20world.typ"
+        );
+        assert_eq!(
+            path_to_uri(std::path::Path::new("/tmp/你好.typ")),
+            "file:///tmp/%E4%BD%A0%E5%A5%BD.typ"
+        );
     }
 
     fn zero_range() -> lsp_types::Range {

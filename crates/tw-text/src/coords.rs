@@ -566,16 +566,6 @@ mod tests {
         }
     }
 
-    // Keep pretty_assertions referenced so the dev-dependency stays used.
-    #[test]
-    fn snapshot_helper() {
-        let text = "ab";
-        assert_eq!(
-            format!("{:?}", byte_to_utf16_pos(text, 1)),
-            "Some(Utf16Pos { line: 0, character: 1 })"
-        );
-    }
-
     #[test]
     fn buffer_utf16_offset_conversions() {
         // a(1 byte, 1 unit) 你(3 bytes, 1 unit) 👍(4 bytes, 2 units) b(1 byte, 1 unit):

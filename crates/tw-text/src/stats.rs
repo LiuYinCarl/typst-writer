@@ -45,7 +45,9 @@ mod tests {
         assert_eq!(stats.bytes, 10);
         assert_eq!(stats.chars, 8);
         assert_eq!(stats.lines, 3);
-        assert!(stats.words >= 2, "CJK char and ascii words both count");
+        // One word for the CJK character, one for the ASCII word; the
+        // newlines are separators.
+        assert_eq!(stats.words, 2);
     }
 
     #[test]
