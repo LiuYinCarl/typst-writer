@@ -107,8 +107,10 @@ pub enum LspStderr {
     Inherit,
     /// Discard the server's stderr.
     Null,
-    /// Append the server's stderr to a file; the parent directory is created
-    /// if needed, and an unwritable path degrades to [`LspStderr::Null`].
+    /// Write the server's stderr to a file, replacing the file's content
+    /// each time the server starts: one launch per file, so the log
+    /// describes the current session. The parent directory is created if
+    /// needed, and an unwritable path degrades to [`LspStderr::Null`].
     File(PathBuf),
 }
 
@@ -173,7 +175,12 @@ pub enum LspEvent {
     Exited(Option<String>),
 }
 
-/// Non-blocking handle to a running language server client. Cheap to clone.
+/// Handle to a running language server client. Cheap to clone. Calls split
+/// in two: notifications (`did_open`, `did_change`, ...) only queue bytes
+/// and return at once, while every request method (`completion`, `hover`,
+/// ...) blocks its calling thread until the server replies or the request
+/// timeout passes -- which is why the app issues requests from background
+/// tasks.
 pub struct ClientHandle {
     inner: Arc<Inner>,
 }

@@ -4,9 +4,10 @@
 # CI:     .github/workflows/ci.yml (job "deny")
 # Docs:   https://embarkstudios.github.io/cargo-deny/
 #
-# 版本纪律背景：typst 全家桶 / gpui / ropey / lsp-types 等关键依赖在根
-# Cargo.toml 用 `=` 精确锁定，保证关键路径永远只有单一版本。传递依赖的
-# 多版本问题由本文件的 [bans] 报告（见 make deps-dup）。
+# 版本纪律背景：typst 全家桶 / gpui / ropey 等关键依赖在根 Cargo.toml 用
+# `=` 精确锁定，保证关键路径永远只有单一版本；lsp-types 只用语义化版本
+# 约束，同样靠 [bans] 防止出现第二个版本。传递依赖的多版本问题由本文件
+# 的 [bans] 报告（见 make deps-dup）。
 
 [advisories]
 # 不做静默压制。传递依赖收到 RUSTSEC 公告且暂时无法修复时，在此处附带

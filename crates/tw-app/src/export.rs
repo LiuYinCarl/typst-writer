@@ -91,7 +91,7 @@ pub fn png_file_stem(document: Option<&Path>, page: usize, total: usize) -> Stri
 /// HTML-target compile, and turning the feature on belongs to
 /// `tw-typst-engine` (outside this change) plus a new engine export path.
 /// Upstream also still marks HTML export as under active development and
-/// incomplete (typst#5512), so this reports `false` for now.
+/// incomplete in typst 0.15, so this reports `false` for now.
 pub fn html_export_supported() -> bool {
     false
 }

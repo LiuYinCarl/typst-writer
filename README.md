@@ -90,7 +90,7 @@ scripts/coverage.sh        # 覆盖率门禁（library crates 阈值 85%）
 ```
 
 当前实测：**library crates 行覆盖率 96.8%**。`tw-app`（GPUI UI 壳）不计入
-覆盖率口径，理由见 AGENTS.md；其界面由 `tests/ui_render.rs` 的 headless
+覆盖率口径，理由见 AGENTS.md；其界面由 `tests/ui_render/` 下的 headless
 无障碍树测试覆盖（真实 WorkspaceView + 交互模拟）。
 
 ## 许可证

@@ -3,7 +3,7 @@
 #
 # Scope: crates/tw-app (the GPUI UI shell) is excluded because its code is
 # bound to window/GPU state that cannot be exercised in a unit-test harness.
-# The gate therefore applies to all library crates (tw-text, tw-editor-core,
+# The gate therefore applies to all library crates (tw-text, tw-markup,
 # tw-typst-engine, tw-lsp, tw-symbols), which hold all business logic.
 #
 # Usage: scripts/coverage.sh [threshold]   (default threshold: 85)

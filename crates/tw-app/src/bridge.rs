@@ -1,4 +1,5 @@
-//! Conversion bridges between engine output, LSP types and GPUI images.
+//! Conversions at the seams between engine output, LSP types and GPUI
+//! images, plus the application data directory lookup.
 //!
 //! Pure functions with unit tests; no GPUI rendering beyond `RenderImage`
 //! construction.

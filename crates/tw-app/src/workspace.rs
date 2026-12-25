@@ -2046,13 +2046,11 @@ impl WorkspaceView {
         .detach();
     }
 
-    /// Ask before replacing or closing a dirty document. Clean documents run
-    /// the queued action immediately; dirty ones require save, discard or
-    /// cancel so edits are never silently lost.
-    /// Ask before an action that discards a dirty document (closing a tab,
-    /// quitting). Clean documents run the queued action immediately; dirty
-    /// ones require save, discard or cancel so edits are never silently
-    /// lost.
+    /// Ask before an action that discards a dirty document -- closing its
+    /// tab or quitting, the two `PendingFileAction` paths; opening and
+    /// creating land in a fresh tab and never come here. Clean documents
+    /// run the queued action immediately; dirty ones require save, discard
+    /// or cancel so edits are never silently lost.
     fn guard_unsaved_changes(
         &mut self,
         action: PendingFileAction,

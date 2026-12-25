@@ -3,7 +3,8 @@
 //! Every function takes the buffer text plus a byte range and returns the
 //! replacement text together with the byte range the editor should select
 //! afterwards. Nothing here touches GPUI or the rope, so the whole module is
-//! unit-testable and can be wired into menus and key bindings later.
+//! unit-testable; the app's format commands are wired to it through
+//! `WorkspaceView::apply_format`.
 //!
 //! Shared conventions:
 //!
@@ -31,8 +32,7 @@ use std::ops::Range;
 /// (`*text*`, `_text_`); every other variant is a function-call wrap
 /// (`#underline[text]`, `#quote[text]`, `#align(center)[text]`). Quote and
 /// alignment are folded into this enum on purpose: they are content wraps
-/// exactly like underline, so one entry point keeps the future menu wiring
-/// uniform.
+/// exactly like underline, so one entry point serves every format command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CharStyle {
     Bold,
