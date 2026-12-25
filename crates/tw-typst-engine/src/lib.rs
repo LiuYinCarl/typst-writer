@@ -73,6 +73,7 @@ impl Engine {
             pixel_per_pt: f64::from(config.pixel_per_pt),
             cmd_rx,
             events_tx,
+            events_rx: events_rx.clone(),
             last: Arc::clone(&last),
             package_cache_dirs: Arc::new(config.package_cache_dirs),
         });

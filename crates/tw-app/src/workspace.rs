@@ -1035,12 +1035,6 @@ impl WorkspaceView {
             let mut rx = rx;
             while let Some(event) = rx.next().await {
                 let EngineEvent::Compiled(output) = event;
-                let pages = output
-                    .pages
-                    .iter()
-                    .map(bridge::page_to_render_image)
-                    .collect::<Result<Vec<_>, _>>()
-                    .unwrap_or_default();
                 let sizes = output
                     .pages
                     .iter()
@@ -1068,8 +1062,23 @@ impl WorkspaceView {
                 } else {
                     CompileStatus::Ok(output.compile_ms)
                 };
-                let output = Arc::clone(&output);
-                this.update(cx, |this, cx| {
+                let snapshot = Arc::clone(&output);
+                // Turning the pages into images is per-pixel work that grows
+                // with the document (a full copy plus an R/B swap per page),
+                // so it runs on the background executor -- like the
+                // image-file copy does -- and only the finished images come
+                // back to the UI thread.
+                let pages = cx
+                    .background_spawn(async move {
+                        output
+                            .pages
+                            .iter()
+                            .map(bridge::page_to_render_image)
+                            .collect::<Result<Vec<_>, _>>()
+                            .unwrap_or_default()
+                    })
+                    .await;
+                this.update(cx, move |this, cx| {
                     // An in-flight compile from a previous document or an
                     // older edit must not overwrite the newer state.
                     if submission < this.latest_submission {
@@ -1086,14 +1095,14 @@ impl WorkspaceView {
                             doc.compiled_version = version;
                             doc.pages = pages;
                             doc.page_sizes = sizes;
-                            doc.last_output = Some(output);
+                            doc.last_output = Some(snapshot);
                             doc.compile_status = status;
                             doc.engine_diagnostics = diagnostics;
                         }
                         None if this.pinned_entry.is_some() => {
                             this.pinned_pages = pages;
                             this.pinned_page_sizes = sizes;
-                            this.pinned_last_output = Some(output);
+                            this.pinned_last_output = Some(snapshot);
                             this.pinned_status = status;
                             this.pinned_engine_diagnostics = diagnostics;
                         }
@@ -1102,7 +1111,7 @@ impl WorkspaceView {
                             doc.compiled_version = version;
                             doc.pages = pages;
                             doc.page_sizes = sizes;
-                            doc.last_output = Some(output);
+                            doc.last_output = Some(snapshot);
                             doc.compile_status = status;
                             doc.engine_diagnostics = diagnostics;
                         }
