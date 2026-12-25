@@ -30,7 +30,6 @@ impl WorkspaceView {
             Ok(pair) => pair,
             Err(_) => return,
         };
-        let uri = self.active_doc().lsp_uri.clone();
         let root_path = self
             .active_doc()
             .file_path
@@ -38,21 +37,24 @@ impl WorkspaceView {
             .and_then(Path::parent)
             .filter(|path| !path.as_os_str().is_empty())
             .and_then(Path::to_str);
-        if let Err(error) = client.initialize(root_path) {
-            log::warn!("tw-app: tinymist initialize failed: {error}");
-            return;
-        }
-        let text = self.editor_text(cx);
-        client.did_open(&uri, &text);
-        self.active_doc_mut().lsp_open = true;
+        let initialize_result = match client.initialize(root_path) {
+            Ok(result) => result,
+            Err(error) => {
+                log::warn!("tw-app: tinymist initialize failed: {error}");
+                return;
+            }
+        };
+        let connected = crate::providers::ConnectedLsp::from_initialize(client, &initialize_result);
 
-        // Wire the tinymist-backed providers into the editor (completion,
-        // hover, go-to-definition).
-        let ix = self.active;
-        self.install_lsp_providers(ix, client.clone(), uri.clone(), cx);
-
-        self.lsp = Some(crate::providers::ConnectedLsp { client });
+        self.lsp = Some(connected);
         self.lsp_bridge_ready = true;
+
+        // Open the active document and wire the tinymist-backed providers into
+        // the editor (completion, hover, go-to-definition, semantic tokens when
+        // advertised).
+        let ix = self.active;
+        let text = self.editor_text(cx);
+        self.lsp_sync_document_uri(ix, &text, cx);
 
         // Pump tinymist notifications into the UI.
         let (tx, rx) = mpsc::unbounded::<tw_lsp::LspEvent>();
@@ -140,17 +142,17 @@ impl WorkspaceView {
         &self,
         ix: usize,
         client: tw_lsp::ClientHandle,
+        semantic_tokens: Option<Arc<crate::semantic_tokens::SemanticTokenMap>>,
         uri: String,
         cx: &mut Context<Self>,
     ) {
-        let bridge = std::rc::Rc::new(crate::providers::LspBridge { client, uri });
+        let bridge = std::rc::Rc::new(crate::providers::LspBridge {
+            client,
+            uri,
+            semantic_tokens,
+        });
         self.documents[ix].editor.update(cx, |ed, cx| {
-            let lsp = ed.lsp_mut();
-            lsp.completion_provider = Some(bridge.clone());
-            lsp.hover_provider = Some(bridge.clone());
-            lsp.definition_provider = Some(bridge.clone());
-            lsp.semantic_tokens_provider = Some(bridge.clone());
-            ed.refresh(cx);
+            crate::providers::install_providers_on_editor(ed, bridge, cx);
         });
     }
 
@@ -193,7 +195,13 @@ impl WorkspaceView {
         // Every group showing the document wires its own providers: the
         // bridge is per editor and speaks this document's URI.
         if self.doc_on_screen(ix) {
-            self.install_lsp_providers(ix, lsp.client.clone(), uri, cx);
+            self.install_lsp_providers(
+                ix,
+                lsp.client.clone(),
+                lsp.semantic_tokens.clone(),
+                uri,
+                cx,
+            );
         }
     }
 

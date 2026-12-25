@@ -36,6 +36,7 @@ pub use error::LspError;
 pub use framing::{FrameDecoder, MAX_FRAME_SIZE, frame_message};
 pub use snippet::expand_snippet;
 pub use types::{
-    LspDiagnostic, LspPosition, LspRange, LspTextEdit, SemanticToken, decode_semantic_tokens,
-    file_uri_from_path, semantic_token_legend, semantic_tokens_from_result,
+    LspDiagnostic, LspPosition, LspRange, LspTextEdit, SemanticToken, SemanticTokenLegend,
+    decode_semantic_tokens, file_uri_from_path, semantic_token_legend, semantic_tokens_from_result,
+    semantic_tokens_legend,
 };

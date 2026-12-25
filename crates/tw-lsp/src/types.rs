@@ -139,28 +139,66 @@ pub fn semantic_tokens_from_result(result: &serde_json::Value) -> Option<Vec<Sem
     Some(decode_semantic_tokens(&flat))
 }
 
+/// Semantic token legend advertised by the server in its `initialize` result.
+///
+/// `token_types[i]` names the token type encoded as integer `i`, and
+/// `token_modifiers[j]` names bit `1 << j` in each token's modifier bitmask.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SemanticTokenLegend {
+    /// Token type names in server index order.
+    pub token_types: Vec<String>,
+    /// Token modifier names in server bit-position order.
+    pub token_modifiers: Vec<String>,
+}
+
+/// Extract the full semantic token legend (`tokenTypes` and `tokenModifiers`)
+/// from an `initialize` result.
+///
+/// Reads `result.capabilities.semanticTokensProvider.legend`. Returns `None`
+/// when the server does not advertise semantic tokens, advertises an empty
+/// `tokenTypes` list, or sends a non-string entry in `tokenTypes` (silently
+/// dropping a malformed entry would shift every subsequent token type index).
+/// Missing or malformed `tokenModifiers` degrades to an empty list without
+/// discarding valid token types.
+pub fn semantic_tokens_legend(
+    initialize_result: &serde_json::Value,
+) -> Option<SemanticTokenLegend> {
+    let legend = initialize_result
+        .get("capabilities")?
+        .get("semanticTokensProvider")?
+        .get("legend")?;
+    let raw_types = legend.get("tokenTypes")?.as_array()?;
+    if raw_types.is_empty() {
+        return None;
+    }
+    let mut token_types = Vec::with_capacity(raw_types.len());
+    for value in raw_types {
+        token_types.push(value.as_str()?.to_owned());
+    }
+    let token_modifiers = legend
+        .get("tokenModifiers")
+        .and_then(|value| value.as_array())
+        .and_then(|entries| {
+            entries
+                .iter()
+                .map(|value| value.as_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()
+        })
+        .unwrap_or_default();
+    Some(SemanticTokenLegend {
+        token_types,
+        token_modifiers,
+    })
+}
+
 /// Extract the semantic token type legend from an `initialize` result.
 ///
-/// Reads
-/// `result.capabilities.semanticTokensProvider.legend.tokenTypes` (for
-/// tinymist 0.15: `comment, string, keyword, operator, number, function,
-/// decorator, type, namespace, bool, punct, escape, link, raw, label, ref,
-/// heading, marker, term, delim, pol, error, text`). Returns an empty vec
-/// when the server does not advertise semantic tokens; callers then fall
-/// back to a hard-coded legend.
+/// Reads `result.capabilities.semanticTokensProvider.legend.tokenTypes` via
+/// [`semantic_tokens_legend`]. Returns an empty vec when the server does not
+/// advertise a valid semantic token legend.
 pub fn semantic_token_legend(initialize_result: &serde_json::Value) -> Vec<String> {
-    initialize_result
-        .get("capabilities")
-        .and_then(|capabilities| capabilities.get("semanticTokensProvider"))
-        .and_then(|provider| provider.get("legend"))
-        .and_then(|legend| legend.get("tokenTypes"))
-        .and_then(|token_types| token_types.as_array())
-        .map(|token_types| {
-            token_types
-                .iter()
-                .filter_map(|value| value.as_str().map(str::to_owned))
-                .collect()
-        })
+    semantic_tokens_legend(initialize_result)
+        .map(|legend| legend.token_types)
         .unwrap_or_default()
 }
 
@@ -448,12 +486,92 @@ mod tests {
     fn semantic_token_legend_is_empty_without_the_capability() {
         assert!(semantic_token_legend(&serde_json::json!({})).is_empty());
         assert!(semantic_token_legend(&serde_json::json!(null)).is_empty());
-        // A legend with non-string entries keeps the string ones.
+        // A malformed legend with a non-string entry is rejected rather than
+        // shifting later indexes.
         let partial = serde_json::json!({
             "capabilities": { "semanticTokensProvider": {
                 "legend": { "tokenTypes": ["comment", 42] }
             } }
         });
-        assert_eq!(semantic_token_legend(&partial), vec!["comment".to_owned()]);
+        assert!(semantic_token_legend(&partial).is_empty());
+    }
+
+    #[test]
+    fn semantic_tokens_legend_reads_types_and_modifiers() {
+        let initialize_result = serde_json::json!({
+            "capabilities": {
+                "semanticTokensProvider": {
+                    "legend": {
+                        "tokenTypes": ["heading", "decorator", "keyword"],
+                        "tokenModifiers": ["math", "emph", "readonly", "strong"]
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            semantic_tokens_legend(&initialize_result),
+            Some(SemanticTokenLegend {
+                token_types: vec![
+                    "heading".to_owned(),
+                    "decorator".to_owned(),
+                    "keyword".to_owned(),
+                ],
+                token_modifiers: vec![
+                    "math".to_owned(),
+                    "emph".to_owned(),
+                    "readonly".to_owned(),
+                    "strong".to_owned(),
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn semantic_tokens_legend_handles_missing_empty_and_malformed_entries() {
+        assert_eq!(semantic_tokens_legend(&serde_json::json!({})), None);
+        assert_eq!(semantic_tokens_legend(&serde_json::json!(null)), None);
+
+        // Empty tokenTypes means no usable legend.
+        let empty = serde_json::json!({
+            "capabilities": { "semanticTokensProvider": {
+                "legend": { "tokenTypes": [], "tokenModifiers": ["strong"] }
+            } }
+        });
+        assert_eq!(semantic_tokens_legend(&empty), None);
+
+        // Non-string entry in tokenTypes rejects the legend to prevent index shifts.
+        let bad_type = serde_json::json!({
+            "capabilities": { "semanticTokensProvider": {
+                "legend": { "tokenTypes": ["keyword", 99, "string"] }
+            } }
+        });
+        assert_eq!(semantic_tokens_legend(&bad_type), None);
+
+        // Omitted or malformed tokenModifiers degrades to an empty modifier list
+        // without discarding valid tokenTypes.
+        let no_mods = serde_json::json!({
+            "capabilities": { "semanticTokensProvider": {
+                "legend": { "tokenTypes": ["keyword"] }
+            } }
+        });
+        assert_eq!(
+            semantic_tokens_legend(&no_mods),
+            Some(SemanticTokenLegend {
+                token_types: vec!["keyword".to_owned()],
+                token_modifiers: vec![],
+            })
+        );
+        let bad_mods = serde_json::json!({
+            "capabilities": { "semanticTokensProvider": {
+                "legend": { "tokenTypes": ["keyword"], "tokenModifiers": ["strong", 7] }
+            } }
+        });
+        assert_eq!(
+            semantic_tokens_legend(&bad_mods),
+            Some(SemanticTokenLegend {
+                token_types: vec!["keyword".to_owned()],
+                token_modifiers: vec![],
+            })
+        );
     }
 }
