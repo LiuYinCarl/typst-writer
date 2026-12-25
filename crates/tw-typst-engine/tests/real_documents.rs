@@ -1,14 +1,25 @@
 //! End-to-end tests against real-world Typst documents stored under
-//! `tests/testdata/` (downloaded from public GitHub repositories).
+//! `tests/testdata/` (downloaded from public GitHub repositories, cut down
+//! to what the compiled documents themselves import).
 //!
-//! These documents exercise the whole pipeline: multi-file projects,
-//! `@preview` packages (served from the local package cache populated by
-//! tinymist), project-local fonts, images, CJK text and heavy math.
+//! These documents exercise the whole pipeline -- multi-file projects,
+//! `@preview` packages, project-local fonts, images, CJK text and heavy
+//! math -- wherever the local package cache holds the packages they import
+//! (tinymist populates that cache alongside the editor). Where it does not,
+//! as on CI runners, each test pins the fallback contract instead and says
+//! so: the compile returns a package error and no page. The full
+//! assertions therefore only run on a machine that has compiled the same
+//! documents in the editor first.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
-use tw_typst_engine::{Engine, EngineConfig, Severity};
+use tw_typst_engine::{CompileOutput, Engine, EngineConfig, Severity};
+
+/// Ceiling for one compile of a heavy real document.
+const COMPILE_TIMEOUT: Duration = Duration::from_secs(300);
+const PDF_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn testdata_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -16,25 +27,67 @@ fn testdata_dir() -> PathBuf {
         .join("testdata")
 }
 
+/// Read a test source. The test data is part of the repository, so a
+/// missing file is a broken checkout rather than a reason to skip.
 fn source_of(path: &Path) -> String {
     std::fs::read_to_string(path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()))
 }
 
-fn has_package_error(diags: &[tw_typst_engine::Diagnostic]) -> bool {
-    diags.iter().any(|d| {
-        d.severity == Severity::Error
-            && (d.message.contains("package") || d.message.contains("unknown package"))
+/// An engine compiling under `root`, scanning `extra_font_dirs` in
+/// addition to the system font directories.
+fn engine_under(root: PathBuf, extra_font_dirs: impl IntoIterator<Item = PathBuf>) -> Engine {
+    let mut font_dirs = EngineConfig::default().font_dirs;
+    font_dirs.extend(extra_font_dirs);
+    Engine::new(EngineConfig {
+        root_dir: Some(root),
+        font_dirs,
+        ..Default::default()
     })
+    .unwrap()
 }
 
-/// Compile a real document and assert the success path: at least one page
-/// with actual pixels, no error diagnostics, and a valid PDF export.
-fn assert_successful_compile(engine: &Engine, label: &str) -> usize {
-    let output = engine
-        .compile_blocking(Duration::from_secs(180))
-        .unwrap_or_else(|e| panic!("{label}: compile failed: {e:?}"));
+/// The error diagnostics that report a package as missing or unknown: the
+/// sign that a document's `@preview` imports did not resolve.
+fn package_errors(output: &CompileOutput) -> Vec<&tw_typst_engine::Diagnostic> {
+    output
+        .diagnostics
+        .iter()
+        .filter(|diag| diag.severity == Severity::Error && diag.message.contains("package"))
+        .collect()
+}
 
+/// Compile a real document that imports `@preview` packages, resolved from
+/// the local package cache. `Some(output)` when they resolved. `None` when
+/// they did not -- CI runners have no cache -- after pinning the contract
+/// for that case: the compile returns (the unwrap here is part of the
+/// check: no hang, no panic), names a package in its error diagnostics and
+/// renders no page. The calling test's full assertions then only run where
+/// tinymist has compiled the same document before.
+#[allow(clippy::print_stderr)]
+fn compiled_with_local_packages(engine: &Engine, label: &str) -> Option<Arc<CompileOutput>> {
+    let output = engine
+        .compile_blocking(COMPILE_TIMEOUT)
+        .unwrap_or_else(|e| panic!("{label}: compile failed: {e:?}"));
+    let missing = package_errors(&output);
+    if missing.is_empty() {
+        return Some(output);
+    }
+    assert!(
+        output.pages.is_empty(),
+        "{label}: no pages when a package is missing"
+    );
+    eprintln!(
+        "{label}: @preview packages missing from the local cache; only the fallback contract is asserted ({})",
+        missing[0].message
+    );
+    None
+}
+
+/// Assert the success path on an already compiled document: no error
+/// diagnostics, at least one page with actual pixels, and a valid PDF
+/// export. Returns the page count.
+fn assert_successful_compile(engine: &Engine, output: &CompileOutput, label: &str) -> usize {
     let errors: Vec<_> = output
         .diagnostics
         .iter()
@@ -53,7 +106,7 @@ fn assert_successful_compile(engine: &Engine, label: &str) -> usize {
     }
 
     let pdf = engine
-        .export_pdf(Duration::from_secs(60))
+        .export_pdf(PDF_TIMEOUT)
         .unwrap_or_else(|e| panic!("{label}: pdf export failed: {e:?}"));
     assert!(
         pdf.starts_with(b"%PDF"),
@@ -63,28 +116,15 @@ fn assert_successful_compile(engine: &Engine, label: &str) -> usize {
 }
 
 #[test]
-fn physics_equation_sheet_compiles_with_packages() {
+fn equation_sheet_compiles_or_reports_missing_packages() {
     let root = testdata_dir();
-    let engine = Engine::new(EngineConfig {
-        root_dir: Some(root.clone()),
-        ..Default::default()
-    })
-    .unwrap();
+    let engine = engine_under(root.clone(), []);
     let text = source_of(&root.join("eq-sheet.typ"));
     engine.submit(text.clone());
-
-    // The document imports `@preview` packages that the engine resolves from
-    // the local package cache, which tinymist populates. On a machine (or
-    // runner) without that cache the documented contract is a graceful
-    // package error, not a panic — assert exactly that and stop.
-    let first = engine
-        .compile_blocking(Duration::from_secs(180))
-        .unwrap_or_else(|e| panic!("eq-sheet: compile failed: {e:?}"));
-    if has_package_error(&first.diagnostics) {
+    let Some(output) = compiled_with_local_packages(&engine, "eq-sheet") else {
         return;
-    }
-
-    let pages = assert_successful_compile(&engine, "eq-sheet");
+    };
+    assert_successful_compile(&engine, &output, "eq-sheet");
 
     // Source-position jump on real content: the middle of the document
     // should map back to a page location.
@@ -96,77 +136,34 @@ fn physics_equation_sheet_compiles_with_packages() {
         jump.is_some(),
         "jump_from_cursor should resolve inside the equation sheet"
     );
-    assert!(pages >= 1);
 }
 
 #[test]
-fn differential_equations_notes_compiles_with_local_template() {
+fn differential_equations_notes_compile_or_report_missing_packages() {
     let root = testdata_dir().join("diff-eq");
-    let engine = Engine::new(EngineConfig {
-        root_dir: Some(root.clone()),
-        ..Default::default()
-    })
-    .unwrap();
+    let engine = engine_under(root.clone(), []);
     engine.submit(source_of(&root.join("diff-eq.typ")));
-    let output = engine
-        .compile_blocking(Duration::from_secs(180))
-        .expect("diff-eq compile");
-
-    if has_package_error(&output.diagnostics) {
-        // Package cache not populated on this machine; graceful failure is
-        // the contract.
+    let Some(output) = compiled_with_local_packages(&engine, "diff-eq") else {
         return;
-    }
-    assert!(!output.pages.is_empty(), "diff-eq: no pages rendered");
-    assert!(
-        output
-            .diagnostics
-            .iter()
-            .all(|d| d.severity != Severity::Error),
-        "diff-eq: unexpected errors: {:?}",
-        output.diagnostics
-    );
+    };
+    assert_successful_compile(&engine, &output, "diff-eq");
 }
 
 #[test]
-fn chinese_thesis_compiles_with_local_fonts_and_packages() {
+fn chinese_thesis_compiles_or_reports_missing_packages() {
     let root = testdata_dir().join("nudt-paper");
-    if !root.exists() {
-        // The testdata submodule may not be checked out; skip quietly.
-        return;
-    }
-    let mut font_dirs = EngineConfig::default().font_dirs;
-    font_dirs.push(root.join("font"));
-    let engine = Engine::new(EngineConfig {
-        root_dir: Some(root.clone()),
-        font_dirs,
-        ..Default::default()
-    })
-    .unwrap();
-    engine.submit(source_of(&root.join("thesis.typ")));
-    let output = engine
-        .compile_blocking(Duration::from_secs(300))
-        .expect("thesis compile");
-
-    if has_package_error(&output.diagnostics) {
-        // Package cache not populated on this machine; graceful failure is
-        // the contract.
-        return;
-    }
-    assert!(!output.pages.is_empty(), "thesis: no pages rendered");
     assert!(
-        output
-            .diagnostics
-            .iter()
-            .all(|d| d.severity != Severity::Error),
-        "thesis: unexpected errors: {:?}",
-        output
-            .diagnostics
-            .iter()
-            .filter(|d| d.severity == Severity::Error)
-            .take(5)
-            .collect::<Vec<_>>()
+        root.join("thesis.typ").is_file(),
+        "thesis test data missing at {}",
+        root.display()
     );
+    // The template's own fonts sit next to the document.
+    let engine = engine_under(root.clone(), [root.join("font")]);
+    engine.submit(source_of(&root.join("thesis.typ")));
+    let Some(output) = compiled_with_local_packages(&engine, "thesis") else {
+        return;
+    };
+    assert_successful_compile(&engine, &output, "thesis");
     // A real thesis spans several pages.
     assert!(output.pages.len() >= 2, "thesis: expected multiple pages");
 }

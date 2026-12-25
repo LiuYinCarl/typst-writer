@@ -14,7 +14,6 @@ typst-ide.workspace = true
 typst-layout = "=0.15.1"
 typst-pdf.workspace = true
 typst-render.workspace = true
-tiny-skia.workspace = true
 crossbeam-channel.workspace = true
 jiff.workspace = true
 thiserror.workspace = true
@@ -22,6 +21,8 @@ thiserror.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 pretty_assertions.workspace = true
+# Only the render_debug diagnostic dumps a PNG itself.
+tiny-skia.workspace = true
 
 [lints]
 workspace = true

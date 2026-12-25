@@ -4,19 +4,14 @@
 //! field, never through sleeps, so the suite cannot be flaky.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tw_typst_engine::{CompileOutput, Engine, EngineConfig, EngineError, EngineEvent, Severity};
 
 const TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Unique test id so concurrent tests never share engine state.
-static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
-
 /// A fresh engine with the default configuration (embedded + system fonts).
 fn new_engine() -> Engine {
-    let _drop = TEST_SEQ.fetch_add(1, Ordering::SeqCst);
     Engine::new(EngineConfig::default()).expect("engine creation succeeds")
 }
 
@@ -79,7 +74,11 @@ fn warnings(output: &CompileOutput) -> Vec<&tw_typst_engine::Diagnostic> {
 // 1. Hello world: one opaque page, no diagnostics, sane timing.
 #[test]
 fn hello_world_compiles_to_one_page() {
-    let (_engine, output) = compile("Hello, world!");
+    let engine = new_engine();
+    engine.submit("Hello, world!".to_owned());
+    let started = Instant::now();
+    let output = engine.compile_blocking(TIMEOUT).expect("compile succeeds");
+    let wall_ms = started.elapsed().as_millis() as u64;
 
     // Versions only move forward; whether the submit woke the thread before
     // the blocking call is scheduler-dependent, so no exact version here.
@@ -101,12 +100,15 @@ fn hello_world_compiles_to_one_page() {
     assert!((page.width_pt - 595.28).abs() < 1.0);
     assert!((page.height_pt - 841.89).abs() < 1.0);
     assert!(page.width_px >= 1190, "2x pixel-per-pt default");
-    // Recorded and sane. Zero is legal: fully comemo-cached recompiles of a
-    // tiny document complete in under a millisecond.
+    // `compile_ms` times the compile itself in whole milliseconds (zero is
+    // legal: a comemo-cached recompile of a tiny document finishes in under
+    // one), so it can never exceed the wall time of the call that produced
+    // it. A unit mix-up, nanoseconds read as milliseconds, would.
     assert!(
-        output.compile_ms < 60_000,
-        "compile_ms not plausible: {}",
-        output.compile_ms
+        output.compile_ms <= wall_ms + 1,
+        "compile_ms {} exceeds the {} ms the call took",
+        output.compile_ms,
+        wall_ms
     );
 }
 
@@ -572,6 +574,15 @@ fn public_types_are_nameable() {
     let _: PathBuf = PathBuf::from("/tmp");
     let config = EngineConfig::default();
     assert_eq!(config.pixel_per_pt, 2.0);
+    // Whatever the platform, its default directories are absolute paths,
+    // ready for the filesystem. The per-platform lists themselves are pinned
+    // by the `config` unit tests against a fake environment; Linux and
+    // Windows lists are not empty either.
+    assert!(
+        config.font_dirs.iter().all(|dir| dir.is_absolute()),
+        "font paths must be expanded before filesystem access: {:?}",
+        config.font_dirs
+    );
     #[cfg(target_os = "macos")]
     {
         assert_eq!(
@@ -585,17 +596,6 @@ fn public_types_are_nameable() {
         let expected_user_dir =
             std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Fonts"));
         assert_eq!(config.font_dirs.get(3), expected_user_dir.as_ref());
-        assert!(
-            config
-                .font_dirs
-                .iter()
-                .all(|dir| !dir.to_string_lossy().starts_with('~')),
-            "font paths must be expanded before filesystem access"
-        );
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        assert!(config.font_dirs.is_empty());
     }
     assert_eq!(config.root_dir, None);
 }

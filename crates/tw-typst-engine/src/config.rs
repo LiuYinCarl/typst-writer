@@ -182,13 +182,29 @@ mod tests {
             )
         );
 
+        // Linux: the two system directories come first, then the per-user
+        // ones; without a home the list is still not empty.
         let linux = font_dirs_for(
             "linux",
             env(&[("XDG_DATA_HOME", "/home/me/.data"), ("HOME", "/home/me")]),
         );
-        assert!(linux.contains(&PathBuf::from("/usr/share/fonts")));
-        assert!(linux.contains(&PathBuf::from("/home/me/.data/fonts")));
-        assert!(linux.contains(&PathBuf::from("/home/me/.fonts")));
+        assert_eq!(
+            linux,
+            vec![
+                PathBuf::from("/usr/share/fonts"),
+                PathBuf::from("/usr/local/share/fonts"),
+                PathBuf::from("/home/me/.data/fonts"),
+                PathBuf::from("/home/me/.fonts"),
+            ]
+        );
+        assert_eq!(
+            font_dirs_for("linux", env(&[])),
+            vec![
+                PathBuf::from("/usr/share/fonts"),
+                PathBuf::from("/usr/local/share/fonts"),
+            ],
+            "no home: only the system directories"
+        );
     }
 
     #[test]
