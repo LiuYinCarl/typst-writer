@@ -442,8 +442,8 @@ fn external_change_note_appears_and_one_click_reload_restores_disk_text(cx: &mut
         "no note before an outside write"
     );
 
-    // Another program rewrites the file; the next compile landing is the
-    // production moment where the disk is re-statted.
+    // Another program rewrites the file; the compile landing that the
+    // refresh command triggers re-stats the disk right away.
     std::fs::write(&doc, "= v2 external\n").unwrap();
     vcx.dispatch_action(tw_app::RefreshPreview);
     wait_for_external_note(vcx);
@@ -482,6 +482,48 @@ fn external_change_note_appears_and_one_click_reload_restores_disk_text(cx: &mut
     wait_for_version(&view, vcx, baseline + 2);
     let _ = draw(vcx);
     assert!(vcx.debug_bounds("external-change").is_none());
+}
+
+/// With live preview off nothing compiles, so no compile landing ever
+/// re-stats the disk: the periodic watch alone has to notice an outside
+/// write.
+#[gpui::test]
+fn external_change_is_noticed_without_any_compile(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let doc = dir.path().join("doc.typ");
+    std::fs::write(&doc, "= v1\n").unwrap();
+
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    open_recent(vcx, doc.clone());
+    wait_for_bounds(vcx, "page-0");
+    let _ = draw(vcx);
+    assert!(
+        vcx.debug_bounds("external-change").is_none(),
+        "no note before an outside write"
+    );
+
+    // Live preview off: nothing that follows compiles.
+    vcx.dispatch_action(tw_app::ToggleLivePreview);
+    vcx.run_until_parked();
+    let version = compiled_version(&view, vcx);
+
+    // Another program rewrites the file. One poll later the note is up, and
+    // the compile version never moved: no compile was involved.
+    std::fs::write(&doc, "= v2 external\n").unwrap();
+    vcx.executor()
+        .advance_clock(tw_app::workspace::EXTERNAL_CHANGE_POLL);
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    assert!(
+        vcx.debug_bounds("external-change").is_some(),
+        "the periodic watch notices the outside write"
+    );
+    assert_eq!(
+        compiled_version(&view, vcx),
+        version,
+        "detection must not depend on a compile landing"
+    );
 }
 
 #[gpui::test]

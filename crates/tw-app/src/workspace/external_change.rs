@@ -1,17 +1,45 @@
-//! External-change detection: the disk snapshot model, the re-stat pass on
-//! compile landings, and the「重新加载」/「保留我的版本」answers to the
-//! external-change note.
+//! External-change detection: the disk snapshot model, the re-stat pass that
+//! compile landings and a periodic poll both run, and the
+//!「重新加载」/「保留我的版本」answers to the external-change note.
 
 use super::*;
 
+/// How often the open documents' files are re-stated between compiles: one
+/// stat per open document, cheap enough to run unconditionally, and short
+/// enough that an outside write shows up about as soon as the user is back
+/// in the window. Public so the headless tests can move the clock by
+/// exactly one poll.
+pub const EXTERNAL_CHANGE_POLL: Duration = Duration::from_secs(2);
+
 impl WorkspaceView {
+    /// Watch the open documents' files between compiles, so that an outside
+    /// write is noticed with live preview off or while nothing is typed:
+    /// every [`EXTERNAL_CHANGE_POLL`] the same re-stat pass runs that a
+    /// compile landing triggers.
+    pub(crate) fn spawn_external_change_watch(cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(EXTERNAL_CHANGE_POLL).await;
+                if this
+                    .update(cx, |this, cx| this.refresh_external_changes(cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     /// Re-stat every open document's file and mark the ones whose disk state
     /// no longer matches the snapshot taken at open/save/reload time. Runs on
-    /// compile landings: the cheapest steady moment after every relevant
+    /// compile landings -- the cheapest steady moment after every relevant
     /// interaction (edits settle, tabs switch, pins change, refresh runs) --
-    /// the UI toolkit keeps window-activation notifications private, so
-    /// there is no public re-focus hook to hang this on. The cost is one
-    /// stat per open document per compile.
+    /// and on the poll of [`Self::spawn_external_change_watch`], which
+    /// covers the stretches without a compile: the UI toolkit keeps
+    /// window-activation notifications private, so there is no public
+    /// re-focus hook to hang this on. The cost is one stat per open
+    /// document per run.
     pub(crate) fn refresh_external_changes(&mut self, cx: &mut Context<Self>) {
         let mut noticed = false;
         for doc in &mut self.documents {
