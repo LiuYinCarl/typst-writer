@@ -249,18 +249,33 @@ fn menu_actions_dispatch_without_panicking(cx: &mut TestAppContext) {
     let _ = draw(vcx);
 
     // Appearance commands are real: the preference flips and persists in
-    // the workspace settings (tests run without touching real storage).
+    // the workspace settings (tests run without touching real storage),
+    // and every switch repaints the global theme in the bundled warm pair
+    // -- the amber-charcoal in dark, the cream paper in light.
+    let background = |vcx: &mut gpui::VisualTestContext| {
+        vcx.update(|_, cx| gpui_component::theme::Theme::global(cx).colors.background)
+    };
     vcx.dispatch_action(SetThemeDark);
     vcx.run_until_parked();
     assert_eq!(
         vcx.update(|_, cx| view.read_with(cx, |view, _| view.theme_mode())),
         tw_app::settings::ThemeModeSetting::Dark
     );
+    assert_eq!(
+        background(vcx),
+        gpui::rgb(0x262220).into(),
+        "dark must paint the warm charcoal"
+    );
     vcx.dispatch_action(SetThemeLight);
     vcx.run_until_parked();
     assert_eq!(
         vcx.update(|_, cx| view.read_with(cx, |view, _| view.theme_mode())),
         tw_app::settings::ThemeModeSetting::Light
+    );
+    assert_eq!(
+        background(vcx),
+        gpui::rgb(0xfaf6ea).into(),
+        "light must paint the cream paper"
     );
     vcx.dispatch_action(SetThemeSystem);
     vcx.run_until_parked();

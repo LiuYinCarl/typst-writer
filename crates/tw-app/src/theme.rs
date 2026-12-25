@@ -1,12 +1,13 @@
 //! The bundled warm theme pair and its application.
 //!
 //! The stock gpui-component defaults are cool neutral grays with a pure
-//! black dark mode. This module registers the bundled warm pair — a cream
-//! paper light theme and an amber-charcoal dark theme — and makes
-//! [`apply`] the single funnel every theme switch goes through: after the
-//! mode loads its registered theme, the warm pair is swapped in as the
-//! per-mode configs, which the theme layer detects and re-projects onto
-//! every window.
+//! black dark mode. This module registers the bundled warm pair -- a cream
+//! paper light theme and an amber-charcoal dark theme -- and makes
+//! [`apply`] the single funnel every appearance switch goes through, from
+//! startup and the `TW_THEME` override to the view menu commands:
+//! [`install`] runs once after `gpui_component::init`, and each `apply`
+//! makes the pair both per-mode configs before the mode is loaded from
+//! them, so every window repaints in the warm palette.
 
 use std::rc::Rc;
 
@@ -20,7 +21,7 @@ const LIGHT_NAME: &str = "暖昼";
 const DARK_NAME: &str = "暖夜";
 
 /// The bundled pair, kept alive for the lifetime of the app so every
-/// `Theme::change` can be followed by swapping the pair back in.
+/// appearance switch can swap it back in.
 struct WarmThemes {
     light: Rc<ThemeConfig>,
     dark: Rc<ThemeConfig>,
@@ -28,41 +29,56 @@ struct WarmThemes {
 
 impl Global for WarmThemes {}
 
-/// Parse and register the bundled pair with the theme registry, and stash
-/// the parsed configs globally. Call once during app startup, after
-/// `gpui_component::init`.
+/// Parse and register the bundled pair, both with the theme registry (so
+/// the pair's names resolve like any other theme) and as the global
+/// [`WarmThemes`] that [`apply`] reads. Call once during app startup, right
+/// after `gpui_component::init` has created the theme layer.
 pub fn install(cx: &mut App) {
     ThemeRegistry::global_mut(cx)
         .load_themes_from_str(WARM_THEMES)
         .expect("bundled warm themes must parse");
-    let themes = ThemeRegistry::global(cx).themes().clone();
-    let light = themes
-        .get(LIGHT_NAME)
-        .unwrap_or_else(|| panic!("bundled theme {LIGHT_NAME} must be registered"))
-        .clone();
-    let dark = themes
-        .get(DARK_NAME)
-        .unwrap_or_else(|| panic!("bundled theme {DARK_NAME} must be registered"))
-        .clone();
+    let registry = ThemeRegistry::global(cx);
+    let light = registry.themes().get(LIGHT_NAME).cloned();
+    let dark = registry.themes().get(DARK_NAME).cloned();
+    let (Some(light), Some(dark)) = (light, dark) else {
+        panic!("bundled themes {LIGHT_NAME} and {DARK_NAME} must be registered");
+    };
     cx.set_global(WarmThemes { light, dark });
 }
 
-/// Apply an appearance preference: load the registered theme for the mode
-/// (so `TW_THEME` and system switches keep working), then swap in the warm
-/// pair as both per-mode configs. The theme layer re-projects the swap onto
-/// every window.
-pub fn apply(preference: ThemeModeSetting, cx: &mut App) {
-    match preference {
-        ThemeModeSetting::System => Theme::sync_system_appearance(None, cx),
-        ThemeModeSetting::Light => Theme::change(ThemeMode::Light, None, cx),
-        ThemeModeSetting::Dark => Theme::change(ThemeMode::Dark, None, cx),
+/// The appearance to start in. `TW_THEME=dark|light` overrides everything
+/// (for screenshots and theme debugging); any other value is no override
+/// and follows the system appearance; unset restores `saved`, the
+/// preference the user picked in the view menu.
+pub(crate) fn startup_preference(
+    env_theme: Option<&str>,
+    saved: ThemeModeSetting,
+) -> ThemeModeSetting {
+    match env_theme {
+        Some("dark") => ThemeModeSetting::Dark,
+        Some("light") => ThemeModeSetting::Light,
+        Some(_) => ThemeModeSetting::System,
+        None => saved,
     }
+}
+
+/// Apply an appearance preference in the warm pair. The pair is swapped in
+/// as both per-mode configs first; the mode load that follows (the system
+/// appearance included) then reads its colors from the pair. The reverse
+/// order would paint the stock theme once and only turn warm the next time
+/// around, because a swap alone reloads nothing.
+pub fn apply(preference: ThemeModeSetting, cx: &mut App) {
     let pair = cx.global::<WarmThemes>();
     let (light, dark) = (pair.light.clone(), pair.dark.clone());
     Theme::update(cx, |theme| {
         theme.light_theme = light;
         theme.dark_theme = dark;
     });
+    match preference {
+        ThemeModeSetting::System => Theme::sync_system_appearance(None, cx),
+        ThemeModeSetting::Light => Theme::change(ThemeMode::Light, None, cx),
+        ThemeModeSetting::Dark => Theme::change(ThemeMode::Dark, None, cx),
+    }
 }
 
 #[cfg(test)]
@@ -70,34 +86,77 @@ mod tests {
     use super::*;
     use gpui::TestAppContext;
 
+    /// The `Hsla` a theme file's `#rrggbb` stands for.
+    fn warm(hex: u32) -> gpui::Hsla {
+        gpui::rgb(hex).into()
+    }
+
+    fn background(cx: &App) -> gpui::Hsla {
+        Theme::global(cx).colors.background
+    }
+
     /// The pair must actually project onto the global theme: dark resolves
     /// to the amber-charcoal background, light to the cream paper, and the
-    /// swap works both ways (the projection is what every surface paints).
+    /// switch works both ways, repeatedly (the projection is what every
+    /// surface paints).
     #[gpui::test]
     fn warm_pair_projects_warm_backgrounds_for_both_modes(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_component::init(cx);
             install(cx);
-            apply(ThemeModeSetting::Dark, cx);
-            let background = gpui_component::theme::Theme::global(cx)
-                .colors
-                .background;
-            assert_eq!(
-                background,
-                gpui::Rgba::from_hex("#262220").into(),
-                "dark mode must paint the warm charcoal, not pure black"
-            );
         });
+        for (preference, expected) in [
+            (ThemeModeSetting::Dark, warm(0x262220)),
+            (ThemeModeSetting::Light, warm(0xfaf6ea)),
+            (ThemeModeSetting::Dark, warm(0x262220)),
+            (ThemeModeSetting::Light, warm(0xfaf6ea)),
+        ] {
+            cx.update(|cx| {
+                apply(preference, cx);
+                assert_eq!(
+                    background(cx),
+                    expected,
+                    "{preference:?} must paint the warm background"
+                );
+            });
+        }
+    }
+
+    /// An appearance switch that lands on the mode already current must
+    /// still repaint in the pair: the startup path applies right after
+    /// `gpui_component::init` loaded the stock light theme, without a mode
+    /// change in between.
+    #[gpui::test]
+    fn apply_repaints_the_current_mode_in_the_pair(cx: &mut TestAppContext) {
         cx.update(|cx| {
+            gpui_component::init(cx);
+            assert_eq!(Theme::global(cx).mode, ThemeMode::Light, "init loads light");
+            install(cx);
             apply(ThemeModeSetting::Light, cx);
-            let background = gpui_component::theme::Theme::global(cx)
-                .colors
-                .background;
             assert_eq!(
-                background,
-                gpui::Rgba::from_hex("#faf6ea").into(),
-                "light mode must paint the cream paper"
+                background(cx),
+                warm(0xfaf6ea),
+                "light must turn warm without a mode change"
             );
         });
+    }
+
+    #[test]
+    fn startup_preference_env_override_beats_the_saved_choice() {
+        let saved = ThemeModeSetting::Dark;
+        assert_eq!(
+            startup_preference(Some("dark"), saved),
+            ThemeModeSetting::Dark
+        );
+        assert_eq!(
+            startup_preference(Some("light"), saved),
+            ThemeModeSetting::Light
+        );
+        assert_eq!(
+            startup_preference(Some("sepia"), saved),
+            ThemeModeSetting::System,
+            "an unrecognized value is no override"
+        );
+        assert_eq!(startup_preference(None, saved), saved);
     }
 }

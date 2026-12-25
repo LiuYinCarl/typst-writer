@@ -2507,10 +2507,11 @@ impl WorkspaceView {
         self.settings.theme_mode
     }
 
-    /// Switch the appearance and persist the choice.
+    /// Switch the appearance -- in the bundled warm pair, like every
+    /// appearance switch -- and persist the choice.
     pub fn set_theme_mode(&mut self, mode: settings::ThemeModeSetting, cx: &mut Context<Self>) {
         if self.settings.theme_mode != mode {
-            crate::apply_theme_preference(mode, cx);
+            crate::theme::apply(mode, cx);
             self.settings.theme_mode = mode;
             self.save_settings();
             cx.notify();
