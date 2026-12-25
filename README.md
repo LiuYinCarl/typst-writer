@@ -83,14 +83,14 @@ cargo run -p tw-app --bin typst-writer
 ## 开发
 
 ```sh
-cargo test --workspace     # 测试（约 240 项，含属性测试与 headless UI 测试）
+cargo test --workspace     # 测试（578 项，含属性测试与 headless UI 测试）
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 scripts/coverage.sh        # 覆盖率门禁（library crates 阈值 85%）
 ```
 
-当前实测：**library crates 行覆盖率 96.8%**。`tw-app`（GPUI UI 壳）不计入
-覆盖率口径，理由见 AGENTS.md；其界面由 `tests/ui_render/` 下的 headless
+当前实测：**library crates 行覆盖率 96.8%**（2026-12-26）。`tw-app`（GPUI UI 壳）
+的源码不计入覆盖率口径，理由见 AGENTS.md；其界面由 `tests/ui_render/` 下的 headless
 无障碍树测试覆盖（真实 WorkspaceView + 交互模拟）。
 
 ## 许可证
