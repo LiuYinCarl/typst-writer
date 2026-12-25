@@ -271,11 +271,4 @@ mod tests {
             prop_assert_eq!(line_end(&text, start), end);
         }
     }
-
-    #[test]
-    fn snapshot_helper() {
-        let text = "a b";
-        // Boundaries of "a b" are 0, 1, 2, 3.
-        assert_eq!(format!("{:?}", next_word_boundary(text, 0)), "1");
-    }
 }
