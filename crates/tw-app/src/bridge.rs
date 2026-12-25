@@ -47,6 +47,22 @@ pub fn byte_range_to_lsp_range(
     Some(lsp_range(start, end))
 }
 
+/// Convert a byte range in `text` to an LSP (UTF-16) range for display.
+/// Where [`byte_range_to_lsp_range`] rejects a range that does not fit
+/// `text`, this pulls it back onto the text -- an end past the end or
+/// inside a multi-byte character lands on the nearest earlier boundary --
+/// so a diagnostic that outlived the edit that invalidated it shows
+/// displaced for a moment instead of not at all.
+pub fn clamped_byte_range_to_lsp_range(
+    text: &str,
+    range: std::ops::Range<usize>,
+) -> lsp_types::Range {
+    lsp_range(
+        tw_text::byte_to_utf16_pos_clamped(text, range.start),
+        tw_text::byte_to_utf16_pos_clamped(text, range.end),
+    )
+}
+
 /// Convert an LSP (UTF-16) range to a byte range in `text`.
 // Currently exercised by tests only; needed for future preview-side source
 // highlighting.
@@ -194,6 +210,20 @@ mod tests {
         assert!(byte_range_to_lsp_range(text, 0..1).is_some());
         assert!(byte_range_to_lsp_range(text, 0..2).is_some());
         assert!(byte_range_to_lsp_range(text, 0..3).is_none());
+    }
+
+    #[test]
+    fn clamped_lsp_range_pulls_a_stale_range_onto_the_text() {
+        // 你 takes bytes 0..3 and one UTF-16 unit, 好 3..6 and one.
+        let text = "你好";
+        let stale = clamped_byte_range_to_lsp_range(text, 1..9);
+        assert_eq!((stale.start.line, stale.start.character), (0, 0));
+        assert_eq!((stale.end.line, stale.end.character), (0, 2));
+        // A range that fits converts exactly like the strict form.
+        assert_eq!(
+            clamped_byte_range_to_lsp_range(text, 3..6),
+            byte_range_to_lsp_range(text, 3..6).unwrap()
+        );
     }
 
     #[test]

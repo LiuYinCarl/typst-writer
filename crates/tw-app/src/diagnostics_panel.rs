@@ -114,27 +114,24 @@ impl WorkspaceView {
                     .hover(|style| style.bg(theme.list_hover))
                     .on_mouse_down(MouseButton::Left, {
                         let file = entry.file.clone();
-                        cx.listener(move |this, _, window, cx| match &file {
+                        cx.listener(move |this, _, window, cx| {
                             // Another file's diagnostic: open it (reusing
                             // its tab when one exists) and jump inside it.
-                            Some(file) => {
+                            if let Some(file) = &file {
                                 this.open_path(file.clone(), window, cx);
                                 this.set_focused_pane(PaneFocus::Primary, window, cx);
-                                let text = this.editor_text(cx);
-                                if let Some(byte) =
-                                    tw_text::utf16_pos_to_byte(&text, Utf16Pos { line, character })
-                                {
-                                    this.jump_to_byte(byte, window, cx);
-                                }
                             }
-                            None => {
-                                let text = this.editor_text(cx);
-                                if let Some(byte) =
-                                    tw_text::utf16_pos_to_byte(&text, Utf16Pos { line, character })
-                                {
-                                    this.jump_to_byte(byte, window, cx);
-                                }
-                            }
+                            // The row's position as the text stands now: a
+                            // position that no longer fits -- from before
+                            // the latest edit -- lands on the nearest place
+                            // that does, so the click always goes somewhere
+                            // instead of doing nothing.
+                            let text = this.editor_text(cx);
+                            let byte = tw_text::utf16_pos_to_byte_clamped(
+                                &text,
+                                Utf16Pos { line, character },
+                            );
+                            this.jump_to_byte(byte, window, cx);
                         })
                     })
                     .child(
