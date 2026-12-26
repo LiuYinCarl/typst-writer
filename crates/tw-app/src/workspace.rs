@@ -448,6 +448,18 @@ pub struct WorkspaceView {
     pub(crate) engine: Arc<Engine>,
     pub(crate) lsp: Option<crate::providers::ConnectedLsp>,
     pub(crate) lsp_bridge_ready: bool,
+    /// What the status bar reports about the language server.
+    pub(crate) lsp_status: crate::providers::LspStatus,
+    /// Bumped on every start attempt so a late `initialize` result or a
+    /// stale reconnect timer cannot act on a superseded attempt.
+    pub(crate) lsp_generation: u64,
+    /// Automatic reconnects already spent on the current outage; reset to
+    /// zero by every successful connect.
+    pub(crate) lsp_reconnects_used: u32,
+    /// Set when the server exited while a start attempt was still running:
+    /// that attempt's result is still applied, but must not end in a ready
+    /// state pointing at a dead process.
+    pub(crate) lsp_saw_exit: bool,
     pub(crate) preview_width: Arc<Mutex<Option<gpui::Pixels>>>,
     pub(crate) page_bounds: Arc<Mutex<Vec<Option<gpui::Bounds<Pixels>>>>>,
     /// Scroll state of the preview viewport; the cursor follow drives it
@@ -655,6 +667,10 @@ impl WorkspaceView {
             engine,
             lsp: None,
             lsp_bridge_ready: false,
+            lsp_status: crate::providers::LspStatus::Connecting { attempt: 1 },
+            lsp_generation: 0,
+            lsp_reconnects_used: 0,
+            lsp_saw_exit: false,
             page_bounds: Arc::new(Mutex::new(Vec::new())),
             preview_scroll: gpui::ScrollHandle::new(),
             synced_cursor_byte: None,
@@ -753,7 +769,7 @@ impl WorkspaceView {
         this.active_doc_mut().outline_entries = tw_markup::outline::outline(&text);
 
         this.spawn_engine_pump(cx);
-        this.spawn_lsp(cx);
+        this.begin_lsp_startup(cx);
         Self::spawn_external_change_watch(cx);
         this
     }
@@ -2443,6 +2459,17 @@ impl WorkspaceView {
     #[doc(hidden)]
     pub fn lsp_ready(&self) -> bool {
         self.lsp_bridge_ready
+    }
+
+    /// Shut the language server down through its own `shutdown`/`exit`
+    /// handshake, the way a clean operator-driven stop goes. The server
+    /// exits and the workspace reconnects on its own; exposed for UI
+    /// verification of that recovery.
+    #[doc(hidden)]
+    pub fn shutdown_language_server(&self) {
+        if let Some(lsp) = self.lsp.as_ref() {
+            lsp.client.shutdown_exit();
+        }
     }
 
     /// Horizontal scroll offset of the preview viewport (nonzero only when

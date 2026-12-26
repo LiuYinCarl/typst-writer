@@ -1,11 +1,36 @@
 //! Language-server pipeline: spawning the tinymist client, wiring the
 //! editor providers, keeping `didOpen`/`didClose` balanced per document,
-//! and routing pushed diagnostics onto the workspace side.
+//! and routing pushed diagnostics onto the workspace side. Startup runs
+//! off the UI thread and failures are visible in the status bar; an
+//! unexpected server exit reconnects a bounded number of times.
+
+use std::time::Duration;
 
 use super::*;
 
+/// Automatic reconnect attempts after a failed or dead start; the wait
+/// before each retry doubles from [`LSP_RECONNECT_BACKOFF`].
+const LSP_RECONNECT_MAX: u32 = 3;
+const LSP_RECONNECT_BACKOFF: Duration = Duration::from_secs(1);
+
+/// The wait before reconnect attempt `used + 1` (0-based), or `None` when
+/// the budget is spent and the server is reported unavailable.
+fn next_reconnect_delay(used: u32) -> Option<Duration> {
+    (used < LSP_RECONNECT_MAX).then(|| LSP_RECONNECT_BACKOFF * (1 << used))
+}
+
 impl WorkspaceView {
-    pub(crate) fn spawn_lsp(&mut self, cx: &mut Context<Self>) {
+    /// Start a language-server attempt: spawn the process, run the blocking
+    /// `initialize` on a thread of its own, and apply the result on the UI
+    /// thread when it arrives. Called once from startup and once per
+    /// scheduled reconnect.
+    ///
+    /// The thread is what keeps the window responsive: `initialize` blocks
+    /// until the server answers (up to the client's request timeout), and
+    /// GPUI's background executor shares the UI thread under the test
+    /// scheduler, so an async background task would hang the window here
+    /// exactly as before.
+    pub(crate) fn begin_lsp_startup(&mut self, cx: &mut Context<Self>) {
         // The server logs its own progress on stderr. Routing it to a file
         // keeps the terminal that launched the app readable; `TW_LSP_STDERR
         // =inherit` restores the terminal feed, `=off` discards it.
@@ -25,54 +50,175 @@ impl WorkspaceView {
             stderr,
             ..tw_lsp::ClientConfig::default()
         };
-        let spawned = tw_lsp::spawn(config);
-        let (client, events) = match spawned {
+        let (client, events) = match tw_lsp::spawn(config) {
             Ok(pair) => pair,
-            Err(_) => return,
+            Err(error) => {
+                // A missing or unusable executable stays missing: retries
+                // cannot help, so this failure ends without reconnects.
+                log::warn!("tw-app: tinymist spawn failed: {error}");
+                self.lsp_status = crate::providers::LspStatus::Unavailable {
+                    reason: "未找到 tinymist，补全与诊断不可用",
+                };
+                self.lsp_reconnects_used = LSP_RECONNECT_MAX;
+                cx.notify();
+                return;
+            }
         };
-        let root_path = self
+        self.lsp_generation += 1;
+        let generation = self.lsp_generation;
+        self.lsp_status = crate::providers::LspStatus::Connecting {
+            attempt: self.lsp_reconnects_used + 1,
+        };
+        cx.notify();
+
+        // Owned so the initialize thread does not borrow from `self`.
+        let root_path: Option<String> = self
             .active_doc()
             .file_path
             .as_deref()
             .and_then(Path::parent)
             .filter(|path| !path.as_os_str().is_empty())
-            .and_then(Path::to_str);
-        let initialize_result = match client.initialize(root_path) {
-            Ok(result) => result,
-            Err(error) => {
-                log::warn!("tw-app: tinymist initialize failed: {error}");
-                return;
-            }
-        };
-        let connected = crate::providers::ConnectedLsp::from_initialize(client, &initialize_result);
+            .and_then(Path::to_str)
+            .map(str::to_owned);
+        let (result_tx, result_rx) = mpsc::unbounded();
+        let client_for_init = client.clone();
+        std::thread::spawn(move || {
+            let _ = result_tx.unbounded_send(client_for_init.initialize(root_path.as_deref()));
+        });
 
-        self.lsp = Some(connected);
-        self.lsp_bridge_ready = true;
-
-        // Open the active document and wire the tinymist-backed providers into
-        // the editor (completion, hover, go-to-definition, semantic tokens when
-        // advertised).
-        let ix = self.active;
-        let text = self.editor_text(cx);
-        self.lsp_sync_document_uri(ix, &text, cx);
-
-        // Pump tinymist notifications into the UI.
-        let (tx, rx) = mpsc::unbounded::<tw_lsp::LspEvent>();
+        // Pump tinymist notifications into the UI. Events carry the
+        // generation they belong to: after a reconnect, whatever the torn
+        // down connection still delivers is dropped instead of being
+        // mistaken for the new server's exit.
+        let (tx, rx) = mpsc::unbounded::<(u64, tw_lsp::LspEvent)>();
         std::thread::spawn(move || {
             while let Ok(event) = events.recv() {
-                if tx.unbounded_send(event).is_err() {
+                if tx.unbounded_send((generation, event)).is_err() {
                     break;
                 }
             }
         });
         cx.spawn(async move |this, cx| {
             let mut rx = rx;
-            while let Some(event) = rx.next().await {
-                this.update(cx, |this, cx| this.on_lsp_event(event, cx))
-                    .ok();
+            while let Some((pump_generation, event)) = rx.next().await {
+                this.update(cx, |this, cx| {
+                    if pump_generation == this.lsp_generation {
+                        this.on_lsp_event(event, cx);
+                    }
+                })
+                .ok();
             }
         })
         .detach();
+
+        cx.spawn(async move |this, cx| {
+            let mut result_rx = result_rx;
+            // The channel closes without a value only if the client is
+            // dropped mid-startup (workspace teardown); treat that as a
+            // failed attempt so nothing hangs.
+            let outcome = result_rx
+                .next()
+                .await
+                .unwrap_or(Err(tw_lsp::LspError::ConnectionClosed));
+            this.update(cx, move |this, cx| {
+                this.finish_lsp_startup(generation, client, outcome, cx)
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Apply one start attempt's `initialize` outcome, unless a newer
+    /// attempt has superseded it. Success wires the providers and reports
+    /// ready; failure counts against the reconnect budget.
+    fn finish_lsp_startup(
+        &mut self,
+        generation: u64,
+        client: tw_lsp::ClientHandle,
+        outcome: Result<serde_json::Value, tw_lsp::LspError>,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.lsp_generation {
+            return;
+        }
+        let initialize_result = match outcome {
+            Ok(result) => result,
+            Err(error) => {
+                log::warn!("tw-app: tinymist initialize failed: {error}");
+                self.schedule_lsp_reconnect(cx);
+                return;
+            }
+        };
+        let connected = crate::providers::ConnectedLsp::from_initialize(client, &initialize_result);
+        self.lsp = Some(connected);
+        self.lsp_bridge_ready = true;
+        self.lsp_status = crate::providers::LspStatus::Ready;
+        self.lsp_reconnects_used = 0;
+
+        // Open the active document and wire the tinymist-backed providers
+        // into the editor (completion, hover, go-to-definition, semantic
+        // tokens when advertised).
+        let ix = self.active;
+        let text = self.editor_text(cx);
+        self.lsp_sync_document_uri(ix, &text, cx);
+        cx.notify();
+
+        // The server may have died while this attempt was completing (the
+        // exit is recorded by `on_lsp_event`); run the reconnect path so
+        // the dead connection is not left reported as ready.
+        if std::mem::take(&mut self.lsp_saw_exit) {
+            self.schedule_lsp_reconnect(cx);
+        }
+    }
+
+    /// Tear the language server down and schedule the next attempt, or
+    /// report unavailable once the reconnect budget is spent.
+    ///
+    /// The generation bump invalidates every attempt still in flight: a
+    /// late `initialize` result or exit from the torn-down connection must
+    /// not arm a second reconnect timer next to this one.
+    fn schedule_lsp_reconnect(&mut self, cx: &mut Context<Self>) {
+        self.teardown_lsp(cx);
+        self.lsp_generation += 1;
+        let Some(delay) = next_reconnect_delay(self.lsp_reconnects_used) else {
+            self.lsp_status = crate::providers::LspStatus::Unavailable {
+                reason: "tinymist 未能启动，已停止重试",
+            };
+            cx.notify();
+            return;
+        };
+        self.lsp_reconnects_used += 1;
+        self.lsp_status = crate::providers::LspStatus::Connecting {
+            attempt: self.lsp_reconnects_used + 1,
+        };
+        let generation = self.lsp_generation;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            this.update(cx, move |this, cx| {
+                // A start attempt since this timer was armed supersedes it.
+                if this.lsp_generation == generation {
+                    this.begin_lsp_startup(cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Drop the connected server and everything it wired, leaving the
+    /// editors on their local providers.
+    fn teardown_lsp(&mut self, cx: &mut Context<Self>) {
+        self.lsp = None;
+        self.lsp_bridge_ready = false;
+        for doc in &mut self.documents {
+            doc.lsp_open = false;
+            doc.lsp_diagnostics.clear();
+        }
+        self.clear_lsp_providers(cx);
+        let ix = self.focus_doc_index();
+        let text = self.documents[ix].editor_text(cx);
+        self.apply_doc_diagnostics(ix, &text, cx);
     }
 
     fn on_lsp_event(&mut self, event: tw_lsp::LspEvent, cx: &mut Context<Self>) {
@@ -122,17 +268,17 @@ impl WorkspaceView {
                 cx.notify();
             }
             tw_lsp::LspEvent::ServerMessage { .. } => {}
-            tw_lsp::LspEvent::Exited(_) => {
-                self.lsp = None;
-                self.lsp_bridge_ready = false;
-                for doc in &mut self.documents {
-                    doc.lsp_open = false;
-                    doc.lsp_diagnostics.clear();
+            tw_lsp::LspEvent::Exited(reason) => {
+                log::info!("tw-app: tinymist exited: {reason:?}");
+                if self.lsp_bridge_ready {
+                    self.schedule_lsp_reconnect(cx);
+                } else {
+                    // The exit raced with a start attempt still in flight;
+                    // its result applies through `finish_lsp_startup`, which
+                    // takes this flag and runs the reconnect path instead of
+                    // reporting a dead server as ready.
+                    self.lsp_saw_exit = true;
                 }
-                self.clear_lsp_providers(cx);
-                let ix = self.focus_doc_index();
-                let text = self.documents[ix].editor_text(cx);
-                self.apply_doc_diagnostics(ix, &text, cx);
                 cx.notify();
             }
         }
@@ -224,5 +370,22 @@ impl WorkspaceView {
     pub(crate) fn apply_editor_diagnostics(&mut self, text: &str, cx: &mut Context<Self>) {
         let ix = self.active;
         self.apply_doc_diagnostics(ix, text, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The reconnect waits double per attempt (1 s, 2 s, 4 s) and stop at
+    /// the budget, which is what turns a permanently missing server into a
+    /// finite number of tries.
+    #[test]
+    fn reconnect_backoff_doubles_and_stops_at_the_budget() {
+        assert_eq!(next_reconnect_delay(0), Some(Duration::from_secs(1)));
+        assert_eq!(next_reconnect_delay(1), Some(Duration::from_secs(2)));
+        assert_eq!(next_reconnect_delay(2), Some(Duration::from_secs(4)));
+        assert_eq!(next_reconnect_delay(3), None, "budget spent");
+        assert_eq!(next_reconnect_delay(9), None);
     }
 }

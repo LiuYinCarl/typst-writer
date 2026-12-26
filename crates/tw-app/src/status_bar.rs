@@ -21,10 +21,23 @@ impl WorkspaceView {
         let (compile_text, compile_detail) = status_text(entry_status);
         let compile_color = status_color(entry_status, &theme);
         let compile_failed = matches!(entry_status, CompileStatus::Failed(_));
-        let (lsp_color, lsp_text) = if self.lsp_bridge_ready {
-            (theme.success, "tinymist 已连接")
-        } else {
-            (theme.muted_foreground, "tinymist 未连接，仅本地检查")
+        // Three states the user can tell apart: starting up (with the retry
+        // count once reconnects are involved), connected, and out for good
+        // with the reason. Readiness for requests is `lsp_bridge_ready`;
+        // this reports where the server is on that way.
+        let (lsp_color, lsp_text) = match &self.lsp_status {
+            crate::providers::LspStatus::Ready => (theme.success, "tinymist 已连接".to_string()),
+            crate::providers::LspStatus::Connecting { attempt } => (
+                theme.muted_foreground,
+                if *attempt <= 1 {
+                    "tinymist 连接中".to_string()
+                } else {
+                    format!("tinymist 连接中（第 {attempt} 次尝试）")
+                },
+            ),
+            crate::providers::LspStatus::Unavailable { reason } => {
+                (theme.danger, format!("tinymist 不可用：{reason}"))
+            }
         };
         // A paused preview keeps the last rendered pages on screen; the note
         // tells the two states apart at a glance.

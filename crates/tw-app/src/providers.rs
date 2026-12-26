@@ -46,6 +46,21 @@ impl ConnectedLsp {
     }
 }
 
+/// User-visible language-server availability, reported by the status bar.
+/// `lsp_bridge_ready` answers "can requests go out"; this answers "what is
+/// the server doing" for the three states the user can tell apart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LspStatus {
+    /// A start attempt is in flight; `attempt` counts tries including the
+    /// initial one, so a reconnect shows as 2 and up.
+    Connecting { attempt: u32 },
+    /// `initialize` finished and the providers are wired.
+    Ready,
+    /// No usable server and automatic retries are over; the reason names
+    /// what happened.
+    Unavailable { reason: &'static str },
+}
+
 /// Install the tinymist-backed providers onto one document editor.
 ///
 /// When the server did not advertise a semantic token legend
