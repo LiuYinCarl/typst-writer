@@ -158,6 +158,15 @@ pub enum CompileStatus {
     Failed(String),
 }
 
+/// Which name a confirmed image copy lands under: the plain name (a fresh
+/// destination or an overwrite the user accepted) or the next free
+/// numbered name (the rename answer).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImageCopyMode {
+    Plain,
+    Renamed,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NoticeKind {
     Info,
@@ -1626,33 +1635,164 @@ impl WorkspaceView {
             if !still_current {
                 return;
             }
-            // The copy runs off the UI thread; slow volumes must not freeze
-            // the window while the file streams across.
-            let copy_document = document.clone();
-            let copy_image = image.clone();
-            let copied = cx
+            // Conflict detection and the copy both run off the UI thread:
+            // they read and stream files, and slow volumes must not freeze
+            // the window while they work.
+            let check_document = document.clone();
+            let check_image = image.clone();
+            let conflict = cx
                 .background_spawn(async move {
-                    tw_markup::insert::copy_image_to_assets(&copy_document, &copy_image)
+                    tw_markup::insert::asset_conflict(&check_document, &check_image)
                 })
                 .await;
-            this.update_in(cx, |this, window, cx| match copied {
-                Ok(destination) => {
+            this.update_in(cx, |this, window, cx| match conflict {
+                Ok(tw_markup::insert::AssetConflict::SameContent) => {
+                    // The same image is already stored under this name;
+                    // reuse the stored copy without touching it.
                     if this.document_matches(generation, &document) {
+                        let destination = tw_markup::insert::asset_destination(&document, &image);
                         this.finish_image_insert(destination, window, cx);
                     } else {
                         this.cancel_stale_image_insert(cx);
                     }
                 }
-                Err(error) => {
+                Ok(tw_markup::insert::AssetConflict::DifferentContent) => {
+                    // Another file owns the name: replacing it is the
+                    // user's call, so the insert waits for an answer.
                     if this.document_matches(generation, &document) {
-                        this.show_command_notice(
-                            format!("复制图像失败：{error}"),
-                            NoticeKind::Error,
-                            cx,
-                        );
+                        this.prompt_image_insert_conflict(generation, document, image, window, cx);
                     } else {
                         this.cancel_stale_image_insert(cx);
                     }
+                }
+                conflict => {
+                    // A fresh name copies straight away; a failure reading
+                    // the picked image surfaces through the copy itself.
+                    if !this.document_matches(generation, &document) {
+                        this.cancel_stale_image_insert(cx);
+                        return;
+                    }
+                    if let Err(error) = conflict {
+                        log::warn!("tw-app: could not inspect the picked image: {error}");
+                    }
+                    this.spawn_image_copy(
+                        generation,
+                        document,
+                        image,
+                        ImageCopyMode::Plain,
+                        window,
+                        cx,
+                    );
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Copy the picked image on a background thread and insert the snippet
+    /// when it lands, still guarded by the document generation.
+    fn spawn_image_copy(
+        &mut self,
+        generation: u64,
+        document: PathBuf,
+        image: PathBuf,
+        mode: ImageCopyMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let copy_document = document.clone();
+        let copy_image = image.clone();
+        let copied = cx.background_spawn(async move {
+            match mode {
+                ImageCopyMode::Plain => {
+                    tw_markup::insert::copy_image_to_assets(&copy_document, &copy_image)
+                }
+                ImageCopyMode::Renamed => {
+                    tw_markup::insert::copy_image_as_renamed(&copy_document, &copy_image)
+                }
+            }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let copied = copied.await;
+            this.update_in(cx, |this, window, cx| {
+                if !this.document_matches(generation, &document) {
+                    this.cancel_stale_image_insert(cx);
+                    return;
+                }
+                match copied {
+                    Ok(destination) => this.finish_image_insert(destination, window, cx),
+                    Err(error) => this.show_command_notice(
+                        format!("复制图像失败：{error}"),
+                        NoticeKind::Error,
+                        cx,
+                    ),
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Ask what to do about a picked image whose destination name belongs
+    /// to a different file. Renaming is the default: it keeps both files,
+    /// while overwriting and cancelling are the explicit answers. The
+    /// prompt names the rename target so the answer is informed.
+    fn prompt_image_insert_conflict(
+        &mut self,
+        generation: u64,
+        document: PathBuf,
+        image: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let destination = tw_markup::insert::asset_destination(&document, &image);
+        let rename_target = tw_markup::insert::renamed_asset_destination(&document, &image);
+        let name = destination
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| destination.to_string_lossy().into_owned());
+        let rename_name = rename_target
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| rename_target.to_string_lossy().into_owned());
+        let prompt = window.prompt(
+            PromptLevel::Warning,
+            "assets 中已有同名图片",
+            Some(&format!(
+                "「{name}」的内容与所选图片不同。重命名会存为「{rename_name}」，保留原文件。",
+            )),
+            &[
+                PromptButton::ok("重命名"),
+                PromptButton::cancel("取消"),
+                PromptButton::new("覆盖"),
+            ],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(choice) = prompt.await else {
+                return;
+            };
+            this.update_in(cx, |this, window, cx| match choice {
+                0 => this.spawn_image_copy(
+                    generation,
+                    document,
+                    image,
+                    ImageCopyMode::Renamed,
+                    window,
+                    cx,
+                ),
+                2 => this.spawn_image_copy(
+                    generation,
+                    document,
+                    image,
+                    ImageCopyMode::Plain,
+                    window,
+                    cx,
+                ),
+                _ => {
+                    this.focus_editor(window, cx);
+                    cx.notify();
                 }
             })
             .ok();

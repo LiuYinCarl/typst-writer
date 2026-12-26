@@ -426,6 +426,286 @@ fn png_export_compiles_the_current_editor_when_live_preview_is_paused(cx: &mut T
     );
 }
 
+/// PNG export into a folder that already holds files under the target
+/// names asks before replacing them: 取消 keeps the previous export and
+/// 覆盖 replaces it in place. An empty folder is never asked about; the
+/// paused-preview test above exports into one without answering anything.
+#[gpui::test]
+fn png_export_asks_before_replacing_existing_files(cx: &mut TestAppContext) {
+    const SOURCE: &str = "#set page(width: 100pt, height: 60pt)\nNew page";
+    const PNG_SIGNATURE: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+    const PREVIOUS: &[u8] = b"previous export";
+
+    let dir = tempfile::tempdir().unwrap();
+    let existing = dir.path().join("未命名-1.png");
+    std::fs::write(&existing, PREVIOUS).unwrap();
+
+    let (view, vcx) = setup_with_root(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    wait_for_bounds(vcx, "page-0");
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.editor_entity().update(cx, |editor, cx| {
+                editor.set_value(SOURCE.to_string(), window, cx)
+            });
+        });
+    });
+    let export = |view: &gpui::Entity<WorkspaceView>, vcx: &mut gpui::VisualTestContext| {
+        vcx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.export_png_to_directory_for_testing(dir.path().to_path_buf(), window, cx);
+            });
+        });
+    };
+    // The engine compiles on its own thread: the question (or, on a broken
+    // build, the silent overwrite) lands a few frames after the command.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    export(&view, vcx);
+    while !vcx.has_pending_prompt() && std::fs::read(&existing).unwrap() == PREVIOUS {
+        vcx.run_until_parked();
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the export"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        vcx.has_pending_prompt(),
+        "a file under a target name must be asked about before it is replaced; its first bytes now: {:?}",
+        &std::fs::read(&existing).unwrap()[..8],
+    );
+
+    // Cancelling keeps the previous export, and nothing else is written.
+    vcx.simulate_prompt_answer("取消");
+    vcx.run_until_parked();
+    assert_eq!(std::fs::read(&existing).unwrap(), PREVIOUS);
+    assert_eq!(dir_names(dir.path()), vec!["未命名-1.png"]);
+
+    // Overwriting replaces the previous export in place.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    export(&view, vcx);
+    while !vcx.has_pending_prompt() {
+        vcx.run_until_parked();
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the second export"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    vcx.simulate_prompt_answer("覆盖");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::fs::read(&existing).unwrap() == PREVIOUS {
+        vcx.run_until_parked();
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the overwritten export"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        std::fs::read(&existing).unwrap()[..8],
+        PNG_SIGNATURE[..],
+        "the replaced file is the freshly rendered page"
+    );
+    assert_eq!(
+        dir_names(dir.path()),
+        vec!["未命名-1.png"],
+        "overwriting replaces in place"
+    );
+}
+
+/// Answer the「插入图片」file chooser with `image` and run the flow until
+/// it either finishes or stops at a prompt.
+fn pick_image(vcx: &mut gpui::VisualTestContext, image: &std::path::Path) {
+    vcx.dispatch_action(tw_app::InsertImage);
+    vcx.simulate_path_prompt_response(|options| {
+        assert!(
+            options.files && !options.directories && !options.multiple,
+            "the insert command asks for exactly one file"
+        );
+        Some(vec![image.to_path_buf()])
+    });
+    vcx.run_until_parked();
+}
+
+/// File names directly inside `dir`, sorted.
+fn dir_names(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// A saved document whose `assets/` already holds `figure.png` with other
+/// bytes than the `figure.png` picked from another folder -- the shape of
+/// the silent-overwrite regression. Returns the workspace, the `assets`
+/// folder, the stored file and the picked file.
+fn image_collision(
+    cx: &mut TestAppContext,
+) -> (
+    gpui::Entity<WorkspaceView>,
+    &mut gpui::VisualTestContext,
+    tempfile::TempDir,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::path::PathBuf,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let doc = dir.path().join("paper.typ");
+    std::fs::write(&doc, "= paper\n").unwrap();
+    let assets = dir.path().join("assets");
+    std::fs::create_dir(&assets).unwrap();
+    let stored = assets.join("figure.png");
+    std::fs::write(&stored, b"old").unwrap();
+    let picked = dir.path().join("elsewhere/figure.png");
+    std::fs::create_dir(picked.parent().unwrap()).unwrap();
+    std::fs::write(&picked, b"new").unwrap();
+
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    open_recent(vcx, doc);
+    (view, vcx, dir, assets, stored, picked)
+}
+
+fn editor_text(view: &gpui::Entity<WorkspaceView>, vcx: &mut gpui::VisualTestContext) -> String {
+    vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)))
+}
+
+/// A picked image whose name a different file already owns under `assets/`
+/// is never written over silently: the command asks first, and 取消 leaves
+/// the stored file, the folder and the document exactly as they were.
+#[gpui::test]
+fn image_insert_asks_before_overwriting_a_same_name_file(cx: &mut TestAppContext) {
+    let (view, vcx, _dir, assets, stored, picked) = image_collision(cx);
+    let before = editor_text(&view, vcx);
+
+    pick_image(vcx, &picked);
+    assert!(
+        vcx.has_pending_prompt(),
+        "a different file under the same name must be asked about first; stored bytes now: {:?}",
+        std::fs::read(&stored).unwrap()
+    );
+    vcx.simulate_prompt_answer("取消");
+    vcx.run_until_parked();
+
+    assert_eq!(
+        std::fs::read(&stored).unwrap(),
+        b"old",
+        "cancel keeps the stored file"
+    );
+    assert_eq!(
+        dir_names(&assets),
+        vec!["figure.png"],
+        "cancel stores nothing"
+    );
+    assert_eq!(editor_text(&view, vcx), before, "cancel inserts nothing");
+}
+
+/// The same-name prompt offers the way out that keeps both files: 重命名
+/// stores the picked image under the next free numbered name and the
+/// snippet references that file; 覆盖 replaces the stored file and keeps
+/// the plain name.
+#[gpui::test]
+fn image_insert_conflict_can_rename_or_overwrite(cx: &mut TestAppContext) {
+    let (view, vcx, _dir, assets, stored, picked) = image_collision(cx);
+
+    // Rename names its target in the prompt and stores the image there.
+    pick_image(vcx, &picked);
+    assert!(
+        vcx.has_pending_prompt(),
+        "a different file must be asked about"
+    );
+    let (_, detail) = vcx.pending_prompt().expect("the pending prompt");
+    assert!(
+        detail.contains("figure-2.png"),
+        "the prompt names the rename target: {detail}"
+    );
+    vcx.simulate_prompt_answer("重命名");
+    vcx.run_until_parked();
+    assert_eq!(std::fs::read(&stored).unwrap(), b"old");
+    assert_eq!(
+        std::fs::read(assets.join("figure-2.png")).unwrap(),
+        b"new",
+        "the picked image lands under the numbered name"
+    );
+    let text = editor_text(&view, vcx);
+    assert!(
+        text.contains("#image(\"assets/figure-2.png\", width: 80%)"),
+        "the snippet references the numbered file: {text}"
+    );
+
+    // The numbering moves past the sibling that is taken now.
+    std::fs::write(&picked, b"third").unwrap();
+    pick_image(vcx, &picked);
+    assert!(vcx.has_pending_prompt());
+    vcx.simulate_prompt_answer("重命名");
+    vcx.run_until_parked();
+    assert_eq!(
+        std::fs::read(assets.join("figure-3.png")).unwrap(),
+        b"third",
+        "the next free number is used"
+    );
+    assert!(
+        editor_text(&view, vcx).contains("assets/figure-3.png"),
+        "the snippet references the newly numbered file"
+    );
+
+    // Overwrite replaces the stored file and keeps the plain name.
+    std::fs::write(&picked, b"final").unwrap();
+    pick_image(vcx, &picked);
+    assert!(vcx.has_pending_prompt());
+    vcx.simulate_prompt_answer("覆盖");
+    vcx.run_until_parked();
+    assert_eq!(std::fs::read(&stored).unwrap(), b"final");
+    assert_eq!(
+        dir_names(&assets),
+        vec!["figure-2.png", "figure-3.png", "figure.png"],
+        "overwriting neither adds nor removes files"
+    );
+    assert_eq!(std::fs::read(assets.join("figure-2.png")).unwrap(), b"new");
+    assert!(
+        editor_text(&view, vcx)
+            .matches("#image(\"assets/figure.png\", width: 80%)")
+            .count()
+            == 1,
+        "the snippet references the plain name: {}",
+        editor_text(&view, vcx)
+    );
+}
+
+/// Re-inserting an image that is already stored under its name needs no
+/// question -- the stored file is used as is -- and a name nothing owns
+/// is copied without asking either.
+#[gpui::test]
+fn image_insert_does_not_ask_for_an_identical_or_fresh_name(cx: &mut TestAppContext) {
+    let (view, vcx, _dir, assets, stored, picked) = image_collision(cx);
+
+    // Same name, same bytes: the stored file is referenced untouched.
+    std::fs::write(&stored, b"same").unwrap();
+    std::fs::write(&picked, b"same").unwrap();
+    pick_image(vcx, &picked);
+    assert!(
+        !vcx.has_pending_prompt(),
+        "re-inserting the very same image needs no question"
+    );
+    assert_eq!(dir_names(&assets), vec!["figure.png"]);
+    assert!(
+        editor_text(&view, vcx).contains("#image(\"assets/figure.png\", width: 80%)"),
+        "the snippet references the stored copy"
+    );
+
+    // A name nothing owns yet is copied without asking.
+    let fresh = picked.with_file_name("photo.png");
+    std::fs::write(&fresh, b"fresh").unwrap();
+    pick_image(vcx, &fresh);
+    assert!(!vcx.has_pending_prompt(), "a fresh name needs no question");
+    assert_eq!(std::fs::read(assets.join("photo.png")).unwrap(), b"fresh");
+    assert_eq!(dir_names(&assets), vec!["figure.png", "photo.png"]);
+    assert!(editor_text(&view, vcx).contains("assets/photo.png"));
+}
+
 #[gpui::test]
 fn external_change_note_appears_and_one_click_reload_restores_disk_text(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
