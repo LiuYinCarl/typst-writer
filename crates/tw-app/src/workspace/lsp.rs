@@ -19,6 +19,29 @@ fn next_reconnect_delay(used: u32) -> Option<Duration> {
     (used < LSP_RECONNECT_MAX).then(|| LSP_RECONNECT_BACKOFF * (1 << used))
 }
 
+/// Test seam: when set, every workspace constructed afterwards starts this
+/// command instead of [`tw_lsp::ServerCommand::from_environment`]. Headless
+/// tests use it to make the server start slow deterministically, so the
+/// "startup must not block" assertion cannot race a fast real tinymist.
+/// Production never sets it.
+static TEST_SERVER_COMMAND: std::sync::RwLock<Option<tw_lsp::ServerCommand>> =
+    std::sync::RwLock::new(None);
+
+/// Override the language server command for every later workspace. Reset
+/// with `None`.
+#[doc(hidden)]
+pub fn set_lsp_server_command_for_testing(command: Option<tw_lsp::ServerCommand>) {
+    *TEST_SERVER_COMMAND.write().unwrap() = command;
+}
+
+fn server_command() -> tw_lsp::ServerCommand {
+    TEST_SERVER_COMMAND
+        .read()
+        .unwrap()
+        .clone()
+        .unwrap_or_else(tw_lsp::ServerCommand::from_environment)
+}
+
 impl WorkspaceView {
     /// Start a language-server attempt: spawn the process, run the blocking
     /// `initialize` on a thread of its own, and apply the result on the UI
@@ -43,7 +66,7 @@ impl WorkspaceView {
         };
         // Release packages bundle tinymist next to the executable and that
         // copy wins; the bare PATH name only serves development builds.
-        let server_command = tw_lsp::ServerCommand::from_environment();
+        let server_command = server_command();
         log::info!("tw-app: language server: {}", server_command.program);
         let config = tw_lsp::ClientConfig {
             server_command,
