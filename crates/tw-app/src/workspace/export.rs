@@ -85,16 +85,89 @@ impl WorkspaceView {
             {
                 return Err("存在编译错误，无法导出 PNG".to_string());
             }
-            // Encoding and disk writes stay off the UI thread; large
-            // documents must not freeze the window.
+            // Encoding stays off the UI thread; large documents must not
+            // freeze the window. The writes wait for the overwrite check
+            // (`write_png_pages`), which needs the target names.
             let total = output.pages.len();
+            let mut pages = Vec::with_capacity(total);
             for (index, page) in output.pages.iter().enumerate() {
                 let path = dir.join(export::png_file_stem(document.as_deref(), index, total));
                 let bytes = export::png_bytes(page)?;
-                std::fs::write(&path, bytes)
+                pages.push((path, bytes));
+            }
+            Ok::<Vec<(PathBuf, Vec<u8>)>, String>(pages)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let pages = task.await;
+            this.update_in(cx, |this, window, cx| match pages {
+                Ok(pages) => this.write_png_pages(pages, window, cx),
+                Err(e) => {
+                    this.show_command_notice(format!("PNG 导出失败：{e}"), NoticeKind::Error, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Write the encoded pages, asking first when a target name already
+    /// holds a file: replacing an earlier export is a loss the user has to
+    /// accept. An empty directory writes without a question.
+    fn write_png_pages(
+        &mut self,
+        pages: Vec<(PathBuf, Vec<u8>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let taken: Vec<String> = pages
+            .iter()
+            .filter(|(path, _)| path.exists())
+            .map(|(path, _)| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.to_string_lossy().into_owned())
+            })
+            .collect();
+        if taken.is_empty() {
+            self.spawn_png_write(pages, window, cx);
+            return;
+        }
+        let prompt = window.prompt(
+            PromptLevel::Warning,
+            "目标目录已有同名 PNG",
+            Some(&format!("「{}」将被覆盖。", taken.join("、"))),
+            &[PromptButton::ok("覆盖"), PromptButton::cancel("取消")],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(choice) = prompt.await else {
+                return;
+            };
+            this.update_in(cx, |this, window, cx| match choice {
+                0 => this.spawn_png_write(pages, window, cx),
+                _ => {
+                    this.show_command_notice("已取消 PNG 导出", NoticeKind::Info, cx);
+                    this.focus_editor(window, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Write the encoded pages on a background thread and report the count.
+    fn spawn_png_write(
+        &mut self,
+        pages: Vec<(PathBuf, Vec<u8>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let task = cx.background_spawn(async move {
+            for (path, bytes) in &pages {
+                std::fs::write(path, bytes)
                     .map_err(|error| format!("{}：{error}", path.display()))?;
             }
-            Ok::<usize, String>(total)
+            Ok::<usize, String>(pages.len())
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
