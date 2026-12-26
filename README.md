@@ -83,7 +83,7 @@ cargo run -p tw-app --bin typst-writer
 ## 开发
 
 ```sh
-cargo test --workspace     # 测试（594 项，含属性测试与 headless UI 测试）
+cargo test --workspace     # 测试（595 项，含属性测试与 headless UI 测试）
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 scripts/coverage.sh        # 覆盖率门禁（library crates 阈值 85%）
