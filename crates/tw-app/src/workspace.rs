@@ -92,8 +92,10 @@ use self::cursor_history::CURSOR_HISTORY_LIMIT;
 use self::cursor_history::CursorHistory;
 use self::external_change::DiskSnapshot;
 pub use self::external_change::EXTERNAL_CHANGE_POLL;
+// Test seam for the language-server startup (see the function's docs).
 #[cfg(test)]
 use self::external_change::{disk_differs, snapshot_differs};
+pub use self::lsp::set_lsp_server_command_for_testing;
 pub(crate) use self::pane_flip::{
     PaneSlot, draggable_preview_footer, pane_flip_drop_target, pane_flip_highlight,
 };
