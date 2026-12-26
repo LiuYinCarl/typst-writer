@@ -1410,7 +1410,7 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_exit_sends_shutdown_then_exit_and_stops_sending() {
+    fn shutdown_exit_sends_shutdown_then_exit_and_closes_the_send_half() {
         let config = ClientConfig {
             request_timeout: Duration::from_millis(200),
             ..ClientConfig::default()
@@ -1433,12 +1433,9 @@ mod tests {
 
         mock.server_eof();
         shutdown.join().unwrap();
-
-        handle.did_open("file:///w/doc.typ", "text after shutdown");
-        thread::sleep(Duration::from_millis(50));
         assert!(
-            mock.take_sent().is_empty(),
-            "nothing may be sent after shutdown"
+            mock.send_closed(),
+            "shutdown must close the send half before returning"
         );
 
         let event = wait_event(&events, |event| matches!(event, LspEvent::Exited(_)));
@@ -1453,6 +1450,57 @@ mod tests {
             "repeated shutdown blocked for {:?}",
             repeated.elapsed()
         );
+    }
+
+    /// A server that ignores `exit` and keeps its side of the connection
+    /// open: `shutdown_exit` gives up waiting for the reader and returns
+    /// while the reader thread is still running. The `closed` flag is not
+    /// set then, so the writer the shutdown dropped is the only thing left
+    /// between a later frame and the wire. The mock records no bytes after
+    /// the send half closes, which is why the refusal is asserted on the
+    /// calling thread rather than on "nothing arrived".
+    #[test]
+    fn shutdown_exit_stops_sending_while_the_server_stays_up() {
+        let config = ClientConfig {
+            request_timeout: Duration::from_millis(200),
+            ..ClientConfig::default()
+        };
+        let (handle, events, mock) = start_mock(config);
+        let handle_for_shutdown = handle.clone();
+        let shutdown = thread::spawn(move || handle_for_shutdown.shutdown_exit());
+
+        let messages = wait_for_sent(&mock, 1);
+        assert_eq!(messages[0]["method"], "shutdown");
+        reply(&mock, messages[0]["id"].clone(), Value::Null);
+
+        let messages = wait_for_sent(&mock, 1);
+        assert_eq!(messages[0]["method"], "exit");
+
+        // No `server_eof()`: the fake server keeps the connection open, so
+        // `shutdown_exit` returns only once its wait for the reader runs out.
+        shutdown.join().unwrap();
+        assert!(
+            mock.send_closed(),
+            "shutdown must close the send half before returning"
+        );
+        assert!(
+            !handle.inner.closed.load(Ordering::SeqCst),
+            "the reader must still be running for this test to mean anything"
+        );
+
+        // A notification is fire-and-forget: it must neither panic nor hang.
+        handle.did_open("file:///w/doc.typ", "text after shutdown");
+        assert!(
+            matches!(
+                handle.hover("file:///w/doc.typ", 0, 0),
+                Err(LspError::ConnectionClosed)
+            ),
+            "a frame after shutdown must be refused on the calling thread"
+        );
+
+        // Let the reader finish so the client threads wind down.
+        mock.server_eof();
+        wait_event(&events, |event| matches!(event, LspEvent::Exited(_)));
     }
 
     #[test]
