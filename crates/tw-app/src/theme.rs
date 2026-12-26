@@ -174,6 +174,32 @@ mod tests {
         });
     }
 
+    /// The editor surface must follow the pair. gpui-component's stock
+    /// highlight themes paint `#ffffff` (light) and `#0a0a0a` (dark), and a
+    /// theme file without a `highlight` section keeps those verbatim -- which
+    /// is exactly what the editor showed against the warm chrome. The warm
+    /// pair ships its own editor surface colors, so both modes resolve to the
+    /// warm paper / charcoal here.
+    #[gpui::test]
+    fn editor_surface_follows_the_warm_pair(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            install(cx);
+            apply(ThemeModeSetting::Light, cx);
+            assert_eq!(
+                Theme::global(cx).highlight_theme.style.editor_background,
+                Some(warm(0xfbf8ee)),
+                "light editor surface must be the warm paper, not the stock white"
+            );
+            apply(ThemeModeSetting::Dark, cx);
+            assert_eq!(
+                Theme::global(cx).highlight_theme.style.editor_background,
+                Some(warm(0x262220)),
+                "dark editor surface must be the warm charcoal, not the stock near-black"
+            );
+        });
+    }
+
     #[test]
     fn startup_preference_env_override_beats_the_saved_choice() {
         let saved = ThemeModeSetting::Dark;
