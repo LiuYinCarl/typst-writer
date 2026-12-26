@@ -1,8 +1,14 @@
 //! LSP provider bridge: plugs the tinymist client into the editor's
 //! `LanguageProvider` seams (completion, hover, definition).
 
+use std::rc::Rc;
+use std::sync::Arc;
+
 use gpui::{AppContext as _, Task};
-use gpui_component::input::{CompletionProvider, DefinitionProvider, HoverProvider};
+use gpui_component::input::{
+    CompletionProvider, DefinitionProvider, DocumentRangeSemanticTokensProvider, EditorState,
+    HoverProvider,
+};
 use lsp_types::{CompletionResponse, Hover, Location, LocationLink};
 use tw_lsp::ClientHandle;
 use url::Url;
@@ -11,6 +17,10 @@ use url::Url;
 pub struct LspBridge {
     pub client: ClientHandle,
     pub uri: String,
+    /// Name-resolved semantic token legend advertised by the server during
+    /// `initialize`, shared across every open document's bridge. `None` when
+    /// the server did not advertise a semantic token legend.
+    pub semantic_tokens: Option<Arc<crate::semantic_tokens::SemanticTokenMap>>,
 }
 
 /// The connected tinymist client owned by the workspace. Document URIs live
@@ -18,6 +28,60 @@ pub struct LspBridge {
 /// own entry at the server.
 pub struct ConnectedLsp {
     pub client: ClientHandle,
+    pub semantic_tokens: Option<Arc<crate::semantic_tokens::SemanticTokenMap>>,
+}
+
+impl ConnectedLsp {
+    /// Build a connected server handle from a live client and its raw
+    /// `initialize` result, resolving the advertised semantic token legend
+    /// (when present) once for every document editor to share.
+    pub fn from_initialize(client: ClientHandle, initialize_result: &serde_json::Value) -> Self {
+        let semantic_tokens =
+            crate::semantic_tokens::SemanticTokenMap::from_initialize_result(initialize_result)
+                .map(Arc::new);
+        Self {
+            client,
+            semantic_tokens,
+        }
+    }
+}
+
+/// User-visible language-server availability, reported by the status bar.
+/// `lsp_bridge_ready` answers "can requests go out"; this answers "what is
+/// the server doing" for the three states the user can tell apart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LspStatus {
+    /// A start attempt is in flight; `attempt` counts tries including the
+    /// initial one, so a reconnect shows as 2 and up.
+    Connecting { attempt: u32 },
+    /// `initialize` finished and the providers are wired.
+    Ready,
+    /// No usable server and automatic retries are over; the reason names
+    /// what happened.
+    Unavailable { reason: &'static str },
+}
+
+/// Install the tinymist-backed providers onto one document editor.
+///
+/// When the server did not advertise a semantic token legend
+/// (`bridge.semantic_tokens` is `None`), the semantic token provider is left
+/// uninstalled rather than falling back to a hard-coded legend; tree-sitter
+/// highlighting remains the sole highlight layer for that document.
+pub(crate) fn install_providers_on_editor(
+    editor: &mut EditorState,
+    bridge: Rc<LspBridge>,
+    cx: &mut gpui::Context<EditorState>,
+) {
+    let semantic_tokens_provider = bridge
+        .semantic_tokens
+        .as_ref()
+        .map(|_| bridge.clone() as Rc<dyn DocumentRangeSemanticTokensProvider>);
+    let lsp = editor.lsp_mut();
+    lsp.completion_provider = Some(bridge.clone());
+    lsp.hover_provider = Some(bridge.clone());
+    lsp.definition_provider = Some(bridge.clone());
+    lsp.semantic_tokens_provider = semantic_tokens_provider;
+    editor.refresh(cx);
 }
 
 impl CompletionProvider for LspBridge {
@@ -359,6 +423,89 @@ mod tests {
             path_to_uri(std::path::Path::new("/tmp/你好.typ")),
             "file:///tmp/%E4%BD%A0%E5%A5%BD.typ"
         );
+    }
+
+    #[cfg(unix)]
+    fn dummy_client() -> ClientHandle {
+        let config = tw_lsp::ClientConfig {
+            server_command: tw_lsp::ServerCommand {
+                program: "cat".to_owned(),
+                args: Vec::new(),
+            },
+            stderr: tw_lsp::LspStderr::Null,
+            ..tw_lsp::ClientConfig::default()
+        };
+        tw_lsp::spawn(config)
+            .expect("spawn cat for provider wiring test")
+            .0
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    fn install_providers_skips_semantic_tokens_without_server_legend(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(gpui_component::init);
+        let (editor, vcx) = cx.add_window_view(EditorState::new);
+
+        // Server advertises no semanticTokensProvider: completion/hover/definition
+        // still attach, while semantic_tokens_provider stays uninstalled.
+        let connected_without_legend = ConnectedLsp::from_initialize(dummy_client(), &json!({}));
+        assert!(connected_without_legend.semantic_tokens.is_none());
+        let bridge = Rc::new(LspBridge {
+            client: connected_without_legend.client,
+            uri: "file:///test.typ".to_owned(),
+            semantic_tokens: connected_without_legend.semantic_tokens,
+        });
+        vcx.update(|_, cx| {
+            editor.update(cx, |ed, cx| install_providers_on_editor(ed, bridge, cx));
+        });
+        vcx.update(|_, cx| {
+            let lsp = editor.read(cx).lsp();
+            assert!(lsp.completion_provider.is_some());
+            assert!(lsp.hover_provider.is_some());
+            assert!(lsp.definition_provider.is_some());
+            assert!(
+                lsp.semantic_tokens_provider.is_none(),
+                "no legend advertised means no semantic tokens provider installed"
+            );
+        });
+
+        // Server advertises a shuffled legend: semantic_tokens_provider attaches
+        // and exposes the name-mapped editor legend.
+        let init_result = json!({
+            "capabilities": {
+                "semanticTokensProvider": {
+                    "legend": {
+                        "tokenTypes": ["heading", "keyword"],
+                        "tokenModifiers": ["emph", "strong"]
+                    }
+                }
+            }
+        });
+        let connected_with_legend = ConnectedLsp::from_initialize(dummy_client(), &init_result);
+        assert!(connected_with_legend.semantic_tokens.is_some());
+        let bridge = Rc::new(LspBridge {
+            client: connected_with_legend.client,
+            uri: "file:///test.typ".to_owned(),
+            semantic_tokens: connected_with_legend.semantic_tokens,
+        });
+        vcx.update(|_, cx| {
+            editor.update(cx, |ed, cx| install_providers_on_editor(ed, bridge, cx));
+        });
+        vcx.update(|_, cx| {
+            let lsp = editor.read(cx).lsp();
+            let provider = lsp
+                .semantic_tokens_provider
+                .as_ref()
+                .expect("semantic tokens provider must be installed when legend is advertised");
+            let legend = provider.legend();
+            let names: Vec<&str> = legend.token_types.iter().map(|t| t.as_str()).collect();
+            assert_eq!(
+                names,
+                vec!["title", "keyword", "emphasis.strong", "emphasis"]
+            );
+        });
     }
 
     fn zero_range() -> lsp_types::Range {

@@ -10,6 +10,7 @@
 mod completions;
 mod files;
 mod formatting;
+mod lsp;
 mod pane_flip;
 mod pane_visibility;
 mod panels;
