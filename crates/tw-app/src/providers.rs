@@ -9,9 +9,8 @@ use gpui_component::input::{
     CompletionProvider, DefinitionProvider, DocumentRangeSemanticTokensProvider, EditorState,
     HoverProvider,
 };
-use lsp_types::{CompletionResponse, Hover, Location, LocationLink};
+use lsp_types::{CompletionResponse, Hover, LocationLink};
 use tw_lsp::ClientHandle;
-use url::Url;
 
 /// Bridges a connected tinymist client to editor providers for one document.
 pub struct LspBridge {
@@ -97,15 +96,13 @@ impl CompletionProvider for LspBridge {
         let uri = self.uri.clone();
         let position = rope_offset_to_position(text, offset);
         cx.background_spawn(async move {
-            let value = client.completion(&uri, position.line, position.character)?;
-            let mut response = match value {
-                // A JSON null result means "no completion items", which is
-                // valid LSP output and should be an empty list rather than an
-                // error surfaced to the editor.
-                None => CompletionResponse::Array(Vec::new()),
-                Some(value) => completion_response_from_value(Some(value))
-                    .ok_or_else(|| anyhow::anyhow!("invalid completion response"))?,
-            };
+            // A null server result means "no completion items", which is
+            // valid LSP output and should be an empty list rather than an
+            // error surfaced to the editor; the client normalizes it to
+            // None.
+            let mut response = client
+                .completion(&uri, position.line, position.character)?
+                .unwrap_or(CompletionResponse::Array(Vec::new()));
             expand_completion_snippets(&mut response);
             log::info!(
                 "tw-app: completions for {uri}: {} items at {}:{}",
@@ -136,10 +133,9 @@ impl HoverProvider for LspBridge {
         let client = self.client.clone();
         let uri = self.uri.clone();
         let position = rope_offset_to_position(text, offset);
-        cx.background_spawn(async move {
-            let value = client.hover(&uri, position.line, position.character)?;
-            Ok(hover_from_value(value))
-        })
+        cx.background_spawn(
+            async move { Ok(client.hover(&uri, position.line, position.character)?) },
+        )
     }
 }
 
@@ -155,8 +151,7 @@ impl DefinitionProvider for LspBridge {
         let uri = self.uri.clone();
         let position = rope_offset_to_position(text, offset);
         cx.background_spawn(async move {
-            let value = client.definition(&uri, position.line, position.character)?;
-            Ok(definitions_from_value(value))
+            Ok(client.definition(&uri, position.line, position.character)?)
         })
     }
 }
@@ -166,23 +161,11 @@ impl DefinitionProvider for LspBridge {
 /// single implementation.
 fn rope_offset_to_position(rope: &gpui_component::Rope, offset: usize) -> lsp_types::Position {
     let text = rope.to_string();
-    match tw_text::byte_to_utf16_pos(&text, offset) {
-        Some(pos) => lsp_types::Position {
-            line: pos.line,
-            character: pos.character,
-        },
-        None => lsp_types::Position {
-            line: 0,
-            character: 0,
-        },
-    }
-}
-
-/// Parse an LSP `textDocument/completion` result.
-pub fn completion_response_from_value(
-    value: Option<serde_json::Value>,
-) -> Option<CompletionResponse> {
-    serde_json::from_value::<CompletionResponse>(value?).ok()
+    // An invalid offset requests the document start rather than erroring
+    // out of the completion flow.
+    tw_text::byte_to_utf16_pos(&text, offset)
+        .map(lsp_types::Position::from)
+        .unwrap_or_default()
 }
 
 /// Flatten snippet-formatted items in a completion response to plain text.
@@ -222,50 +205,11 @@ fn completion_item_count(response: &CompletionResponse) -> usize {
     }
 }
 
-/// Parse an LSP `textDocument/hover` result.
-pub fn hover_from_value(value: Option<serde_json::Value>) -> Option<Hover> {
-    serde_json::from_value::<Hover>(value?).ok()
-}
-
-/// Parse an LSP `textDocument/definition` result, which may be a single
-/// Location, an array of Locations, or an array of LocationLinks.
-pub fn definitions_from_value(value: Option<serde_json::Value>) -> Vec<LocationLink> {
-    let Some(value) = value else {
-        return vec![];
-    };
-    if value.is_null() {
-        return vec![];
-    }
-    // LocationLink { targetUri, targetRange, .. } vs Location { uri, range }.
-    if let Ok(link) = serde_json::from_value::<LocationLink>(value.clone()) {
-        return vec![link];
-    }
-    if let Ok(loc) = serde_json::from_value::<Location>(value.clone()) {
-        return vec![location_to_link(loc)];
-    }
-    if let Ok(links) = serde_json::from_value::<Vec<LocationLink>>(value.clone()) {
-        return links;
-    }
-    if let Ok(locs) = serde_json::from_value::<Vec<Location>>(value) {
-        return locs.into_iter().map(location_to_link).collect();
-    }
-    vec![]
-}
-
-fn location_to_link(loc: Location) -> LocationLink {
-    LocationLink {
-        origin_selection_range: None,
-        target_uri: loc.uri,
-        target_range: loc.range,
-        target_selection_range: loc.range,
-    }
-}
-
-/// Convert a file path to an LSP URI (percent-encoded file URL).
+/// Convert a file path to an LSP URI. Delegates to the one URI constructor
+/// in tw-lsp, which both the `rootUri` and the document URIs use, so a
+/// document and the server's echoed references always compare equal.
 pub fn path_to_uri(path: &std::path::Path) -> String {
-    Url::from_file_path(path)
-        .map(|url| url.to_string())
-        .unwrap_or_else(|_| format!("file://{}", path.display()))
+    tw_lsp::file_uri_from_path(&path.to_string_lossy())
 }
 
 #[cfg(test)]
@@ -273,42 +217,6 @@ mod tests {
     use super::*;
     use lsp_types::CompletionItem;
     use serde_json::json;
-
-    #[test]
-    fn parses_completion_array() {
-        let v = json!([
-            {"label": "alpha", "kind": 14, "detail": "symbol"},
-            {"label": "beta"}
-        ]);
-        let resp = completion_response_from_value(Some(v)).unwrap();
-        match resp {
-            CompletionResponse::Array(items) => {
-                assert_eq!(items.len(), 2);
-                assert_eq!(items[0].label, "alpha");
-                assert_eq!(items[1].label, "beta");
-            }
-            CompletionResponse::List(_) => panic!("expected array"),
-        }
-    }
-
-    #[test]
-    fn parses_completion_list() {
-        let v = json!({
-            "isIncomplete": false,
-            "items": [{"label": "align"}]
-        });
-        let resp = completion_response_from_value(Some(v)).unwrap();
-        match resp {
-            CompletionResponse::List(list) => assert_eq!(list.items.len(), 1),
-            CompletionResponse::Array(_) => panic!("expected list"),
-        }
-    }
-
-    #[test]
-    fn completion_none_and_garbage() {
-        assert!(completion_response_from_value(None).is_none());
-        assert!(completion_response_from_value(Some(json!({"nope": 1}))).is_none());
-    }
 
     #[test]
     fn snippet_items_flatten_to_plain_text_and_plain_items_stay() {
@@ -372,42 +280,6 @@ mod tests {
             list.items[0].insert_text.as_deref(),
             Some("link(url)[body]")
         );
-    }
-
-    #[test]
-    fn parses_hover() {
-        let v = json!({
-            "contents": {"kind": "markdown", "value": "# alpha\n Greek letter"}
-        });
-        let hover = hover_from_value(Some(v)).unwrap();
-        match hover.contents {
-            lsp_types::HoverContents::Markup(m) => assert!(m.value.contains("alpha")),
-            _ => panic!("expected markup"),
-        }
-    }
-
-    #[test]
-    fn parses_definition_shapes() {
-        let single = json!({"uri": "file:///a.typ", "range": zero_range()});
-        assert_eq!(definitions_from_value(Some(single)).len(), 1);
-
-        let link = json!({
-            "targetUri": "file:///b.typ",
-            "targetRange": zero_range(),
-            "targetSelectionRange": zero_range()
-        });
-        let links = definitions_from_value(Some(link));
-        assert_eq!(links.len(), 1);
-        assert_eq!(links[0].target_uri.as_str(), "file:///b.typ");
-
-        let arr = json!([
-            {"uri": "file:///a.typ", "range": zero_range()},
-            {"uri": "file:///c.typ", "range": zero_range()}
-        ]);
-        assert_eq!(definitions_from_value(Some(arr)).len(), 2);
-
-        assert!(definitions_from_value(None).is_empty());
-        assert!(definitions_from_value(Some(json!(null))).is_empty());
     }
 
     /// The URI is a percent-encoded file URL, exactly as LSP requires:

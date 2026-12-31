@@ -108,6 +108,24 @@ pub fn clamp_byte(text: &str, byte: usize) -> usize {
     byte
 }
 
+/// The editor-facing LSP position type ([`Utf16Pos`]) and the protocol
+/// type ([`lsp_types::Position`]) carry identical fields; the conversions
+/// between them live here so no other crate hand-copies the fields.
+impl From<Utf16Pos> for lsp_types::Position {
+    fn from(pos: Utf16Pos) -> Self {
+        lsp_types::Position::new(pos.line, pos.character)
+    }
+}
+
+impl From<lsp_types::Position> for Utf16Pos {
+    fn from(pos: lsp_types::Position) -> Self {
+        Utf16Pos {
+            line: pos.line,
+            character: pos.character,
+        }
+    }
+}
+
 /// Whether `range` names a valid span of `text`: bounded by the text and
 /// with both ends on char boundaries. Transforms accept arbitrary editor
 /// state and treat an invalid range as a no-op instead of panicking, so
@@ -192,6 +210,18 @@ mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
     use proptest::prelude::*;
+
+    #[test]
+    fn utf16_pos_roundtrips_through_the_lsp_type() {
+        let pos = Utf16Pos {
+            line: 3,
+            character: 7,
+        };
+        let lsp: lsp_types::Position = pos.into();
+        assert_eq!((lsp.line, lsp.character), (3, 7));
+        let back: Utf16Pos = lsp.into();
+        assert_eq!(back, pos);
+    }
 
     #[test]
     fn valid_range_bounded_and_char_aligned() {

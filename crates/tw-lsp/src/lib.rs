@@ -34,7 +34,4 @@ pub use client::{
 };
 pub use error::LspError;
 pub use snippet::expand_snippet;
-pub use types::{
-    LspDiagnostic, LspPosition, LspRange, LspTextEdit, SemanticToken, SemanticTokenLegend,
-    file_uri_from_path, semantic_tokens_legend,
-};
+pub use types::{SemanticToken, SemanticTokenLegend, file_uri_from_path, semantic_tokens_legend};
