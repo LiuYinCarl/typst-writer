@@ -1361,7 +1361,11 @@ impl WorkspaceView {
         // the pipelines anyway so a programmatic change to a background tab
         // cannot hijack the engine or the language server.
         if self.doc_on_screen(ix) {
-            // Live preview off pauses the compile pipeline; the language
+            // Live preview off pauses the edit-driven compile pipeline --
+            // and only that path: switching to a tab or replacing a
+            // document compiles once regardless of the switch, so the
+            // preview never shows a stale page after those events (see
+            // `activate_document` / `load_document_at`). The language
             // server still receives every change, so diagnostics keep
             // flowing. The compile targets the preview entry: while a pin
             // points at another file, editing an imported chapter keeps

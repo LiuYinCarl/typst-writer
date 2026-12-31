@@ -61,6 +61,8 @@ impl WorkspaceView {
         // pending reverse sync dies with the document too: its wheel gesture
         // must not scroll the editor onto a stale page.
         self.reset_preview_follow();
+        // Unconditional like the tab-switch path: the replacement must reach
+        // the preview once even with live preview off.
         self.submit_entry(cx);
         self.lsp_sync_document_uri(ix, &text, cx);
         self.apply_doc_diagnostics(ix, &text, cx);
@@ -152,6 +154,11 @@ impl WorkspaceView {
     /// compiling the pinned document across tab switches. Also the catch-up
     /// path for the left group when a tab drag between the two groups swaps
     /// the pointers from the right group's side.
+    ///
+    /// The `submit_entry` below is unconditional on purpose: entering a tab
+    /// compiles once even with live preview off, so the preview always has
+    /// this document's content. `live_preview` gates only the edit-driven
+    /// path (`on_editor_changed`).
     pub(crate) fn activate_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ix = self.active;
         let text = self.documents[ix].editor_text(cx);
