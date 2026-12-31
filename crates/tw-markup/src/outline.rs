@@ -21,8 +21,8 @@ pub struct OutlineEntry {
     pub level: usize,
     /// Title text after the marker, trimmed; empty for a bare `=` run.
     pub title: String,
-    /// Byte offset of the heading line's start in the full text, ready for
-    /// `WorkspaceView::jump_to_byte`.
+    /// Byte offset of the heading line's start in the full text, ready to
+    /// become a jump target for a caret move.
     pub byte: usize,
 }
 
@@ -69,10 +69,10 @@ fn classify(line: &str) -> LineShape {
 pub fn outline(text: &str) -> Vec<OutlineEntry> {
     let mut entries = Vec::new();
     let mut in_fence = false;
-    let mut byte = 0usize;
-    for line in text.split('\n') {
-        let line_start = byte;
-        byte += line.len() + 1;
+    // Line starts come from tw-text, the single line-splitting authority,
+    // so heading offsets cannot drift from how the rest of the app splits
+    // lines.
+    for (line_start, line) in tw_text::line_starts(text).into_iter().zip(text.split('\n')) {
         match classify(line) {
             LineShape::Fence => in_fence = !in_fence,
             LineShape::Heading(level, title) if !in_fence => {

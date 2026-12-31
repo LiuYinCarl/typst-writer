@@ -2,15 +2,15 @@
 //!
 //! Every function takes the buffer text plus a byte range and returns the
 //! replacement text together with the byte range the editor should select
-//! afterwards. Nothing here touches GPUI or the rope, so the whole module is
-//! unit-testable; the app's format commands are wired to it through
-//! `WorkspaceView::apply_format`.
+//! afterwards, which the caller applies as one undoable step. Nothing here
+//! touches GPUI, the rope or the filesystem, so the whole module is
+//! unit-testable.
 //!
 //! Shared conventions:
 //!
-//! - A range is valid when `start <= end <= text.len()` and both ends sit on
-//!   char boundaries. Invalid ranges return the input unchanged instead of
-//!   panicking, so callers can forward raw editor state unfiltered.
+//! - A range is valid per [`tw_text::is_valid_range`]. Invalid ranges return
+//!   the input unchanged instead of panicking, so callers can forward raw
+//!   editor state unfiltered.
 //! - Wrapping returns the range of the wrapped inner text. Selecting that
 //!   range again and re-applying the same style unwraps instead of nesting,
 //!   which is what makes the operations behave as toggles.
@@ -25,6 +25,8 @@
 //!   the common cases predictable without fully parsing Typst markup.
 
 use std::ops::Range;
+
+use tw_text::is_valid_range;
 
 /// Styles that can be wrapped around a selection.
 ///
@@ -306,14 +308,6 @@ fn call_wrap_pairs(style: CharStyle) -> &'static [(&'static str, &'static str)] 
         CharStyle::AlignRight => &[("#align(right)[", "]")],
         CharStyle::Bold | CharStyle::Italic => &[],
     }
-}
-
-/// Shared range validation: bounded and on char boundaries.
-fn is_valid_range(text: &str, range: Range<usize>) -> bool {
-    range.start <= range.end
-        && range.end <= text.len()
-        && text.is_char_boundary(range.start)
-        && text.is_char_boundary(range.end)
 }
 
 /// Toggle a single-character delimiter wrap (`*...*` / `_..._`).

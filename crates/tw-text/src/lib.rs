@@ -10,6 +10,6 @@ pub mod stats;
 
 pub use coords::{
     LineCol, Utf16Pos, byte_to_line_col, byte_to_utf16_pos, byte_to_utf16_pos_clamped, clamp_byte,
-    line_count, line_starts, utf16_pos_to_byte, utf16_pos_to_byte_clamped,
+    is_valid_range, line_count, line_starts, utf16_pos_to_byte, utf16_pos_to_byte_clamped,
 };
 pub use stats::DocStats;
