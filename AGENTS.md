@@ -7,10 +7,12 @@ AI 代理与贡献者的开发说明。事实与命令以本文件为准。
 1. **语言与最低版本**：Rust，edition 2024，MSRV 1.92（由 typst 0.15 决定；本地工具链 1.100）。
 2. **依赖管理器**：cargo（workspace，`crates/*` 多 crate 布局）。
 3. **许可证**：Apache-2.0（默认选择，如需闭源商用可改，修改时同步 Cargo.toml `license` 字段）。
-4. **CI 平台与目标平台**：GitHub Actions。门禁（lint/test/coverage/deny）在 `macos-15`
-   上执行（macOS 是 GPUI 一级平台，也是本项目首发平台）；Release 流水线额外在
-   `ubuntu-24.04` 与 `windows-latest` 上构建，产出三平台二进制（见「发布纪律」）。
-   Linux/Windows 的单元测试门禁待 GPUI 支持稳定后加入，当前由发布构建覆盖编译正确性。
+4. **CI 平台与目标平台**：GitHub Actions。门禁（lint/test/coverage）在 `macos-15`
+   上执行（macOS 是 GPUI 一级平台，也是本项目首发平台）；`cargo-deny` 与平台无关，
+   固定跑在 `ubuntu-24.04`（也是为了少占一个常被饥饿的 macOS runner，见 #81）。
+   Release 流水线额外在 `ubuntu-24.04` 与 `windows-latest` 上构建，产出三平台二进制
+   （见「发布纪律」）。Linux/Windows 的单元测试门禁待 GPUI 支持稳定后加入，
+   当前由发布构建覆盖编译正确性。
 5. **发布渠道**：GitHub Releases（公开仓库 LiuYinCarl/typst-writer），见下方「发布纪律」。
 
 ## 目录结构
@@ -81,9 +83,10 @@ scripts/coverage.sh 90             # 临时提高覆盖率阈值
 ## 发布纪律（重要）
 
 - **每次代码修改合入 `main` 后必须产出 release**：`.github/workflows/release.yml`
-  在 push 到 `main` 时自动执行门禁（fmt / clippy / test）→ 三平台矩阵构建 →
+  在 push 到 `main` 时自动执行门禁（fmt / clippy / test + cargo-deny）→ 三平台矩阵构建 →
   打包并发布 prerelease（tag `v<版本>-r<run 编号>`）。不手动绕过；
   这是本仓库的既定规则，新增贡献者与代理必须遵守。
+  覆盖率门禁只在 CI 执行（每轮发布不再多跑一次插桩全量测试）。
 - **三平台产物**：macOS Apple Silicon（`Typst-writer.app`，ad-hoc 签名）、
   Linux x86_64（tar.gz，X11/Wayland 双后端）、Windows x86_64（zip）。
   Linux 构建需要 `pkg-config libwayland-dev libxkbcommon-dev
@@ -93,6 +96,11 @@ scripts/coverage.sh 90             # 临时提高覆盖率阈值
 - 构建未经公证；各平台安装说明模板在 `.github/release-body.md`。
 - CI（`.github/workflows/ci.yml`）与 Release 是两条独立流水线；
   Release 自带门禁，不依赖 CI 结果。
+- **runner 饥饿自愈**：GitHub 托管 macOS runner 紧张时，release 的门禁 / macOS
+  构建 job 可能排队约 15 分钟后被平台取消（特征：job 零 step、无 runner 名）。
+  `.github/workflows/release-retry.yml` 每 30 分钟检查 main HEAD 的 Release 运行，
+  对「全部失败 job 均为零 step」的运行自动 `gh run rerun --failed`，单次运行最多
+  重试到第 3 次尝试；出现真实 step 失败不自动重跑，留人工处理。
 
 ## 代码与提交约定
 

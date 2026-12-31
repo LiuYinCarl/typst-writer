@@ -39,6 +39,27 @@ jobs:
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace
 
+  # Platform-independent dependency policy. It rides on ubuntu so the
+  # release pipeline leans on the scarce macOS runners only where macOS is
+  # actually required (issue #81: hosted macos-14/arm64 capacity is the
+  # known starvation point).
+  deny:
+    name: dependency policy (cargo-deny)
+    runs-on: ubuntu-24.04
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      # Swatinem/rust-cache v2.9.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+      # taiki-e/install-action v2 (installs cargo-deny)
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c
+        with:
+          tool: cargo-deny
+      - name: cargo deny check
+        run: cargo deny check
+
   build:
     name: build (${{ matrix.target }})
     needs: gate
@@ -189,7 +210,7 @@ jobs:
 
   publish:
     name: publish release
-    needs: build
+    needs: [build, deny]
     runs-on: ubuntu-latest
     steps:
       # actions/checkout v7.0.1
