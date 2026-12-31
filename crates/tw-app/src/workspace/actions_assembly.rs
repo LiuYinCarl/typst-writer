@@ -162,7 +162,6 @@ impl WorkspaceView {
             .on_action(
                 cx.listener(|this, _: &ExportPng, window, cx| this.handle_export_png(window, cx)),
             )
-            .on_action(cx.listener(|this, _: &ExportHtml, _, cx| this.handle_export_html(cx)))
             // Find and replace open the editor's built-in search overlay
             // (replace adds the replacement row). While the editor holds
             // focus its own cmd-f binding opens the same overlay first, so

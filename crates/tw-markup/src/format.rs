@@ -89,10 +89,13 @@ pub enum ColorValue<'a> {
 /// different style nests (`*_text_*`); see the module docs for the exact
 /// toggle-detection rules.
 ///
+/// The whole-document engine behind [`wrap_selection_plan`]; the workspace
+/// only consumes plans.
+///
 /// # Panics
 ///
 /// Never: an invalid `range` returns the input unchanged.
-pub fn wrap_selection(text: &str, range: Range<usize>, style: CharStyle) -> (String, Range<usize>) {
+fn wrap_selection(text: &str, range: Range<usize>, style: CharStyle) -> (String, Range<usize>) {
     if !is_valid_range(text, range.clone()) {
         return (text.to_string(), range);
     }
@@ -115,10 +118,13 @@ pub fn wrap_selection(text: &str, range: Range<usize>, style: CharStyle) -> (Str
 ///
 /// Color wraps are deliberately out of scope; use [`unwrap_color`].
 ///
+/// The whole-document engine behind [`clear_formatting_plan`]; the workspace
+/// only consumes plans.
+///
 /// # Panics
 ///
 /// Never: an invalid `range` returns the input unchanged.
-pub fn clear_formatting(text: &str, range: Range<usize>) -> (String, Range<usize>) {
+fn clear_formatting(text: &str, range: Range<usize>) -> (String, Range<usize>) {
     if !is_valid_range(text, range.clone()) {
         return (text.to_string(), range);
     }
@@ -170,10 +176,13 @@ pub fn clear_formatting(text: &str, range: Range<usize>) -> (String, Range<usize
 /// whole group, and it leaves the text unchanged when any covered line
 /// already starts with a fence marker.
 ///
+/// The whole-document engine behind [`transform_lines_plan`]; the workspace
+/// only consumes plans.
+///
 /// # Panics
 ///
 /// Never: an invalid `range` returns the input unchanged.
-pub fn transform_lines(text: &str, range: Range<usize>, op: LineOp) -> (String, Range<usize>) {
+fn transform_lines(text: &str, range: Range<usize>, op: LineOp) -> (String, Range<usize>) {
     if !is_valid_range(text, range.clone()) {
         return (text.to_string(), range);
     }
@@ -211,14 +220,13 @@ pub fn transform_lines(text: &str, range: Range<usize>, op: LineOp) -> (String, 
 /// given (garbage in, garbage out); only the leading `#` of hex values is
 /// normalized.
 ///
+/// The whole-document engine behind [`wrap_color_plan`]; the workspace only
+/// consumes plans.
+///
 /// # Panics
 ///
 /// Never: an invalid `range` returns the input unchanged.
-pub fn wrap_color(
-    text: &str,
-    range: Range<usize>,
-    color: ColorValue<'_>,
-) -> (String, Range<usize>) {
+fn wrap_color(text: &str, range: Range<usize>, color: ColorValue<'_>) -> (String, Range<usize>) {
     if !is_valid_range(text, range.clone()) {
         return (text.to_string(), range);
     }
@@ -249,10 +257,13 @@ pub fn wrap_color(
 /// extra arguments (`#text(fill: red, size: 12pt)[...]`) or other parameters
 /// are left untouched.
 ///
+/// The whole-document engine behind [`unwrap_color_plan`]; the workspace
+/// only consumes plans.
+///
 /// # Panics
 ///
 /// Never: an invalid `range` returns the input unchanged.
-pub fn unwrap_color(text: &str, range: Range<usize>) -> (String, Range<usize>) {
+fn unwrap_color(text: &str, range: Range<usize>) -> (String, Range<usize>) {
     if !is_valid_range(text, range.clone()) {
         return (text.to_string(), range);
     }
@@ -382,11 +393,11 @@ fn consider(best: &mut Option<EnclosingWrap>, candidate: Option<EnclosingWrap>) 
     let Some(candidate) = candidate else {
         return;
     };
-    let closer = match best {
+    let is_closer = match best {
         Some(current) => candidate.span_len() < current.span_len(),
         None => true,
     };
-    if closer {
+    if is_closer {
         *best = Some(candidate);
     }
 }
@@ -464,13 +475,7 @@ fn called_candidate(
                     span_end: c + 1,
                     opener_len: opener.len(),
                 };
-                let closer = match &best {
-                    Some(current) => candidate.span_len() < current.span_len(),
-                    None => true,
-                };
-                if closer {
-                    best = Some(candidate);
-                }
+                consider(&mut best, Some(candidate));
                 break;
             }
             search_end = p;
@@ -653,7 +658,12 @@ fn apply_line_op(line: &str, op: LineOp) -> String {
             Some(LineMarker::Ordered) => rest.to_string(),
             _ => format!("+ {rest}"),
         },
-        LineOp::CodeFence => line.to_string(),
+        // Unreachable by construction: `transform_lines`, the only caller,
+        // dispatches the group-level fence op to `apply_code_fence` before
+        // any per-line rewriting happens.
+        LineOp::CodeFence => {
+            unreachable!("CodeFence never reaches the per-line rewrite path")
+        }
     }
 }
 
@@ -834,31 +844,34 @@ fn plan_from_result(text: &str, new_text: &str, new_selection: std::ops::Range<u
     }
 }
 
-/// [`wrap_selection`] as an [`EditPlan`].
+/// Wrap the selection in the style's delimiters -- or unwrap it when the
+/// selection is already wrapped in that same style -- as an [`EditPlan`].
 pub fn wrap_selection_plan(text: &str, range: Range<usize>, style: CharStyle) -> EditPlan {
     let (new_text, new_selection) = wrap_selection(text, range, style);
     plan_from_result(text, &new_text, new_selection)
 }
 
-/// [`clear_formatting`] as an [`EditPlan`].
+/// Remove the wrap nearest to the selection as an [`EditPlan`].
 pub fn clear_formatting_plan(text: &str, range: Range<usize>) -> EditPlan {
     let (new_text, new_selection) = clear_formatting(text, range);
     plan_from_result(text, &new_text, new_selection)
 }
 
-/// [`transform_lines`] as an [`EditPlan`].
+/// Apply a line-level transform to every covered line as an [`EditPlan`].
 pub fn transform_lines_plan(text: &str, range: Range<usize>, op: LineOp) -> EditPlan {
     let (new_text, new_selection) = transform_lines(text, range, op);
     plan_from_result(text, &new_text, new_selection)
 }
 
-/// [`wrap_color`] as an [`EditPlan`].
+/// Wrap the selection in a `#text(fill: ...) [...]` color wrap as an
+/// [`EditPlan`].
 pub fn wrap_color_plan(text: &str, range: Range<usize>, color: ColorValue<'_>) -> EditPlan {
     let (new_text, new_selection) = wrap_color(text, range, color);
     plan_from_result(text, &new_text, new_selection)
 }
 
-/// [`unwrap_color`] as an [`EditPlan`].
+/// Remove a `#text(fill: ...) [...]` wrap around the selection as an
+/// [`EditPlan`].
 pub fn unwrap_color_plan(text: &str, range: Range<usize>) -> EditPlan {
     let (new_text, new_selection) = unwrap_color(text, range);
     plan_from_result(text, &new_text, new_selection)

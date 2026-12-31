@@ -1,9 +1,11 @@
-//! Export helpers: per-page PNG encoding and HTML export support probing.
+//! Export helpers: per-page PNG encoding.
 //!
 //! The engine already renders every page to an RGBA bitmap during previews
 //! ([`tw_typst_engine::CompileOutput::pages`]), so PNG export is a pure
-//! re-encode; HTML export is probed at compile time and currently reports
-//! unsupported (see [`html_export_supported`] for the upstream situation).
+//! re-encode. HTML export has no scaffold here: upstream typst 0.15 still
+//! marks HTML output as incomplete and the engine builds its `Library`
+//! without the `Feature::Html` runtime flag, so the feature lands together
+//! with an engine export path when typst makes it usable.
 
 use std::io::Cursor;
 use std::path::Path;
@@ -76,33 +78,6 @@ pub fn png_file_stem(document: Option<&Path>, page: usize, total: usize) -> Stri
     } else {
         format!("{base}-{number}.png")
     }
-}
-
-/// Whether HTML export can run in this build.
-///
-/// Upstream status in typst 0.15.1: the `typst-html` crate ships as an
-/// unconditional dependency and `typst::compile::<HtmlDocument>` exists, but
-/// `compile_impl` bails out for `Target::Html` unless the *runtime* library
-/// feature `Feature::Html` was enabled on the `Library` via
-/// `Library::builder().with_features(...)` (see `warn_or_error_for_html` in
-/// typst 0.15.1 `src/lib.rs`; there is no cargo feature to toggle). Our
-/// engine builds its `Library` with the default (empty) feature set and
-/// keeps the compiled world private, so the app layer cannot run a second
-/// HTML-target compile, and turning the feature on belongs to
-/// `tw-typst-engine` (outside this change) plus a new engine export path.
-/// Upstream also still marks HTML export as under active development and
-/// incomplete in typst 0.15, so this reports `false` for now.
-pub fn html_export_supported() -> bool {
-    false
-}
-
-/// Serialize the document as a standalone HTML file.
-///
-/// Currently always fails because [`html_export_supported`] is `false`; the
-/// `source` parameter matches the shape a real implementation would take
-/// (the main source text handed to an HTML-target compile).
-pub fn html_bytes(_source: &str) -> Result<Vec<u8>, String> {
-    Err("HTML 导出需要 typst html 特性，暂未启用".to_string())
 }
 
 #[cfg(test)]
@@ -196,14 +171,5 @@ mod tests {
         assert_eq!(png_file_stem(None, 4, 10), "未命名-05.png");
         // Three-digit totals pad to three digits.
         assert_eq!(png_file_stem(None, 0, 100), "未命名-001.png");
-    }
-
-    #[test]
-    fn html_export_is_reported_unsupported() {
-        assert!(!html_export_supported());
-        assert_eq!(
-            html_bytes("#v").unwrap_err(),
-            "HTML 导出需要 typst html 特性，暂未启用"
-        );
     }
 }

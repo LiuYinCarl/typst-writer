@@ -82,6 +82,32 @@ pub(crate) fn spawn(actor: Actor) {
 /// buffers overlaying the entry's project files.
 type PendingSubmit = (u64, String, Vec<(String, String)>);
 
+/// Editor-side commands coalesced between compiles: the newest pending
+/// submit (and root change), plus the reply channels riding along on the
+/// single next compile.
+struct Inbox {
+    pending: Option<PendingSubmit>,
+    pending_root: Option<Option<PathBuf>>,
+    waiters: Vec<Sender<Arc<CompileOutput>>>,
+    pdf_replies: Vec<Sender<Result<Vec<u8>, EngineError>>>,
+}
+
+impl Inbox {
+    /// Queue one command; a new submit replaces the previous pending one.
+    fn drain(&mut self, cmd: Cmd) {
+        match cmd {
+            Cmd::Submit {
+                source,
+                buffers,
+                submission,
+            } => self.pending = Some((submission, source, buffers)),
+            Cmd::SetRoot { root_dir } => self.pending_root = Some(root_dir),
+            Cmd::Compile { reply } => self.waiters.push(reply),
+            Cmd::ExportPdf { reply } => self.pdf_replies.push(reply),
+        }
+    }
+}
+
 fn run(actor: Actor) {
     let Actor {
         fonts,
@@ -95,56 +121,29 @@ fn run(actor: Actor) {
     } = actor;
 
     let mut world = TwWorld::new(fonts, root_dir, package_cache_dirs, String::new());
-    let mut pending: Option<PendingSubmit> = None;
-    let mut pending_root: Option<Option<PathBuf>> = None;
-    let mut waiters: Vec<Sender<Arc<CompileOutput>>> = Vec::new();
-    let mut pdf_replies: Vec<Sender<Result<Vec<u8>, EngineError>>> = Vec::new();
+    let mut inbox = Inbox {
+        pending: None,
+        pending_root: None,
+        waiters: Vec::new(),
+        pdf_replies: Vec::new(),
+    };
     let mut version: u64 = 0;
     let mut current_submission: u64 = 0;
 
-    let drain = |pending: &mut Option<PendingSubmit>,
-                 pending_root: &mut Option<Option<PathBuf>>,
-                 waiters: &mut Vec<Sender<Arc<CompileOutput>>>,
-                 pdf_replies: &mut Vec<Sender<Result<Vec<u8>, EngineError>>>,
-                 cmd: Cmd| {
-        match cmd {
-            Cmd::Submit {
-                source,
-                buffers,
-                submission,
-            } => *pending = Some((submission, source, buffers)),
-            Cmd::SetRoot { root_dir } => *pending_root = Some(root_dir),
-            Cmd::Compile { reply } => waiters.push(reply),
-            Cmd::ExportPdf { reply } => pdf_replies.push(reply),
-        }
-    };
-
     while let Ok(cmd) = cmd_rx.recv() {
-        drain(
-            &mut pending,
-            &mut pending_root,
-            &mut waiters,
-            &mut pdf_replies,
-            cmd,
-        );
+        inbox.drain(cmd);
         // Coalesce everything already queued: only the newest submit
         // survives; all waiters ride along on the single next compile.
         while let Ok(cmd) = cmd_rx.try_recv() {
-            drain(
-                &mut pending,
-                &mut pending_root,
-                &mut waiters,
-                &mut pdf_replies,
-                cmd,
-            );
+            inbox.drain(cmd);
         }
 
-        if let Some(root_dir) = pending_root.take() {
+        if let Some(root_dir) = inbox.pending_root.take() {
             world.set_root_dir(root_dir);
         }
 
-        let has_source = pending.is_some();
-        if let Some((submission, source, buffers)) = pending.take() {
+        let has_source = inbox.pending.is_some();
+        if let Some((submission, source, buffers)) = inbox.pending.take() {
             world.set_source(source);
             world.set_overrides(buffers.into_iter().collect());
             current_submission = submission;
@@ -153,7 +152,7 @@ fn run(actor: Actor) {
         // A root-only update has no new work to compile. Applying it lazily
         // on the next source submission avoids publishing a stale preview
         // between `set_root_dir` and the accompanying `submit`.
-        if !has_source && waiters.is_empty() && pdf_replies.is_empty() {
+        if !has_source && inbox.waiters.is_empty() && inbox.pdf_replies.is_empty() {
             continue;
         }
 
@@ -169,13 +168,13 @@ fn run(actor: Actor) {
             &events_rx,
             EngineEvent::Compiled(Arc::clone(&output)),
         );
-        for reply in waiters.drain(..) {
+        for reply in inbox.waiters.drain(..) {
             let _ = reply.try_send(Arc::clone(&output));
         }
 
-        if !pdf_replies.is_empty() {
+        if !inbox.pdf_replies.is_empty() {
             let result = export_pdf(&output);
-            for reply in pdf_replies.drain(..) {
+            for reply in inbox.pdf_replies.drain(..) {
                 let _ = reply.try_send(result.clone());
             }
         }

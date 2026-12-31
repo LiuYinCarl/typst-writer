@@ -63,7 +63,7 @@ pub struct LspTextEdit {
 /// the decoded counterpart where `line`/`start_char` are absolute.
 /// `token_type` indexes the server's
 /// `capabilities.semanticTokensProvider.legend.tokenTypes` array, which
-/// [`semantic_token_legend`] extracts from an `initialize` result.
+/// [`semantic_tokens_legend`] extracts from an `initialize` result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SemanticToken {
     /// Zero-based line of the token start.
@@ -191,17 +191,6 @@ pub fn semantic_tokens_legend(
     })
 }
 
-/// Extract the semantic token type legend from an `initialize` result.
-///
-/// Reads `result.capabilities.semanticTokensProvider.legend.tokenTypes` via
-/// [`semantic_tokens_legend`]. Returns an empty vec when the server does not
-/// advertise a valid semantic token legend.
-pub fn semantic_token_legend(initialize_result: &serde_json::Value) -> Vec<String> {
-    semantic_tokens_legend(initialize_result)
-        .map(|legend| legend.token_types)
-        .unwrap_or_default()
-}
-
 /// Encode set for path segments of `file://` URIs: RFC 3986 controls plus the
 /// characters that are illegal or ambiguous inside a URI path.
 const PATH_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
@@ -225,6 +214,9 @@ const PATH_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
 ///
 /// Non-ASCII and reserved characters are percent-encoded, so
 /// `/tmp/my notes/文档.typ` becomes `file:///tmp/my%20notes/%E6%96%87%E6%A1%A3.typ`.
+///
+/// Exported for the tinymist integration test, which builds document URIs
+/// with it; the app layer goes through tw-text conversions instead.
 pub fn file_uri_from_path(path: &str) -> String {
     let encoded = percent_encoding::utf8_percent_encode(path, PATH_ENCODE_SET);
     if path.starts_with('/') {
@@ -460,7 +452,7 @@ mod tests {
     }
 
     #[test]
-    fn semantic_token_legend_reads_the_capability_table() {
+    fn semantic_tokens_legend_reads_the_capability_table() {
         let initialize_result = serde_json::json!({
             "capabilities": {
                 "semanticTokensProvider": {
@@ -472,20 +464,22 @@ mod tests {
                 }
             }
         });
+        let legend = semantic_tokens_legend(&initialize_result).expect("a valid legend parses");
         assert_eq!(
-            semantic_token_legend(&initialize_result),
+            legend.token_types,
             vec![
                 "comment".to_owned(),
                 "string".to_owned(),
                 "keyword".to_owned()
             ]
         );
+        assert_eq!(legend.token_modifiers, vec!["strong".to_owned()]);
     }
 
     #[test]
-    fn semantic_token_legend_is_empty_without_the_capability() {
-        assert!(semantic_token_legend(&serde_json::json!({})).is_empty());
-        assert!(semantic_token_legend(&serde_json::json!(null)).is_empty());
+    fn semantic_tokens_legend_is_none_without_the_capability() {
+        assert!(semantic_tokens_legend(&serde_json::json!({})).is_none());
+        assert!(semantic_tokens_legend(&serde_json::json!(null)).is_none());
         // A malformed legend with a non-string entry is rejected rather than
         // shifting later indexes.
         let partial = serde_json::json!({
@@ -493,7 +487,7 @@ mod tests {
                 "legend": { "tokenTypes": ["comment", 42] }
             } }
         });
-        assert!(semantic_token_legend(&partial).is_empty());
+        assert!(semantic_tokens_legend(&partial).is_none());
     }
 
     #[test]

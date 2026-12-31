@@ -101,14 +101,14 @@ fn find_and_replace_commands_open_the_builtin_search(cx: &mut TestAppContext) {
     );
     assert!(editor_focused(&view, vcx));
 
-    // The unscoped alt-cmd-f binding rides the Replace action to the same
+    // The unscoped cmd-alt-f binding rides the Replace action to the same
     // handler.
-    vcx.simulate_keystrokes("alt-cmd-f");
+    vcx.simulate_keystrokes("cmd-alt-f");
     vcx.run_until_parked();
     let (_, _, _, _, open, replace_mode) = search_snapshot(&view, vcx);
     assert!(
         open && replace_mode,
-        "alt-cmd-f opens the overlay in replace mode"
+        "cmd-alt-f opens the overlay in replace mode"
     );
     // Paint so the reopened overlay mounts; escape then closes it through
     // the panel's own handler.

@@ -58,16 +58,16 @@ use crate::settings::{self, PreviewSide, Settings};
 use crate::title_bar::document_title;
 use crate::{
     About, AlignCenter, AlignLeft, AlignRight, BlockMath, Blockquote, BulletList, ClearFormatting,
-    ClearRecentFiles, Close, CodeBlock, CursorBack, CursorForward, ExportHtml, ExportPdf,
-    ExportPng, Find, GotoLine, GotoOutline, Heading1, Heading2, Heading3, HeadingDemote,
-    HeadingPromote, InlineMath, InsertHorizontalRule, InsertImage, InsertLink, InsertOutline,
-    InsertTable, New, NewFromTemplate, Open, OpenRecent, OpenTypstDocs, OrderedList,
-    PinPreviewEntry, PinTreeRoot, Quit, RefreshPreview, Replace, RevealInFinder, Save, SaveAs,
-    SetThemeDark, SetThemeLight, SetThemeSystem, SplitHorizontal, SplitVertical, TextColor,
-    ToggleAutoSave, ToggleBold, ToggleDiagnostics, ToggleEditorPane, ToggleHighlight, ToggleItalic,
-    ToggleLineNumbers, ToggleLivePreview, TogglePreviewPane, TogglePreviewSide, ToggleScrollSync,
-    ToggleSoftWrap, ToggleSplit, ToggleStrike, ToggleSymbols, ToggleTree, ToggleUnderline,
-    UnpinPreviewEntry, UnpinTreeRoot, ViewSwitches, ZoomIn, ZoomOut, ZoomReset,
+    ClearRecentFiles, Close, CodeBlock, CursorBack, CursorForward, ExportPdf, ExportPng, Find,
+    GotoLine, GotoOutline, Heading1, Heading2, Heading3, HeadingDemote, HeadingPromote, InlineMath,
+    InsertHorizontalRule, InsertImage, InsertLink, InsertOutline, InsertTable, New,
+    NewFromTemplate, Open, OpenRecent, OpenTypstDocs, OrderedList, PinPreviewEntry, PinTreeRoot,
+    Quit, RefreshPreview, Replace, RevealInFinder, Save, SaveAs, SetThemeDark, SetThemeLight,
+    SetThemeSystem, SplitHorizontal, SplitVertical, TextColor, ToggleAutoSave, ToggleBold,
+    ToggleDiagnostics, ToggleEditorPane, ToggleHighlight, ToggleItalic, ToggleLineNumbers,
+    ToggleLivePreview, TogglePreviewPane, TogglePreviewSide, ToggleScrollSync, ToggleSoftWrap,
+    ToggleSplit, ToggleStrike, ToggleSymbols, ToggleTree, ToggleUnderline, UnpinPreviewEntry,
+    UnpinTreeRoot, ViewSwitches, ZoomIn, ZoomOut, ZoomReset,
 };
 use tw_markup::outline::OutlineEntry;
 
@@ -2395,13 +2395,13 @@ impl WorkspaceView {
             return;
         }
         let text = self.editor_text(cx);
-        let Some((range, _reversed)) = self
+        let Some(range) = self
             .focus_doc()
             .editor
             .read(cx)
             .selections()
             .first()
-            .map(|(range, reversed)| (range.clone(), *reversed))
+            .map(|(range, _)| range.clone())
         else {
             return;
         };

@@ -17,12 +17,13 @@ AI 代理与贡献者的开发说明。事实与命令以本文件为准。
 
 ```
 crates/
-  tw-text/          文本底座：rope 封装、字节/UTF-16/行列坐标换算、编辑操作、文档统计
+  tw-text/          文本底座：字节/UTF-16/行列坐标换算（LSP 位置换算单点真理）、文档统计
   tw-markup/        纯逻辑：格式化/插入/大纲等 Typst 标记变换，无 GPUI
   tw-typst-engine/  进程内 typst：World 实现、专用线程编译、页面位图渲染、双向跳转、PDF 导出
   tw-lsp/           tinymist LSP 客户端：JSON-RPC over stdio、诊断/补全/hover/格式化、UTF-16 位置换算
   tw-symbols/       符号面板数据：codex 符号枚举、分类、模糊搜索、收藏/最近使用
   tw-app/           GPUI 应用壳（bin: typst-writer）：分栏布局、预览面板、符号面板、诊断列表
+                    （examples/ 下的 image-probe、text-probe 为手动构建的调试探针）
 ```
 
 ## 常用命令
@@ -62,7 +63,6 @@ scripts/coverage.sh 90             # 临时提高覆盖率阈值
   升级时必须整体同步升级并跑全量测试（上游 minor 含破坏性变更）。
 - gpui 升级必须与 gpui_platform 系 crate 成对进行；gpui-component 1.0.0 官方依赖
   `gpui =0.3.0`，升级 gpui 前先确认 gpui-component 是否已跟进。
-- ropey 使用 `=2.0.0-beta.1`（gpui-component 1.0.0 同款，rope 类型可能跨 crate 交互）。
 - tinymist 通过 release.yml 的 `TINYMIST_VERSION` 锁定随包版本（当前 `v0.15.14`，
   与 typst 0.15 同代）；升级时核对该锁与 typst 版本的配套关系并跑全量测试。
 

@@ -176,110 +176,6 @@ pub fn byte_to_line_col(text: &str, byte: usize) -> Option<LineCol> {
     None
 }
 
-/// Convert a flat UTF-16 code unit offset to a byte offset.
-///
-/// Returns `None` when the offset lands inside a multi-code-unit scalar
-/// or exceeds the text's UTF-16 length.
-pub fn utf16_offset_to_byte(text: &str, offset: usize) -> Option<usize> {
-    let mut units = 0usize;
-    for (i, ch) in text.char_indices() {
-        if units == offset {
-            return Some(i);
-        }
-        let width = ch.len_utf16();
-        if units + width > offset {
-            return None;
-        }
-        units += width;
-    }
-    if units == offset {
-        return Some(text.len());
-    }
-    None
-}
-
-/// Convert a byte offset to a flat UTF-16 code unit offset.
-///
-/// Returns `None` when `byte` is not on a char boundary or out of range.
-pub fn byte_to_utf16_offset(text: &str, byte: usize) -> Option<usize> {
-    if !text.is_char_boundary(byte) {
-        return None;
-    }
-    let mut units = 0usize;
-    for (i, ch) in text.char_indices() {
-        if i == byte {
-            return Some(units);
-        }
-        units += ch.len_utf16();
-    }
-    if byte == text.len() {
-        return Some(units);
-    }
-    None
-}
-
-/// Coordinate conversions on [`TextBuffer`].
-///
-/// They reuse the `&str` functions above as the single source of truth:
-/// conversions that need line splitting materialize the text once and
-/// delegate, while flat UTF-16 offsets go through the rope metrics, which
-/// count UTF-16 code units identically.
-impl crate::buffer::TextBuffer {
-    /// Converts a byte offset to a flat UTF-16 code unit offset.
-    ///
-    /// Returns `None` when `byte` is not on a char boundary or out of range.
-    pub fn byte_to_utf16_offset(&self, byte: usize) -> Option<usize> {
-        let rope = self.rope();
-        if byte > rope.len() || !rope.is_char_boundary(byte) {
-            return None;
-        }
-        Some(rope.byte_to_utf16_idx(byte))
-    }
-
-    /// Converts a flat UTF-16 code unit offset to a byte offset.
-    ///
-    /// Returns `None` when `offset` exceeds the text's UTF-16 length or
-    /// lands inside a multi-code-unit scalar (e.g. mid-surrogate pair).
-    pub fn utf16_offset_to_byte(&self, offset: usize) -> Option<usize> {
-        let rope = self.rope();
-        if offset > rope.len_utf16() {
-            return None;
-        }
-        let byte = rope.utf16_to_byte_idx(offset);
-        // The rope clamps mid-scalar offsets to a nearby boundary; require
-        // an exact roundtrip so only true boundaries convert back.
-        if rope.byte_to_utf16_idx(byte) != offset {
-            return None;
-        }
-        Some(byte)
-    }
-
-    /// Converts a byte offset to an LSP-style UTF-16 position.
-    ///
-    /// Returns `None` when `byte` is not on a char boundary or out of range.
-    pub fn byte_to_utf16_pos(&self, byte: usize) -> Option<Utf16Pos> {
-        let text = self.to_string();
-        byte_to_utf16_pos(&text, byte)
-    }
-
-    /// Converts an LSP-style UTF-16 position to a byte offset.
-    ///
-    /// Returns `None` for positions beyond the last line, inside a
-    /// multi-code-unit scalar, or past the end of a line.
-    pub fn utf16_pos_to_byte(&self, pos: Utf16Pos) -> Option<usize> {
-        let text = self.to_string();
-        utf16_pos_to_byte(&text, pos)
-    }
-
-    /// Converts a byte offset to a display line/column (byte column).
-    ///
-    /// Returns `None` when `byte` is not on a char boundary or out of range.
-    pub fn byte_to_line_col(&self, byte: usize) -> Option<LineCol> {
-        let text = self.to_string();
-        byte_to_line_col(&text, byte)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -495,12 +391,7 @@ mod tests {
     fn emoji_two_utf16_units_per_char() {
         // Emoji: 4 UTF-8 bytes, 2 UTF-16 code units (surrogate pair).
         let text = "a👍b";
-        // byte 1..5 is the emoji; its UTF-16 units are 1 and 2.
-        assert_eq!(byte_to_utf16_offset(text, 1), Some(1));
-        assert_eq!(byte_to_utf16_offset(text, 5), Some(3));
-        assert_eq!(utf16_offset_to_byte(text, 3), Some(5));
         // Inside the surrogate pair: invalid.
-        assert_eq!(utf16_offset_to_byte(text, 2), None);
         assert_eq!(
             utf16_pos_to_byte(
                 text,
@@ -537,7 +428,6 @@ mod tests {
         assert_eq!(byte_to_utf16_pos(text, 2), None); // mid-emoji
         assert_eq!(byte_to_utf16_pos(text, 7), None); // out of range
         assert_eq!(byte_to_line_col(text, 2), None);
-        assert_eq!(byte_to_utf16_offset(text, 7), None);
     }
 
     #[test]
@@ -632,14 +522,12 @@ mod tests {
 
     proptest! {
         #[test]
-        fn utf16_offset_roundtrip(text in prop::string::string_regex(".{0,40}").unwrap()) {
+        fn utf16_pos_roundtrip(text in prop::string::string_regex(".{0,40}").unwrap()) {
             let boundaries: Vec<usize> = std::iter::once(0)
                 .chain(text.char_indices().map(|(i, _)| i))
                 .chain(std::iter::once(text.len()))
                 .collect();
             for &b in &boundaries {
-                let off = byte_to_utf16_offset(&text, b).unwrap();
-                prop_assert_eq!(Some(b), utf16_offset_to_byte(&text, off));
                 let pos = byte_to_utf16_pos(&text, b).unwrap();
                 prop_assert_eq!(Some(b), utf16_pos_to_byte(&text, pos));
             }
@@ -655,90 +543,11 @@ mod tests {
             let _ = utf16_pos_to_byte(&text, Utf16Pos { line, character });
             let _ = byte_to_utf16_pos(&text, byte);
             let _ = byte_to_line_col(&text, byte);
-            let _ = utf16_offset_to_byte(&text, byte);
-            let _ = byte_to_utf16_offset(&text, byte);
         }
 
         #[test]
         fn line_count_matches_line_starts(text in prop::string::string_regex("a\nb\n.{0,10}").unwrap()) {
             prop_assert_eq!(line_count(&text), line_starts(&text).len());
-        }
-    }
-
-    #[test]
-    fn buffer_utf16_offset_conversions() {
-        // a(1 byte, 1 unit) 你(3 bytes, 1 unit) 👍(4 bytes, 2 units) b(1 byte, 1 unit):
-        // len 9 bytes, 5 utf16 units.
-        let buf = crate::buffer::TextBuffer::from_str("a你👍b");
-        assert_eq!(buf.byte_to_utf16_offset(0), Some(0));
-        assert_eq!(buf.byte_to_utf16_offset(1), Some(1));
-        assert_eq!(buf.byte_to_utf16_offset(4), Some(2));
-        assert_eq!(buf.byte_to_utf16_offset(8), Some(4));
-        assert_eq!(buf.byte_to_utf16_offset(9), Some(5));
-        assert_eq!(buf.byte_to_utf16_offset(10), None);
-        assert_eq!(buf.byte_to_utf16_offset(2), None); // mid-char
-
-        assert_eq!(buf.utf16_offset_to_byte(0), Some(0));
-        assert_eq!(buf.utf16_offset_to_byte(1), Some(1));
-        assert_eq!(buf.utf16_offset_to_byte(2), Some(4));
-        assert_eq!(buf.utf16_offset_to_byte(3), None); // mid surrogate pair
-        assert_eq!(buf.utf16_offset_to_byte(4), Some(8));
-        assert_eq!(buf.utf16_offset_to_byte(5), Some(9));
-        assert_eq!(buf.utf16_offset_to_byte(6), None); // beyond utf16 length
-    }
-
-    #[test]
-    fn buffer_pos_and_line_col_conversions() {
-        let buf = crate::buffer::TextBuffer::from_str("你好\nx👍");
-        assert_eq!(
-            buf.byte_to_utf16_pos(3),
-            Some(Utf16Pos {
-                line: 0,
-                character: 1
-            })
-        );
-        assert_eq!(
-            buf.byte_to_utf16_pos(7),
-            Some(Utf16Pos {
-                line: 1,
-                character: 0
-            })
-        );
-        assert_eq!(
-            buf.utf16_pos_to_byte(Utf16Pos {
-                line: 1,
-                character: 0
-            }),
-            Some(7)
-        );
-        assert_eq!(
-            buf.utf16_pos_to_byte(Utf16Pos {
-                line: 2,
-                character: 0
-            }),
-            None
-        );
-        assert_eq!(buf.byte_to_line_col(3), Some(LineCol { line: 0, col: 3 }));
-        assert_eq!(buf.byte_to_line_col(8), Some(LineCol { line: 1, col: 1 }));
-        assert_eq!(buf.byte_to_line_col(4), None); // mid-char
-        // Line count agrees between buffer and &str helper.
-        assert_eq!(buf.line_count(), line_count("你好\nx👍"));
-    }
-
-    proptest! {
-        #[test]
-        fn buffer_coordinate_roundtrip(
-            text in prop::string::string_regex("[你好世界👍🎉abc\n]{0,30}").unwrap(),
-        ) {
-            let buf = crate::buffer::TextBuffer::from_str(&text);
-            for (byte, _) in text.char_indices().chain(std::iter::once((text.len(), ' '))) {
-                let utf16 = buf.byte_to_utf16_offset(byte).unwrap();
-                prop_assert_eq!(buf.utf16_offset_to_byte(utf16), Some(byte));
-                let pos = buf.byte_to_utf16_pos(byte).unwrap();
-                prop_assert_eq!(buf.utf16_pos_to_byte(pos), Some(byte));
-                let lc = buf.byte_to_line_col(byte).unwrap();
-                prop_assert_eq!(byte_to_line_col(&text, byte), Some(lc));
-            }
         }
     }
 }
