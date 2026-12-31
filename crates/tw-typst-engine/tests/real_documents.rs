@@ -29,9 +29,34 @@ fn testdata_dir() -> PathBuf {
 
 /// Read a test source. The test data is part of the repository, so a
 /// missing file is a broken checkout rather than a reason to skip.
+///
+/// A transient read failure once made this panic without evidence of why,
+/// so the failure report spells out everything that distinguishes the
+/// causes: the exact path, the io error kind, and the file's observable
+/// state at the moment of the failure.
 fn source_of(path: &Path) -> String {
-    std::fs::read_to_string(path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()))
+    std::fs::read_to_string(path).unwrap_or_else(|e| {
+        let metadata = std::fs::metadata(path)
+            .map(|meta| {
+                format!(
+                    "{} bytes, modified {:?}",
+                    meta.len(),
+                    meta.modified().ok()
+                )
+            })
+            .unwrap_or_else(|meta_error| {
+                format!(
+                    "not stat-able ({meta_error}); parent exists: {}, is dir: {}",
+                    path.parent().is_some_and(|p| p.exists()),
+                    path.is_dir(),
+                )
+            });
+        panic!(
+            "failed to read {}: kind={:?}: {e}; state at failure: {metadata}",
+            path.display(),
+            e.kind()
+        )
+    })
 }
 
 /// An engine compiling under `root`, scanning `extra_font_dirs` in
