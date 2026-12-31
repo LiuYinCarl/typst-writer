@@ -108,6 +108,17 @@ pub fn clamp_byte(text: &str, byte: usize) -> usize {
     byte
 }
 
+/// Whether `range` names a valid span of `text`: bounded by the text and
+/// with both ends on char boundaries. Transforms accept arbitrary editor
+/// state and treat an invalid range as a no-op instead of panicking, so
+/// they share this one validation as the contract.
+pub fn is_valid_range(text: &str, range: std::ops::Range<usize>) -> bool {
+    range.start <= range.end
+        && range.end <= text.len()
+        && text.is_char_boundary(range.start)
+        && text.is_char_boundary(range.end)
+}
+
 /// Convert a byte offset to an LSP-style UTF-16 position.
 ///
 /// Returns `None` when `byte` is not on a char boundary or is out of
@@ -181,6 +192,28 @@ mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
     use proptest::prelude::*;
+
+    #[test]
+    fn valid_range_bounded_and_char_aligned() {
+        let text = "你a👍b";
+        assert!(is_valid_range(text, 0..0));
+        assert!(is_valid_range(text, 0..text.len()));
+        assert!(is_valid_range(text, 3..4));
+        // End-exclusive bound equals len is fine.
+        assert!(is_valid_range(text, text.len()..text.len()));
+        // Out of bounds.
+        assert!(!is_valid_range(text, 0..text.len() + 1));
+        // Inverted (built at runtime; a literal `3..1` trips the
+        // reversed_empty_ranges lint).
+        let forward = 1..3;
+        assert!(!is_valid_range(text, forward.end..forward.start));
+        // Mid-char boundaries (each CJK char is 3 bytes, the emoji 4).
+        assert!(!is_valid_range(text, 1..3));
+        assert!(!is_valid_range(text, 0..2));
+        // Empty text: only the empty range at 0.
+        assert!(is_valid_range("", 0..0));
+        assert!(!is_valid_range("", 0..1));
+    }
 
     #[test]
     fn line_starts_and_count_basics() {

@@ -6963,7 +6963,7 @@ dependencies = [
 name = "tw-markup"
 version = "0.1.0"
 dependencies = [
- "tempfile",
+ "tw-text",
 ]
 
 [[package]]

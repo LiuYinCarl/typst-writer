@@ -77,6 +77,7 @@ mod dialogs;
 mod documents;
 mod export;
 mod external_change;
+mod image_assets;
 mod lsp;
 mod pane_flip;
 mod pane_visibility;
@@ -1664,21 +1665,21 @@ impl WorkspaceView {
             let check_image = image.clone();
             let conflict = cx
                 .background_spawn(async move {
-                    tw_markup::insert::asset_conflict(&check_document, &check_image)
+                    image_assets::asset_conflict(&check_document, &check_image)
                 })
                 .await;
             this.update_in(cx, |this, window, cx| match conflict {
-                Ok(tw_markup::insert::AssetConflict::SameContent) => {
+                Ok(image_assets::AssetConflict::SameContent) => {
                     // The same image is already stored under this name;
                     // reuse the stored copy without touching it.
                     if this.document_matches(generation, &document) {
-                        let destination = tw_markup::insert::asset_destination(&document, &image);
+                        let destination = image_assets::asset_destination(&document, &image);
                         this.finish_image_insert(destination, window, cx);
                     } else {
                         this.cancel_stale_image_insert(cx);
                     }
                 }
-                Ok(tw_markup::insert::AssetConflict::DifferentContent) => {
+                Ok(image_assets::AssetConflict::DifferentContent) => {
                     // Another file owns the name: replacing it is the
                     // user's call, so the insert waits for an answer.
                     if this.document_matches(generation, &document) {
@@ -1728,10 +1729,10 @@ impl WorkspaceView {
         let copied = cx.background_spawn(async move {
             match mode {
                 ImageCopyMode::Plain => {
-                    tw_markup::insert::copy_image_to_assets(&copy_document, &copy_image)
+                    image_assets::copy_image_to_assets(&copy_document, &copy_image)
                 }
                 ImageCopyMode::Renamed => {
-                    tw_markup::insert::copy_image_as_renamed(&copy_document, &copy_image)
+                    image_assets::copy_image_as_renamed(&copy_document, &copy_image)
                 }
             }
         });
@@ -1768,8 +1769,8 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let destination = tw_markup::insert::asset_destination(&document, &image);
-        let rename_target = tw_markup::insert::renamed_asset_destination(&document, &image);
+        let destination = image_assets::asset_destination(&document, &image);
+        let rename_target = image_assets::renamed_asset_destination(&document, &image);
         let name = destination
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -1837,7 +1838,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let reference = tw_markup::insert::asset_reference(&destination);
+        let reference = image_assets::asset_reference(&destination);
         let snippet = tw_markup::insert::image_snippet(&reference);
         self.apply_format(
             |t, r| tw_markup::insert::insert_literal(t, r, &snippet),

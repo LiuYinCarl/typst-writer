@@ -7,9 +7,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-
-[dev-dependencies]
-tempfile.workspace = true
+tw-text.workspace = true
 
 [lints]
 workspace = true
