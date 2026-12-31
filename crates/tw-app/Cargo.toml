@@ -24,7 +24,6 @@ gpui.workspace = true
 gpui_platform = { workspace = true, features = ["font-kit"] }
 gpui-base.workspace = true
 gpui-component.workspace = true
-url.workspace = true
 tree-sitter-typst.workspace = true
 lsp-types.workspace = true
 image.workspace = true

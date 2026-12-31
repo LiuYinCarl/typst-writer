@@ -1,60 +1,12 @@
-//! Minimal typed LSP structures exchanged with tinymist.
+//! Typed LSP structures exchanged with tinymist.
 //!
-//! These are intentionally small: tw-app does all position conversion
-//! (UTF-16 code units vs. editor byte offsets) through tw-text; this crate
-//! only transports the typed data.
+//! The wire types are lsp-types itself (`Diagnostic`, `TextEdit`,
+//! `CompletionResponse`, `Hover`, `Location`/`LocationLink`), so the client
+//! and the app share one vocabulary with no hand-written mirrors. tw-app
+//! does all position conversion (UTF-16 code units vs. editor byte offsets)
+//! through tw-text; this crate only transports the typed data.
 
 use serde::{Deserialize, Serialize};
-
-/// A position inside a text document, in UTF-16 code units.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LspPosition {
-    /// Zero-based line.
-    pub line: u32,
-    /// Zero-based offset within the line, counted in UTF-16 code units.
-    pub character: u32,
-}
-
-/// A half-open range inside a text document, in UTF-16 positions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LspRange {
-    /// Inclusive start of the range.
-    pub start: LspPosition,
-    /// Exclusive end of the range.
-    pub end: LspPosition,
-}
-
-/// A `textDocument/publishDiagnostics` diagnostic, in the subset tw-app needs.
-///
-/// Unknown server fields are ignored on deserialization; `code` keeps the raw
-/// JSON value because LSP allows both numbers and strings there.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct LspDiagnostic {
-    /// Range the diagnostic applies to.
-    pub range: LspRange,
-    /// 1 = error, 2 = warning, 3 = information, 4 = hint.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub severity: Option<u8>,
-    /// Diagnostic code; LSP allows a number or a string.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub code: Option<serde_json::Value>,
-    /// Human-readable message.
-    #[serde(default)]
-    pub message: String,
-    /// Identifies the producer, e.g. `tinymist`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source: Option<String>,
-}
-
-/// A single replacement produced by `textDocument/formatting`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LspTextEdit {
-    /// Range of text to replace.
-    pub range: LspRange,
-    /// Replacement text; an empty string deletes the range.
-    pub new_text: String,
-}
 
 /// One decoded semantic token with absolute document positions.
 ///
@@ -191,39 +143,21 @@ pub fn semantic_tokens_legend(
     })
 }
 
-/// Encode set for path segments of `file://` URIs: RFC 3986 controls plus the
-/// characters that are illegal or ambiguous inside a URI path.
-const PATH_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::CONTROLS
-    .add(b' ')
-    .add(b'"')
-    .add(b'#')
-    .add(b'<')
-    .add(b'>')
-    .add(b'?')
-    .add(b'[')
-    .add(b'\\')
-    .add(b']')
-    .add(b'^')
-    .add(b'`')
-    .add(b'{')
-    .add(b'|')
-    .add(b'}')
-    .add(b'%');
-
 /// Convert an absolute filesystem path into a `file://` URI.
 ///
-/// Non-ASCII and reserved characters are percent-encoded, so
-/// `/tmp/my notes/文档.typ` becomes `file:///tmp/my%20notes/%E6%96%87%E6%A1%A3.typ`.
+/// Encoding is delegated to the `url` crate (RFC 3986), so non-ASCII and
+/// reserved characters are percent-encoded uniformly:
+/// `/tmp/my notes/文档.typ` becomes
+/// `file:///tmp/my%20notes/%E6%96%87%E6%A1%A3.typ`. This is the one URI
+/// constructor in the codebase: the server `rootUri` and the document URIs
+/// both go through it.
 ///
 /// Exported for the tinymist integration test, which builds document URIs
 /// with it; the app layer goes through tw-text conversions instead.
 pub fn file_uri_from_path(path: &str) -> String {
-    let encoded = percent_encoding::utf8_percent_encode(path, PATH_ENCODE_SET);
-    if path.starts_with('/') {
-        format!("file://{encoded}")
-    } else {
-        format!("file:///{encoded}")
-    }
+    url::Url::from_file_path(path)
+        .map(|uri| uri.to_string())
+        .unwrap_or_else(|_| format!("file:///{path}"))
 }
 
 #[cfg(test)]
@@ -232,29 +166,10 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn text_edit_serializes_with_camel_case_new_text() {
-        let edit = LspTextEdit {
-            range: LspRange {
-                start: LspPosition {
-                    line: 0,
-                    character: 0,
-                },
-                end: LspPosition {
-                    line: 0,
-                    character: 3,
-                },
-            },
-            new_text: "abc".to_owned(),
-        };
-        let value = serde_json::to_value(&edit).unwrap();
-        assert_eq!(value["newText"], "abc");
-        assert!(value.get("new_text").is_none());
-        let back: LspTextEdit = serde_json::from_value(value).unwrap();
-        assert_eq!(back, edit);
-    }
-
-    #[test]
-    fn diagnostic_deserializes_known_fields_and_ignores_unknown_ones() {
+    fn diagnostic_deserializes_tinymist_payloads() {
+        // lsp_types::Diagnostic is the wire type now; pin the properties the
+        // client relies on: severity carries the protocol numbers and both
+        // string and numeric codes parse.
         let raw = json!({
             "range": { "start": { "line": 1, "character": 2 }, "end": { "line": 1, "character": 7 } },
             "severity": 2,
@@ -264,31 +179,27 @@ mod tests {
             "tags": [1],
             "relatedInformation": []
         });
-        let diagnostic: LspDiagnostic = serde_json::from_value(raw).unwrap();
+        let diagnostic: lsp_types::Diagnostic = serde_json::from_value(raw).unwrap();
+        assert_eq!(diagnostic.range.start.line, 1);
         assert_eq!(
-            diagnostic.range.start,
-            LspPosition {
-                line: 1,
-                character: 2
-            }
+            diagnostic.severity,
+            Some(lsp_types::DiagnosticSeverity::WARNING)
         );
-        assert_eq!(diagnostic.severity, Some(2));
-        assert_eq!(diagnostic.code, Some(json!("unresolved-import")));
+        assert_eq!(
+            diagnostic.code,
+            Some(lsp_types::NumberOrString::String(
+                "unresolved-import".to_owned()
+            ))
+        );
         assert_eq!(diagnostic.source.as_deref(), Some("tinymist"));
-        // Round-trip only keeps the fields tw-lsp models.
-        let serialized = serde_json::to_value(&diagnostic).unwrap();
-        assert!(serialized.get("tags").is_none());
-    }
 
-    #[test]
-    fn diagnostic_deserializes_numeric_code_and_minimal_payload() {
         let raw = json!({
             "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 1 } },
             "code": 42,
             "message": "boom"
         });
-        let diagnostic: LspDiagnostic = serde_json::from_value(raw).unwrap();
-        assert_eq!(diagnostic.code, Some(json!(42)));
+        let diagnostic: lsp_types::Diagnostic = serde_json::from_value(raw).unwrap();
+        assert_eq!(diagnostic.code, Some(lsp_types::NumberOrString::Number(42)));
         assert_eq!(diagnostic.severity, None);
         assert_eq!(diagnostic.source, None);
     }
@@ -304,9 +215,13 @@ mod tests {
             file_uri_from_path("/weird#name%.typ"),
             "file:///weird%23name%25.typ"
         );
+        // The url crate's WHATWG path encode set keeps the brackets and
+        // the pipe raw while encoding the caret and the backslash; that is
+        // the same encoding tinymist itself produces, so echoed URI strings
+        // compare equal.
         assert_eq!(
             file_uri_from_path("/tmp/a[b]^|\\c.typ"),
-            "file:///tmp/a%5Bb%5D%5E%7C%5Cc.typ"
+            "file:///tmp/a[b]%5E|%5Cc.typ"
         );
     }
 

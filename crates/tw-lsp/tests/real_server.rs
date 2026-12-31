@@ -43,9 +43,8 @@ fn assert_diagnostics_arrive(
                     "unexpected diagnostics version {version:?}"
                 );
                 assert!(
-                    diagnostics
-                        .iter()
-                        .any(|diagnostic| diagnostic.severity == Some(1)),
+                    diagnostics.iter().any(|diagnostic| diagnostic.severity
+                        == Some(lsp_types::DiagnosticSeverity::ERROR)),
                     "expected at least one error diagnostic for {uri}, got: {diagnostics:?}"
                 );
                 return;

@@ -27,8 +27,8 @@ pub const PANEL_HEIGHT: f32 = 176.0;
 /// One diagnostics row, normalized across the engine and tinymist sources.
 #[derive(Debug, Clone)]
 pub struct DiagEntry {
-    /// 1 = error, 2 = warning, 3/4 = info/hint.
-    pub severity: u8,
+    /// The protocol severity (error / warning / information / hint).
+    pub severity: lsp_types::DiagnosticSeverity,
     pub message: String,
     pub range: Range,
     pub line_label: String,
@@ -41,12 +41,12 @@ pub struct DiagEntry {
 impl DiagEntry {
     /// Whether the row marks a compile-breaking problem.
     pub fn is_error(&self) -> bool {
-        self.severity == 1
+        self.severity == lsp_types::DiagnosticSeverity::ERROR
     }
 
     /// Whether the row is only a warning.
     pub fn is_warning(&self) -> bool {
-        self.severity == 2
+        self.severity == lsp_types::DiagnosticSeverity::WARNING
     }
 
     /// Where the diagnostic points, as shown at the end of its row.
@@ -280,7 +280,9 @@ fn empty_state(theme: &gpui_component::Theme) -> AnyElement {
 mod tests {
     use super::*;
 
-    fn entry(severity: u8, line: &str, file: Option<&str>) -> DiagEntry {
+    use lsp_types::DiagnosticSeverity as Sev;
+
+    fn entry(severity: Sev, line: &str, file: Option<&str>) -> DiagEntry {
         DiagEntry {
             severity,
             message: "unknown variable".into(),
@@ -292,22 +294,22 @@ mod tests {
 
     #[test]
     fn severity_predicates_split_errors_from_warnings() {
-        assert!(entry(1, "3", None).is_error());
-        assert!(!entry(1, "3", None).is_warning());
-        assert!(entry(2, "3", None).is_warning());
-        assert!(!entry(4, "3", None).is_error());
+        assert!(entry(Sev::ERROR, "3", None).is_error());
+        assert!(!entry(Sev::ERROR, "3", None).is_warning());
+        assert!(entry(Sev::WARNING, "3", None).is_warning());
+        assert!(!entry(Sev::HINT, "3", None).is_error());
     }
 
     #[test]
     fn location_names_the_line_or_the_file() {
-        assert_eq!(entry(1, "12", None).location(), "行 12");
-        assert_eq!(entry(1, "", None).location(), "");
+        assert_eq!(entry(Sev::ERROR, "12", None).location(), "行 12");
+        assert_eq!(entry(Sev::ERROR, "", None).location(), "");
         assert_eq!(
-            entry(1, "7", Some("/tmp/chapter.typ")).location(),
+            entry(Sev::ERROR, "7", Some("/tmp/chapter.typ")).location(),
             "chapter.typ:7"
         );
         assert_eq!(
-            entry(1, "", Some("/tmp/chapter.typ")).location(),
+            entry(Sev::ERROR, "", Some("/tmp/chapter.typ")).location(),
             "chapter.typ"
         );
     }

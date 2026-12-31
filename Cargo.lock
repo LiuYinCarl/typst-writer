@@ -6941,7 +6941,6 @@ dependencies = [
  "tw-symbols",
  "tw-text",
  "tw-typst-engine",
- "url",
 ]
 
 [[package]]
@@ -6950,13 +6949,14 @@ version = "0.1.0"
 dependencies = [
  "crossbeam-channel",
  "log",
- "percent-encoding",
+ "lsp-types",
  "pretty_assertions",
  "proptest",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "url",
 ]
 
 [[package]]
@@ -6976,14 +6976,17 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "tw-text",
 ]
 
 [[package]]
 name = "tw-text"
 version = "0.1.0"
 dependencies = [
+ "lsp-types",
  "pretty_assertions",
  "proptest",
+ "tempfile",
  "unicode-segmentation",
 ]
 

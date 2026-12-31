@@ -269,9 +269,9 @@ impl WorkspaceView {
                 self.documents[ix].lsp_diagnostics = diagnostics
                     .iter()
                     .map(|d| DiagEntry {
-                        severity: d.severity.unwrap_or(2),
+                        severity: d.severity.unwrap_or(lsp_types::DiagnosticSeverity::WARNING),
                         message: d.message.clone(),
-                        range: lsp_range(d.range),
+                        range: d.range,
                         line_label: d
                             .range
                             .start

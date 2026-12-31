@@ -19,11 +19,8 @@
 //! same `impl WorkspaceView` pattern.
 
 use std::collections::HashMap;
-use std::fs::OpenOptions;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -191,12 +188,12 @@ pub struct DiagnosticCounts {
 }
 
 impl DiagnosticCounts {
-    /// Count one diagnostic of the given LSP severity (1 = error,
-    /// 2 = warning; anything else is not shown in the badge).
-    pub fn add(&mut self, severity: u8) {
+    /// Count one diagnostic of the given protocol severity (error and
+    /// warning show in the badge; anything else is not counted).
+    pub fn add(&mut self, severity: lsp_types::DiagnosticSeverity) {
         match severity {
-            1 => self.errors += 1,
-            2 => self.warns += 1,
+            lsp_types::DiagnosticSeverity::ERROR => self.errors += 1,
+            lsp_types::DiagnosticSeverity::WARNING => self.warns += 1,
             _ => {}
         }
     }
@@ -1466,8 +1463,8 @@ impl WorkspaceView {
                     let range = d.range.clone()?;
                     let lsp = bridge::clamped_byte_range_to_lsp_range(text, range);
                     let severity = match d.severity {
-                        Severity::Error => 1,
-                        Severity::Warning => 2,
+                        Severity::Error => lsp_types::DiagnosticSeverity::ERROR,
+                        Severity::Warning => lsp_types::DiagnosticSeverity::WARNING,
                     };
                     Some((lsp, d.message.clone(), severity))
                 })
@@ -1481,16 +1478,9 @@ impl WorkspaceView {
             };
             set.reset(&rope);
             for (range, message, severity) in source {
-                let sev = match severity {
-                    1 => lsp_types::DiagnosticSeverity::ERROR,
-                    2 => lsp_types::DiagnosticSeverity::WARNING,
-                    3 => lsp_types::DiagnosticSeverity::INFORMATION,
-                    4 => lsp_types::DiagnosticSeverity::HINT,
-                    _ => lsp_types::DiagnosticSeverity::INFORMATION,
-                };
                 set.push(
                     gpui_base::input::Diagnostic::new(range.start..range.end, message)
-                        .with_severity(sev)
+                        .with_severity(severity)
                         .with_source("typst"),
                 );
             }
@@ -3404,41 +3394,13 @@ fn open_typst_docs() {
     }
 }
 
-static DOCUMENT_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
 /// Replace a document atomically: write and sync a sibling temp file, then
 /// rename it over the destination. If any step fails, the original file is
-/// left untouched and the temp file is cleaned up.
+/// Write a document atomically: the shared foundation helper's unique
+/// temp file, fsync and rename sequence guarantees a reader never observes
+/// a half-written file.
 pub(crate) fn write_document_atomic(path: &Path, text: &str) -> std::io::Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    let file_name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "document.typ".to_string());
-    let sequence = DOCUMENT_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let temp = path.with_file_name(format!(
-        ".{file_name}.{}.{}.tmp",
-        std::process::id(),
-        sequence
-    ));
-    let result = (|| -> std::io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&temp, path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-    result
+    tw_text::atomic_write(path, text.as_bytes())
 }
 
 /// Stable-in-process digest of the document text, to tell "edited back to
@@ -3485,27 +3447,13 @@ fn absolute_path(path: PathBuf) -> PathBuf {
     std::path::absolute(&path).unwrap_or(path)
 }
 
-/// Convert a tw-lsp range into an `lsp_types` range.
-fn lsp_range(range: tw_lsp::LspRange) -> lsp_types::Range {
-    lsp_types::Range {
-        start: lsp_types::Position {
-            line: range.start.line,
-            character: range.start.character,
-        },
-        end: lsp_types::Position {
-            line: range.end.line,
-            character: range.end.character,
-        },
-    }
-}
-
 /// Accumulate engine diagnostics into the badge counts, with the same
 /// severity mapping the diagnostics panel uses.
 fn add_engine_counts(counts: &mut DiagnosticCounts, diagnostics: &[tw_typst_engine::Diagnostic]) {
     for diagnostic in diagnostics {
         counts.add(match diagnostic.severity {
-            Severity::Error => 1,
-            Severity::Warning => 2,
+            Severity::Error => lsp_types::DiagnosticSeverity::ERROR,
+            Severity::Warning => lsp_types::DiagnosticSeverity::WARNING,
         });
     }
 }
@@ -3570,8 +3518,8 @@ fn engine_row(
 ) -> DiagEntry {
     DiagEntry {
         severity: match diagnostic.severity {
-            Severity::Error => 1,
-            Severity::Warning => 2,
+            Severity::Error => lsp_types::DiagnosticSeverity::ERROR,
+            Severity::Warning => lsp_types::DiagnosticSeverity::WARNING,
         },
         message: diagnostic.message.clone(),
         range,
@@ -3758,8 +3706,15 @@ mod tests {
 
     #[test]
     fn diagnostic_counts_split_errors_and_warnings() {
+        use lsp_types::DiagnosticSeverity as Sev;
         let mut counts = DiagnosticCounts::default();
-        for severity in [1, 1, 2, 3, 4] {
+        for severity in [
+            Sev::ERROR,
+            Sev::ERROR,
+            Sev::WARNING,
+            Sev::INFORMATION,
+            Sev::HINT,
+        ] {
             counts.add(severity);
         }
         assert_eq!(

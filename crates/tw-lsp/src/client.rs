@@ -16,9 +16,7 @@ use serde_json::{Value, json};
 use crate::error::LspError;
 use crate::framing::{FrameDecoder, frame_message};
 use crate::transport::{StdioTransport, Transport, lock};
-use crate::types::{
-    LspDiagnostic, LspTextEdit, SemanticToken, file_uri_from_path, semantic_tokens_from_result,
-};
+use crate::types::{SemanticToken, file_uri_from_path, semantic_tokens_from_result};
 
 /// How to launch the tinymist server process.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,8 +156,8 @@ pub enum LspEvent {
         uri: String,
         /// Document version the diagnostics apply to, if the server tracks it.
         version: Option<i32>,
-        /// Diagnostics in the typed subset tw-app needs.
-        diagnostics: Vec<LspDiagnostic>,
+        /// Diagnostics as typed by lsp-types.
+        diagnostics: Vec<lsp_types::Diagnostic>,
     },
     /// Any server message other than diagnostics: unrecognized notifications
     /// (`window/logMessage`, `$/progress`, ...) and, for visibility, server
@@ -389,7 +387,7 @@ fn publish_diagnostics_params(message: &Value) -> Option<LspEvent> {
         #[serde(default)]
         version: Option<i32>,
         #[serde(default)]
-        diagnostics: Vec<LspDiagnostic>,
+        diagnostics: Vec<lsp_types::Diagnostic>,
     }
     let params =
         serde_json::from_value::<Params>(message.get("params").cloned().unwrap_or(Value::Null))
@@ -572,32 +570,67 @@ impl ClientHandle {
         );
     }
 
-    /// Request completions at a UTF-16 position; returns the raw result.
+    /// Request completions at a UTF-16 position. A JSON `null` result
+    /// means "no completion items" (valid LSP output) and comes back as
+    /// `Ok(None)`; a shape that does not parse is a protocol error.
     pub fn completion(
         &self,
         uri: &str,
         line: u32,
         character: u32,
-    ) -> Result<Option<Value>, LspError> {
-        self.position_request("textDocument/completion", uri, line, character)
-            .map(null_to_none)
+    ) -> Result<Option<lsp_types::CompletionResponse>, LspError> {
+        let value = self.position_request("textDocument/completion", uri, line, character)?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        serde_json::from_value(value)
+            .map(Some)
+            .map_err(|error| LspError::Protocol(format!("invalid completion result: {error}")))
     }
 
-    /// Request hover information at a UTF-16 position; returns the raw result.
-    pub fn hover(&self, uri: &str, line: u32, character: u32) -> Result<Option<Value>, LspError> {
-        self.position_request("textDocument/hover", uri, line, character)
-            .map(null_to_none)
+    /// Request hover information at a UTF-16 position. A `null` result and
+    /// a shape that does not parse both come back as `Ok(None)`, the
+    /// caller's cue to show nothing.
+    pub fn hover(
+        &self,
+        uri: &str,
+        line: u32,
+        character: u32,
+    ) -> Result<Option<lsp_types::Hover>, LspError> {
+        let value = self.position_request("textDocument/hover", uri, line, character)?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        Ok(serde_json::from_value(value).ok())
     }
 
-    /// Request go-to-definition at a UTF-16 position; returns the raw result.
+    /// Request go-to-definition at a UTF-16 position. The LSP result may be
+    /// a single `Location`, a single `LocationLink`, arrays of either, or
+    /// `null`; every acceptable shape normalizes into `LocationLink`s, and
+    /// an unrecognized shape yields an empty vector rather than an error.
     pub fn definition(
         &self,
         uri: &str,
         line: u32,
         character: u32,
-    ) -> Result<Option<Value>, LspError> {
-        self.position_request("textDocument/definition", uri, line, character)
-            .map(null_to_none)
+    ) -> Result<Vec<lsp_types::LocationLink>, LspError> {
+        let value = self.position_request("textDocument/definition", uri, line, character)?;
+        if value.is_null() {
+            return Ok(Vec::new());
+        }
+        if let Ok(link) = serde_json::from_value::<lsp_types::LocationLink>(value.clone()) {
+            return Ok(vec![link]);
+        }
+        if let Ok(loc) = serde_json::from_value::<lsp_types::Location>(value.clone()) {
+            return Ok(vec![location_to_link(loc)]);
+        }
+        if let Ok(links) = serde_json::from_value::<Vec<lsp_types::LocationLink>>(value.clone()) {
+            return Ok(links);
+        }
+        if let Ok(locs) = serde_json::from_value::<Vec<lsp_types::Location>>(value) {
+            return Ok(locs.into_iter().map(location_to_link).collect());
+        }
+        Ok(Vec::new())
     }
 
     /// Request formatted edits for a document.
@@ -606,7 +639,7 @@ impl ClientHandle {
         uri: &str,
         tab_size: u32,
         insert_spaces: bool,
-    ) -> Result<Option<Vec<LspTextEdit>>, LspError> {
+    ) -> Result<Option<Vec<lsp_types::TextEdit>>, LspError> {
         let result = self.request(
             "textDocument/formatting",
             json!({
@@ -807,8 +840,14 @@ fn client_capabilities() -> Value {
 }
 
 /// Map a JSON `null` result to `None`.
-fn null_to_none(value: Value) -> Option<Value> {
-    if value.is_null() { None } else { Some(value) }
+/// Normalize an LSP `Location` into a `LocationLink` with no origin range.
+fn location_to_link(loc: lsp_types::Location) -> lsp_types::LocationLink {
+    lsp_types::LocationLink {
+        origin_selection_range: None,
+        target_uri: loc.uri,
+        target_range: loc.range,
+        target_selection_range: loc.range,
+    }
 }
 
 #[cfg(test)]
@@ -818,7 +857,7 @@ mod tests {
 
     use super::*;
     use crate::mock::MockTransport;
-    use crate::types::{LspPosition, LspRange};
+    use lsp_types::{Position, Range};
 
     const EVENT_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -975,19 +1014,27 @@ mod tests {
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(
             diagnostics[0].range,
-            LspRange {
-                start: LspPosition {
+            Range {
+                start: Position {
                     line: 0,
                     character: 4
                 },
-                end: LspPosition {
+                end: Position {
                     line: 0,
                     character: 9
                 },
             }
         );
-        assert_eq!(diagnostics[0].severity, Some(1));
-        assert_eq!(diagnostics[0].code, Some(json!("unterminated-str")));
+        assert_eq!(
+            diagnostics[0].severity,
+            Some(lsp_types::DiagnosticSeverity::ERROR)
+        );
+        assert_eq!(
+            diagnostics[0].code,
+            Some(lsp_types::NumberOrString::String(
+                "unterminated-str".to_owned()
+            ))
+        );
         assert_eq!(diagnostics[0].message, "unterminated string");
         assert_eq!(diagnostics[0].source.as_deref(), Some("tinymist"));
     }
@@ -1115,14 +1162,18 @@ mod tests {
         reply(
             &mock,
             messages[0]["id"].clone(),
-            json!({ "items": [ { "label": "heading" } ] }),
+            json!({ "isIncomplete": false, "items": [ { "label": "heading" } ] }),
         );
         let result = completion
             .join()
             .unwrap()
             .unwrap()
             .expect("completion result");
-        assert_eq!(result["items"][0]["label"], "heading");
+        let items = match &result {
+            lsp_types::CompletionResponse::Array(items) => items,
+            lsp_types::CompletionResponse::List(list) => &list.items,
+        };
+        assert_eq!(items[0].label, "heading");
 
         let handle_for_hover = handle.clone();
         let hover = thread::spawn(move || handle_for_hover.hover("file:///w/doc.typ", 0, 0));
@@ -1141,12 +1192,8 @@ mod tests {
             messages[0]["id"].clone(),
             json!([ { "uri": "file:///w/other.typ", "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 4 } } } ]),
         );
-        let result = definition
-            .join()
-            .unwrap()
-            .unwrap()
-            .expect("definition result");
-        assert_eq!(result.as_array().unwrap().len(), 1);
+        let result = definition.join().unwrap().unwrap();
+        assert_eq!(result.len(), 1);
     }
 
     #[test]
@@ -1178,13 +1225,13 @@ mod tests {
         assert_eq!(edits.len(), 2);
         assert_eq!(
             edits[0],
-            LspTextEdit {
-                range: LspRange {
-                    start: LspPosition {
+            lsp_types::TextEdit {
+                range: Range {
+                    start: Position {
                         line: 0,
                         character: 0
                     },
-                    end: LspPosition {
+                    end: Position {
                         line: 0,
                         character: 5
                     },
@@ -1398,15 +1445,28 @@ mod tests {
 
         // Answer in the opposite order of the ids; each caller must get its own result.
         reply(&mock, hover_id, json!({ "contents": "hover-result" }));
-        reply(&mock, completion_id, json!({ "items": [] }));
+        reply(
+            &mock,
+            completion_id,
+            json!({ "isIncomplete": false, "items": [] }),
+        );
         let completion = completion
             .join()
             .unwrap()
             .unwrap()
             .expect("completion result");
         let hover = hover.join().unwrap().unwrap().expect("hover result");
-        assert_eq!(completion["items"], json!([]));
-        assert_eq!(hover["contents"], "hover-result");
+        let items = match &completion {
+            lsp_types::CompletionResponse::Array(items) => items,
+            lsp_types::CompletionResponse::List(list) => &list.items,
+        };
+        assert!(items.is_empty());
+        assert_eq!(
+            hover.contents,
+            lsp_types::HoverContents::Scalar(lsp_types::MarkedString::String(
+                "hover-result".to_owned()
+            ))
+        );
     }
 
     #[test]

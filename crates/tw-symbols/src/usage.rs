@@ -1,7 +1,7 @@
 //! Persisted favorites and recently used symbol paths.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -100,8 +100,8 @@ impl UsageStore {
         &self.recent[..end]
     }
 
-    /// Atomically persist the store: write a sibling temp file, then rename it
-    /// over `path`.
+    /// Atomically persist the store: the shared foundation helper writes a
+    /// unique temp sibling, fsyncs it and renames it over `path`.
     pub fn save(&self, path: &Path) -> Result<(), SymbolError> {
         let data = UsageData {
             format_version: FORMAT_VERSION,
@@ -109,25 +109,9 @@ impl UsageStore {
             recent: self.recent.clone(),
         };
         let json = serde_json::to_string_pretty(&data)?;
-        let temp = temp_sibling(path);
-        fs::write(&temp, json)?;
-        match fs::rename(&temp, path) {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                let _ = fs::remove_file(&temp);
-                Err(error.into())
-            }
-        }
+        tw_text::atomic_write(path, json.as_bytes())?;
+        Ok(())
     }
-}
-
-/// A temp file path next to `path`, so that rename stays on one filesystem.
-fn temp_sibling(path: &Path) -> PathBuf {
-    let file_name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "usage.json".to_string());
-    path.with_file_name(format!(".{file_name}.tmp"))
 }
 
 /// Remove duplicates while preserving first-occurrence order.
@@ -143,6 +127,7 @@ fn deduped(items: Vec<String>) -> Vec<String> {
 mod tests {
     use super::*;
     use std::fs;
+    use std::path::PathBuf;
 
     fn store_path(dir: &tempfile::TempDir) -> PathBuf {
         dir.path().join("usage.json")
@@ -291,11 +276,11 @@ mod tests {
     }
 
     #[test]
-    fn save_to_missing_dir_is_error() {
+    fn save_creates_a_missing_directory() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("nope").join("usage.json");
-        let result = UsageStore::default().save(&path);
-        assert!(matches!(result, Err(SymbolError::Io(_))));
+        UsageStore::default().save(&path).expect("save succeeds");
+        assert!(path.is_file(), "the shared atomic write makes parent dirs");
     }
 
     #[test]

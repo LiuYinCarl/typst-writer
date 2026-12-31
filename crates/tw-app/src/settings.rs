@@ -404,16 +404,12 @@ pub fn load(path: &Path) -> Settings {
     settings
 }
 
-/// Save settings atomically (write temp file, then rename over `path`).
+/// Save settings atomically: the shared foundation helper writes a unique
+/// temp sibling, fsyncs it and renames it over `path`.
 pub fn save(path: &Path, settings: &Settings) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let json =
         serde_json::to_string_pretty(settings).map_err(|e| std::io::Error::other(e.to_string()))?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json)?;
-    std::fs::rename(&tmp, path)
+    tw_text::atomic_write(path, json.as_bytes())
 }
 
 /// Default settings file path inside [`crate::bridge::app_data_dir`].
