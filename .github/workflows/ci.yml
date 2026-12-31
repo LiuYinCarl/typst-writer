@@ -57,9 +57,11 @@ jobs:
       - name: coverage gate
         run: scripts/coverage.sh
 
+  # Platform-independent; on ubuntu instead of macos so one macOS job fewer
+  # competes for the frequently starved hosted macOS runners (issue #81).
   deny:
     name: dependency policy (cargo-deny)
-    runs-on: macos-15
+    runs-on: ubuntu-24.04
     steps:
       # actions/checkout v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1

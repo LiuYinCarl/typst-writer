@@ -1,0 +1,91 @@
+# Recovery for GitHub-hosted macOS runner starvation (issue #81): release
+# gate / macOS build jobs sometimes never get acquired by a runner and the
+# platform cancels them after ~15 minutes with zero steps executed. That is
+# transient, so this scheduled workflow reruns such jobs automatically --
+# with an attempt cap, and only when every failed job genuinely starved
+# (zero steps). Real step failures are left for a human to look at.
+
+name: Release retry
+
+on:
+  schedule:
+    # Every 30 minutes; the starvation window is ~15 minutes, so a starved
+    # run is picked up on the following tick at the latest.
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  retry:
+    name: rerun starved release jobs
+    runs-on: ubuntu-24.04
+    steps:
+      # actions/checkout v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: rerun starved Release run for main HEAD
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # Total attempts per run: the original plus at most two reruns, so
+          # a persistently starved pipeline surfaces as a real failure
+          # instead of retrying forever.
+          MAX_ATTEMPTS: 3
+        run: |
+          set -euo pipefail
+
+          HEAD_SHA="$(git rev-parse HEAD)"
+          RUN_ID="$(gh run list --workflow=Release --branch=main --limit 20 \
+            --json headSha,databaseId \
+            --jq "[.[] | select(.headSha == \"$HEAD_SHA\")][0].databaseId")"
+          if [[ -z "${RUN_ID}" || "${RUN_ID}" == "null" ]]; then
+            echo "no Release run for ${HEAD_SHA}; nothing to do"
+            exit 0
+          fi
+
+          RUN="$(gh run view "${RUN_ID}" --json status,conclusion,runAttempt,jobs)"
+          STATUS="$(echo "${RUN}" | jq -r .status)"
+          CONCLUSION="$(echo "${RUN}" | jq -r '.conclusion // ""')"
+          ATTEMPT="$(echo "${RUN}" | jq -r .runAttempt)"
+
+          echo "run ${RUN_ID}: status=${STATUS} conclusion=${CONCLUSION} attempt=${ATTEMPT}"
+          if [[ "${STATUS}" != "completed" ]]; then
+            echo "run still in progress; nothing to do"
+            exit 0
+          fi
+          if [[ "${CONCLUSION}" != "failure" && "${CONCLUSION}" != "cancelled" ]]; then
+            echo "run did not fail; nothing to do"
+            exit 0
+          fi
+          if [[ "${ATTEMPT}" -ge "${MAX_ATTEMPTS}" ]]; then
+            echo "attempt cap ${MAX_ATTEMPTS} reached; leaving the run for manual triage"
+            exit 0
+          fi
+
+          # Starvation signature: the job has a non-success conclusion but
+          # zero steps -- it never reached a runner. Anything that actually
+          # started and failed must not be auto-retried.
+          STARVED="$(echo "${RUN}" | jq -r '
+            [.jobs[]
+             | select(.conclusion != "success" and .conclusion != "skipped" and .conclusion != null)
+             | select((.steps | length) == 0)] | length')"
+          UNRECOVERED="$(echo "${RUN}" | jq -r '
+            [.jobs[]
+             | select(.conclusion != "success" and .conclusion != "skipped" and .conclusion != null)
+             | select((.steps | length) > 0)] | length')"
+          echo "starved jobs: ${STARVED}; jobs with real step failures: ${UNRECOVERED}"
+          if [[ "${UNRECOVERED}" -gt 0 ]]; then
+            echo "real step failures present; not rerunning automatically"
+            exit 0
+          fi
+          if [[ "${STARVED}" -eq 0 ]]; then
+            echo "failed run with no starved jobs; not rerunning automatically"
+            exit 0
+          fi
+
+          gh run rerun "${RUN_ID}" --failed
+          echo "rerun dispatched for run ${RUN_ID} (attempt $((ATTEMPT + 1)))"
