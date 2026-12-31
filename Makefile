@@ -35,6 +35,9 @@ test: ## 全部测试
 coverage: ## 覆盖率门禁（library crates 阈值 85，详见 scripts/coverage.sh）
 	scripts/coverage.sh
 
+bench: ## 性能基准：编辑路径组件 + 引擎编译落地（详见 scripts/bench.sh）
+	scripts/bench.sh
+
 gate: ## 完整门禁链（fmt-check + clippy + test + coverage，与 CI 一致）
 	cargo fmt --all -- --check
 	cargo clippy --workspace --all-targets -- -D warnings

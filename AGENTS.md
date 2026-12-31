@@ -44,6 +44,7 @@ make gate                          # 完整门禁链（fmt-check + clippy + test
 make deps-dup                      # 盘点依赖图多版本 crate + 关键锁定不变量
 make deps-deny                     # cargo-deny 依赖政策（许可证/公告/来源，见 deny.toml）
 make deps-update                   # cargo update 后自动复跑 deps-dup + gate
+make bench                         # 性能基准：编辑路径组件 + 引擎落地（scripts/bench.sh）
 make smoke SECONDS=10              # 构建 + 冒烟启动（scripts/smoke.sh）
 scripts/coverage.sh 90             # 临时提高覆盖率阈值
 ```
