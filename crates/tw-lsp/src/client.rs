@@ -250,6 +250,11 @@ enum WriterCommand {
 ///
 /// On success, returns a handle for driving the client plus the channel on
 /// which server pushes ([`LspEvent`]) arrive. The receiver disconnects after
+/// The version every `didOpen` starts from; the app seeds its edit
+/// counters with the same value so editor versions and server versions
+/// never drift apart.
+pub const INITIAL_DOCUMENT_VERSION: i32 = 1;
+
 /// the `Exited` event.
 pub fn spawn(config: ClientConfig) -> Result<(ClientHandle, Receiver<LspEvent>), LspError> {
     let command = &config.server_command;
@@ -543,11 +548,18 @@ impl ClientHandle {
         Ok(result)
     }
 
-    /// Open a document in the server (full text, version 1, language `typst`).
+    /// Open a document in the server (full text, language `typst`).
     pub fn did_open(&self, uri: &str, text: &str) {
         self.notify(
             "textDocument/didOpen",
-            json!({ "textDocument": { "uri": uri, "languageId": "typst", "version": 1, "text": text } }),
+            json!({
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": "typst",
+                    "version": INITIAL_DOCUMENT_VERSION,
+                    "text": text
+                }
+            }),
         );
     }
 

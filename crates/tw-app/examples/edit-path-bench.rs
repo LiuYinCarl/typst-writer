@@ -11,6 +11,9 @@
 //! Built only on request; run via scripts/bench.sh
 //! (cargo run --release -p tw-app --example edit-path-bench).
 
+// Printing the measured table is the whole point of this example.
+#![allow(clippy::print_stdout)]
+
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
@@ -157,7 +160,16 @@ fn main() {
     println!("typst-writer performance baseline (release build, median of runs)\n");
     println!(
         "{:>9}  {:>10}  {:>10}  {:>9}  {:>9}  {:>9}  {:>11}  {:>10}  {:>11}  {:>6}",
-        "size", "stats", "rope->str", "hash", "outline", "position", "didChange", "compile", "landing", "pages"
+        "size",
+        "stats",
+        "rope->str",
+        "hash",
+        "outline",
+        "position",
+        "didChange",
+        "compile",
+        "landing",
+        "pages"
     );
     for target in SIZES {
         let b = measure_size(target);
