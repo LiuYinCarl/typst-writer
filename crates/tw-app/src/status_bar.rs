@@ -170,7 +170,7 @@ impl WorkspaceView {
                         .items_center()
                         .gap_1p5()
                         .child(status_dot(theme.warning, 7.0))
-                        .child("预览已暂停"),
+                        .child("实时预览已关闭"),
                 )
             })
             .when(auto_saved_note, |bar| {
