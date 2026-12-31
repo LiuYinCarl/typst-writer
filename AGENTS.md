@@ -54,8 +54,13 @@ scripts/coverage.sh 90             # 临时提高覆盖率阈值
   `--ignore-filename-regex` 把 tw-app 的源码排除在报表之外；不能用 `--exclude`，
   否则 tw-app 不重建，其过期二进制会把 library 的旧 coverage mapping 带进报表）。
 - `tw-app`（GPUI UI 壳）的源码不计入报表：其代码绑定窗口/GPU 状态，无法在单元测试环境
-  执行；可抽出的纯逻辑应放到对应 library crate 中接受测试。它的测试照常构建并运行，
-  所以其对 library crate 的覆盖也计入。
+  执行；可抽出的纯逻辑应放到对应 library crate 中接受测试（settings、导出文件名、
+  bridge 换算等仍在 tw-app 的纯逻辑，随架构类重构逐步迁入库 crate）。它的测试照常
+  构建并运行，所以其对 library crate 的覆盖也计入。
+- 门禁只对行覆盖设阈值。cargo-llvm-cov 的分支覆盖需要 nightly 编译器，
+  因此门禁保持 stable；分支数据走独立观察脚本 `scripts/coverage-branches.sh`
+  （`+nightly`，不设阈值、不进 CI），积累几轮数字后再决定是否加
+  `--fail-under-branches` 门禁。
 - 工具：cargo-llvm-cov；阈值写死在 `scripts/coverage.sh`（默认 85，按实测留余量上调）。
 
 ## 版本锁定纪律（重要）
