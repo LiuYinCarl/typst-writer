@@ -90,24 +90,6 @@ impl Category {
     }
 }
 
-/// Sort rank matching the declaration order of [`Category`].
-pub(crate) const fn category_rank(category: Category) -> u8 {
-    match category {
-        Category::Greek => 0,
-        Category::LatinLetter => 1,
-        Category::MathOperator => 2,
-        Category::Arrow => 3,
-        Category::Relation => 4,
-        Category::Logic => 5,
-        Category::SetTheory => 6,
-        Category::Geometry => 7,
-        Category::Music => 8,
-        Category::Currency => 9,
-        Category::Punctuation => 10,
-        Category::Other => 11,
-    }
-}
-
 /// Greek letter base names; matched case-insensitively (`alpha` and `Alpha`).
 const GREEK_BASES: &[&str] = &[
     "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota", "kappa",
@@ -360,9 +342,6 @@ mod tests {
             Category::Other,
         ];
         assert_eq!(Category::ALL, &declared);
-        for (rank, category) in declared.iter().enumerate() {
-            assert_eq!(category_rank(*category) as usize, rank);
-        }
     }
 
     #[test]

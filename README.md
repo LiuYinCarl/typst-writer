@@ -55,7 +55,7 @@ macOS 优先的原生 Typst 编辑器：GPUI（Zed 同款 UI 框架）驱动的�
 
 | crate | 职责 |
 |---|---|
-| `tw-text` | 文本底座：rope 封装、字节/UTF-16/行列坐标换算（单点真理）、文档统计 |
+| `tw-text` | 文本底座：字节/UTF-16/行列坐标换算（单点真理）、文档统计 |
 | `tw-markup` | 纯逻辑：格式化/插入/大纲等 Typst 标记变换，无 GPUI |
 | `tw-typst-engine` | 进程内 typst：World 实现、专用线程编译、页面位图、双向跳转、PDF |
 | `tw-lsp` | tinymist LSP 客户端：JSON-RPC over stdio、诊断/补全/hover/格式化 |
@@ -83,7 +83,7 @@ cargo run -p tw-app --bin typst-writer
 ## 开发
 
 ```sh
-cargo test --workspace     # 测试（595 项，含属性测试与 headless UI 测试）
+cargo test --workspace     # 测试（571 项，含属性测试与 headless UI 测试）
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 scripts/coverage.sh        # 覆盖率门禁（library crates 阈值 85%）

@@ -64,30 +64,6 @@ pub fn clamped_byte_range_to_lsp_range(
     )
 }
 
-/// Convert an LSP (UTF-16) range to a byte range in `text`.
-// Currently exercised by tests only; needed for future preview-side source
-// highlighting.
-#[allow(dead_code)]
-pub fn lsp_range_to_byte_range(
-    text: &str,
-    range: lsp_types::Range,
-) -> Option<std::ops::Range<usize>> {
-    let start = utf16_pos_to_byte(text, range.start)?;
-    let end = utf16_pos_to_byte(text, range.end)?;
-    Some(start..end)
-}
-
-#[allow(dead_code)]
-fn utf16_pos_to_byte(text: &str, pos: lsp_types::Position) -> Option<usize> {
-    tw_text::utf16_pos_to_byte(
-        text,
-        Utf16Pos {
-            line: pos.line,
-            character: pos.character,
-        },
-    )
-}
-
 fn lsp_range(start: Utf16Pos, end: Utf16Pos) -> lsp_types::Range {
     lsp_types::Range {
         start: lsp_types::Position {
@@ -181,7 +157,7 @@ mod tests {
     }
 
     #[test]
-    fn lsp_range_conversion_roundtrip_with_cjk() {
+    fn byte_range_conversion_with_cjk() {
         let text = "你好 world\n第二行";
         let range = 3..9; // 好 + " worl"
         let lsp = byte_range_to_lsp_range(text, range.clone()).unwrap();
@@ -190,24 +166,11 @@ mod tests {
         assert_eq!(lsp.end.line, 0);
         // Bytes 3..9 = 好 + " wo" -> UTF-16 columns 1..5.
         assert_eq!(lsp.end.character, 5);
-        let back = lsp_range_to_byte_range(text, lsp).unwrap();
-        assert_eq!(back, range);
     }
 
     #[test]
-    fn lsp_range_conversion_rejects_invalid() {
+    fn byte_range_conversion_rejects_invalid() {
         let text = "ab";
-        let bad = lsp_types::Range {
-            start: lsp_types::Position {
-                line: 5,
-                character: 0,
-            },
-            end: lsp_types::Position {
-                line: 5,
-                character: 1,
-            },
-        };
-        assert!(lsp_range_to_byte_range(text, bad).is_none());
         assert!(byte_range_to_lsp_range(text, 0..1).is_some());
         assert!(byte_range_to_lsp_range(text, 0..2).is_some());
         assert!(byte_range_to_lsp_range(text, 0..3).is_none());

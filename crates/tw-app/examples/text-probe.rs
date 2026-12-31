@@ -1,7 +1,9 @@
 //! Minimal probe: is gpui text rendering broken on this machine, or is it
 //! a theme/font-family interaction in the main app?
 //!
-//! Run: cargo run -p tw-app --bin text-probe
+//! Built only on request (not part of `cargo build` or release artifacts).
+//!
+//! Run: cargo run -p tw-app --example text-probe
 
 use gpui::{
     App, Bounds, Context, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,

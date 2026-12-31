@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use codex::{Def, Module};
 
-use crate::category::{Category, categorize, category_rank};
+use crate::category::{Category, categorize};
 
 /// One modifier variant of a symbol.
 ///
@@ -44,11 +44,9 @@ pub struct SymbolEntry {
 }
 
 /// Search score tiers, higher is better. Documented in [`SymbolCatalog::search`].
-const SCORE_EXACT: u8 = 6;
-const SCORE_PATH_PREFIX: u8 = 5;
-const SCORE_BASE_PREFIX: u8 = 4;
-const SCORE_SUBSTRING: u8 = 3;
-const SCORE_TOKEN: u8 = 2;
+const SCORE_EXACT: u8 = 4;
+const SCORE_PATH_PREFIX: u8 = 3;
+const SCORE_SUBSTRING: u8 = 2;
 const SCORE_FUZZY: u8 = 1;
 
 /// Flat, sorted catalog of every symbol variant in codex `SYM`.
@@ -109,8 +107,8 @@ impl SymbolCatalog {
         }
 
         entries.sort_by(|a, b| {
-            category_rank(a.category)
-                .cmp(&category_rank(b.category))
+            a.category
+                .cmp(&b.category)
                 .then_with(|| a.path.cmp(&b.path))
         });
         let index = entries
@@ -139,11 +137,14 @@ impl SymbolCatalog {
     ///
     /// 1. exact match on the path;
     /// 2. path starts with the query;
-    /// 3. base name starts with the query;
-    /// 4. path contains the query;
-    /// 5. any `.`-separated path token starts with the query;
-    /// 6. the query is a single char equal (case-insensitively) to the entry
+    /// 3. path contains the query;
+    /// 4. the query is a single char equal (case-insensitively) to the entry
     ///    char, or the query is a subsequence of the path.
+    ///
+    /// Two other prefix shapes are unreachable by construction and so not
+    /// tiers of their own: the base name starting with the query implies the
+    /// path (base plus modifiers) does too, and a `.`-separated path token
+    /// starting with the query implies the path contains it.
     ///
     /// Ties are broken by the stable entry order, so the same query always
     /// yields the same results. An empty (or whitespace-only) query and a
@@ -263,18 +264,8 @@ fn score_entry(entry: &SymbolEntry, query: &str, single_char: Option<char>) -> O
     if path.starts_with(query) {
         return Some(SCORE_PATH_PREFIX);
     }
-    if entry.base.to_lowercase().starts_with(query) {
-        return Some(SCORE_BASE_PREFIX);
-    }
     if path.contains(query) {
         return Some(SCORE_SUBSTRING);
-    }
-    if entry
-        .path
-        .split('.')
-        .any(|token| token.to_lowercase().starts_with(query))
-    {
-        return Some(SCORE_TOKEN);
     }
     if let Some(query_char) = single_char
         && entry.char.to_lowercase().eq(std::iter::once(query_char))
@@ -368,7 +359,7 @@ mod tests {
         let catalog = catalog();
         for pair in catalog.entries().windows(2) {
             let (a, b) = (&pair[0], &pair[1]);
-            let ord = category_rank(a.category).cmp(&category_rank(b.category));
+            let ord = a.category.cmp(&b.category);
             assert!(
                 ord.is_le() && (ord.is_lt() || a.path.as_str() <= b.path.as_str()),
                 "order violated: {} then {}",

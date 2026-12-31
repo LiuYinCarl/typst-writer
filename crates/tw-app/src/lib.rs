@@ -65,7 +65,6 @@ actions!(
         NewFromTemplate,
         // Real: export formats besides PDF (see workspace/export.rs).
         ExportPng,
-        ExportHtml,
         // View and preview commands.
         TogglePreviewSide,
         // Real: independent visibility of the editor and preview panes, with
@@ -181,9 +180,19 @@ pub fn register_typst_language(cx: &mut App) {
 }
 
 /// Build the binding table from `"keystroke" => Action` pairs.
+/// Build the binding table from bare `keystroke => Action` pairs. The
+/// platform modifier prefix (`cmd` on macOS, `ctrl` elsewhere) is
+/// concatenated at compile time, so the table is written once and cannot
+/// drift between platforms.
 macro_rules! bindings {
     ($($keys:literal => $action:expr),* $(,)?) => {
-        vec![$(KeyBinding::new($keys, $action, None)),*]
+        vec![$({
+            #[cfg(target_os = "macos")]
+            let keystroke = concat!("cmd-", $keys);
+            #[cfg(not(target_os = "macos"))]
+            let keystroke = concat!("ctrl-", $keys);
+            KeyBinding::new(keystroke, $action, None)
+        }),*]
     };
 }
 
@@ -198,78 +207,41 @@ pub fn key_bindings() -> Vec<KeyBinding> {
     // keys the editor binds to other actions (cmd-f search, ctrl-k
     // kill-to-line-end) are scoped to the workspace instead -- see the
     // scoped entries at the end.
-    #[cfg(target_os = "macos")]
     let mut keys = bindings!(
-        "cmd-n" => New,
-        "cmd-shift-n" => NewFromTemplate,
-        "cmd-o" => Open,
-        "cmd-w" => Close,
-        "cmd-s" => Save,
-        "cmd-shift-s" => SaveAs,
-        "cmd-shift-e" => ExportPdf,
-        "cmd-shift-r" => TogglePreviewSide,
-        "cmd-\\" => ToggleSplit,
-        "cmd-shift-y" => ToggleSymbols,
-        "cmd-shift-t" => ToggleTree,
-        "cmd-shift-m" => ToggleDiagnostics,
-        "cmd-alt-r" => RefreshPreview,
+        "n" => New,
+        "shift-n" => NewFromTemplate,
+        "o" => Open,
+        "w" => Close,
+        "s" => Save,
+        "shift-s" => SaveAs,
+        "shift-e" => ExportPdf,
+        "shift-r" => TogglePreviewSide,
+        "\\" => ToggleSplit,
+        "shift-y" => ToggleSymbols,
+        "shift-t" => ToggleTree,
+        "shift-m" => ToggleDiagnostics,
+        "alt-r" => RefreshPreview,
         // `+` is `shift-=`, so zoom-in answers to either spelling.
-        "cmd-=" => ZoomIn,
-        "cmd-shift-=" => ZoomIn,
-        "cmd--" => ZoomOut,
-        "cmd-0" => ZoomReset,
-        "alt-cmd-f" => Replace,
-        "cmd-b" => ToggleBold,
-        "cmd-i" => ToggleItalic,
-        "cmd-u" => ToggleUnderline,
-        "cmd-alt-1" => Heading1,
-        "cmd-alt-2" => Heading2,
-        "cmd-alt-3" => Heading3,
-        "cmd-l" => GotoLine,
-        "cmd-[" => CursorBack,
-        "cmd-]" => CursorForward,
-        "cmd-z" => gpui_base::input::Undo,
-        "cmd-shift-z" => gpui_base::input::Redo,
-        "cmd-x" => gpui_base::input::Cut,
-        "cmd-c" => gpui_base::input::Copy,
-        "cmd-v" => gpui_base::input::Paste,
-        "cmd-a" => gpui_base::input::SelectAll,
-    );
-    #[cfg(not(target_os = "macos"))]
-    let mut keys = bindings!(
-        "ctrl-n" => New,
-        "ctrl-shift-n" => NewFromTemplate,
-        "ctrl-o" => Open,
-        "ctrl-w" => Close,
-        "ctrl-s" => Save,
-        "ctrl-shift-s" => SaveAs,
-        "ctrl-shift-e" => ExportPdf,
-        "ctrl-shift-r" => TogglePreviewSide,
-        "ctrl-\\" => ToggleSplit,
-        "ctrl-shift-y" => ToggleSymbols,
-        "ctrl-shift-t" => ToggleTree,
-        "ctrl-shift-m" => ToggleDiagnostics,
-        "ctrl-alt-r" => RefreshPreview,
-        "ctrl-=" => ZoomIn,
-        "ctrl-shift-=" => ZoomIn,
-        "ctrl--" => ZoomOut,
-        "ctrl-0" => ZoomReset,
-        "ctrl-alt-f" => Replace,
-        "ctrl-b" => ToggleBold,
-        "ctrl-i" => ToggleItalic,
-        "ctrl-u" => ToggleUnderline,
-        "ctrl-alt-1" => Heading1,
-        "ctrl-alt-2" => Heading2,
-        "ctrl-alt-3" => Heading3,
-        "ctrl-l" => GotoLine,
-        "ctrl-[" => CursorBack,
-        "ctrl-]" => CursorForward,
-        "ctrl-z" => gpui_base::input::Undo,
-        "ctrl-shift-z" => gpui_base::input::Redo,
-        "ctrl-x" => gpui_base::input::Cut,
-        "ctrl-c" => gpui_base::input::Copy,
-        "ctrl-v" => gpui_base::input::Paste,
-        "ctrl-a" => gpui_base::input::SelectAll,
+        "=" => ZoomIn,
+        "shift-=" => ZoomIn,
+        "-" => ZoomOut,
+        "0" => ZoomReset,
+        "alt-f" => Replace,
+        "b" => ToggleBold,
+        "i" => ToggleItalic,
+        "u" => ToggleUnderline,
+        "alt-1" => Heading1,
+        "alt-2" => Heading2,
+        "alt-3" => Heading3,
+        "l" => GotoLine,
+        "[" => CursorBack,
+        "]" => CursorForward,
+        "z" => gpui_base::input::Undo,
+        "shift-z" => gpui_base::input::Redo,
+        "x" => gpui_base::input::Cut,
+        "c" => gpui_base::input::Copy,
+        "v" => gpui_base::input::Paste,
+        "a" => gpui_base::input::SelectAll,
     );
     // Scoped to the workspace so the editor's own context bindings keep
     // winning while an input has focus; the workspace context sits on the
@@ -361,7 +333,7 @@ pub fn app_menus(
             name: "文件".into(),
             disabled: false,
             items: {
-                let mut items = vec![
+                let items = vec![
                     MenuItem::action("新建", New),
                     MenuItem::action("新建自模板…", NewFromTemplate),
                     MenuItem::action("打开…", Open),
@@ -379,12 +351,6 @@ pub fn app_menus(
                     MenuItem::action("导出 PDF…", ExportPdf),
                     MenuItem::action("导出 PNG…", ExportPng),
                 ];
-                // The HTML probe is a compile-time constant: upstream typst
-                // cannot target HTML yet, so the always-failing item stays
-                // hidden until `html_export_supported` flips.
-                if crate::export::html_export_supported() {
-                    items.push(MenuItem::action("导出 HTML…", ExportHtml));
-                }
                 items
             },
         },

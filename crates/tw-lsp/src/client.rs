@@ -748,7 +748,7 @@ const METHOD_NOT_FOUND: i64 = -32601;
 /// The standard LSP semantic token types, declared so servers advertise
 /// their semanticTokensProvider (tinymist rejects the handshake when the
 /// declaration is missing). The server's own legend governs the meaning of
-/// token type indexes; see [`crate::types::semantic_token_legend`].
+/// token type indexes; see [`crate::types::semantic_tokens_legend`].
 const SEMANTIC_TOKEN_TYPES: [&str; 23] = [
     "namespace",
     "type",

@@ -191,7 +191,7 @@ impl WorkspaceView {
         }
     }
 
-    pub fn handle_save_as(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn handle_save_as(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if self.modal_open() {
             return;
         }
@@ -200,7 +200,6 @@ impl WorkspaceView {
             let Ok(Ok(Some(path))) = task.await else {
                 return;
             };
-            let _ = window;
             this.update(cx, |this, cx| {
                 this.pending_save_as = Some(path);
                 cx.notify();

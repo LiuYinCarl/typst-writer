@@ -34,7 +34,6 @@ gpui-base = "1.0.0"
 url = "2"
 
 # Text
-ropey = "=2.0.0-beta.1"
 unicode-segmentation = "1"
 
 # Typst toolchain -- all typst-family crates must stay on one exact version

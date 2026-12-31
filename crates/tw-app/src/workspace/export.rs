@@ -197,16 +197,4 @@ impl WorkspaceView {
     ) {
         self.export_png_to_directory(dir, window, cx);
     }
-
-    /// Export the document as a standalone HTML file. HTML export is gated
-    /// upstream (see `export::html_export_supported`), so this currently
-    /// only reports the limitation; the real path lands with engine support.
-    pub fn handle_export_html(&mut self, cx: &mut Context<Self>) {
-        if self.modal_open() {
-            return;
-        }
-        if !export::html_export_supported() {
-            self.show_command_notice("HTML 导出暂未支持", NoticeKind::Error, cx);
-        }
-    }
 }

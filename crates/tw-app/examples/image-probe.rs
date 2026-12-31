@@ -1,7 +1,9 @@
 //! Image probe: display the same engine-rendered page three ways to
 //! isolate preview display issues.
 //!
-//! Run: cargo run -p tw-app --bin image-probe
+//! Built only on request (not part of `cargo build` or release artifacts).
+//!
+//! Run: cargo run -p tw-app --example image-probe
 
 use gpui::{
     App, AppContext, Bounds, Context, ImageSource, ObjectFit, Window, WindowBounds, WindowOptions,
@@ -77,25 +79,10 @@ fn main() {
         let output = engine
             .compile_blocking(Duration::from_secs(30))
             .expect("compile");
-        // Same conversion as tw-app's bridge: RGBA -> BGRA -> Frame.
         let images: Vec<Arc<gpui::RenderImage>> = output
             .pages
             .iter()
-            .map(|page| {
-                let mut bgra = page.rgba.clone();
-                let (pixels, _tail) = bgra.as_chunks_mut::<4>();
-                for px_ in pixels {
-                    px_.swap(0, 2);
-                }
-                let buffer =
-                    image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(
-                        page.width_px,
-                        page.height_px,
-                        bgra,
-                    )
-                    .expect("page buffer size mismatch");
-                Arc::new(gpui::RenderImage::new(vec![image::Frame::new(buffer)]))
-            })
+            .filter_map(|page| tw_app::bridge::page_to_render_image(page).ok())
             .collect();
 
         let bounds = Bounds::centered(None, size(px(800.), px(1100.)), cx);

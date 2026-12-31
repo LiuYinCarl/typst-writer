@@ -208,7 +208,7 @@ fn window_shortcuts_open_and_export_without_panicking(cx: &mut TestAppContext) {
 #[gpui::test]
 fn menu_actions_dispatch_without_panicking(cx: &mut TestAppContext) {
     use tw_app::{
-        AlignCenter, ClearRecentFiles, CodeBlock, ExportHtml, ExportPng, Find, GotoLine, Heading1,
+        AlignCenter, ClearRecentFiles, CodeBlock, ExportPng, Find, GotoLine, Heading1,
         HeadingDemote, HeadingPromote, InlineMath, InsertLink, NewFromTemplate, Replace,
         RevealInFinder, SetThemeDark, SetThemeLight, SetThemeSystem, TextColor, ToggleAutoSave,
         ToggleBold, ToggleLineNumbers, ToggleLivePreview, ToggleSoftWrap,
@@ -224,7 +224,6 @@ fn menu_actions_dispatch_without_panicking(cx: &mut TestAppContext) {
     // the same contract.
     vcx.dispatch_action(NewFromTemplate);
     vcx.dispatch_action(ExportPng);
-    vcx.dispatch_action(ExportHtml);
     vcx.dispatch_action(Find);
     vcx.dispatch_action(Replace);
     vcx.dispatch_action(ToggleBold);
@@ -347,17 +346,21 @@ fn command_errors_use_a_notice_without_changing_compile_status(cx: &mut TestAppC
         tw_app::workspace::CompileStatus::Ok(_)
     ));
 
-    vcx.dispatch_action(tw_app::ExportHtml);
+    // Hiding the last visible pane is rejected; the command error surfaces
+    // as a notice and must not disturb the compile status.
+    vcx.dispatch_action(tw_app::TogglePreviewPane);
+    vcx.run_until_parked();
+    vcx.dispatch_action(tw_app::ToggleEditorPane);
     vcx.run_until_parked();
     let _ = draw(vcx);
     assert_eq!(
         vcx.update(|_, cx| view.read_with(cx, |view, _| view.compile_status_for_testing())),
         compile_before,
-        "an export error must not overwrite compile status"
+        "a command error must not overwrite compile status"
     );
     assert_eq!(
         vcx.update(|_, cx| view.read_with(cx, |view, cx| view.command_notice_for_testing(cx))),
-        Some((true, "HTML 导出暂未支持".to_string()))
+        Some((true, "至少保留一个面板".to_string()))
     );
     assert!(vcx.debug_bounds("command-notice").is_some());
 
