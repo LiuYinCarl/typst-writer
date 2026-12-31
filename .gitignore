@@ -17,3 +17,4 @@ coverage/
 
 # App local state
 *.log
+.zcode/
