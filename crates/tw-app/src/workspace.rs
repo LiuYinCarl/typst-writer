@@ -319,6 +319,84 @@ pub(crate) struct OpenDocument {
 }
 
 impl OpenDocument {
+    /// A fresh document behind tab `id`: per-tab view switches seeded as
+    /// given, a clean save state against `disk_snapshot`, empty pipeline
+    /// artifacts and an outline derived from `text`. The language-server
+    /// entry starts closed; `didOpen` rides with the first sync.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        id: u64,
+        editor: Entity<EditorState>,
+        line_numbers: bool,
+        soft_wrap: bool,
+        file_path: Option<PathBuf>,
+        untitled_ordinal: Option<usize>,
+        lsp_uri: String,
+        disk_snapshot: Option<DiskSnapshot>,
+        text: &str,
+    ) -> Self {
+        Self {
+            id,
+            editor,
+            line_numbers,
+            soft_wrap,
+            file_path,
+            untitled_ordinal,
+            lsp_uri,
+            lsp_open: false,
+            dirty: false,
+            saved_digest: Some(digest(text)),
+            disk_snapshot,
+            external_changed: false,
+            changed_version: tw_lsp::INITIAL_DOCUMENT_VERSION as u64,
+            compiled_version: 0,
+            stats: DocStats::of_str(text),
+            engine_diagnostics: Vec::new(),
+            lsp_diagnostics: Vec::new(),
+            last_output: None,
+            compile_status: CompileStatus::Compiling,
+            pages: Vec::new(),
+            page_sizes: Vec::new(),
+            outline_entries: tw_markup::outline::outline(text),
+            cursor_history: CursorHistory::default(),
+        }
+    }
+
+    /// Reset everything but the tab identity (id, editor entity and per-tab
+    /// view switches) for a document replaced in place: save state and
+    /// pipeline artifacts go back to a fresh document over `text`. The
+    /// editor's value is set by the caller, which owns the window.
+    pub(crate) fn reset_for_replacement(
+        &mut self,
+        text: &str,
+        file_path: Option<PathBuf>,
+        untitled_ordinal: Option<usize>,
+        untitled_uri: Option<String>,
+        disk_snapshot: Option<DiskSnapshot>,
+    ) {
+        self.file_path = file_path;
+        self.disk_snapshot = disk_snapshot;
+        self.external_changed = false;
+        self.untitled_ordinal = untitled_ordinal;
+        if self.file_path.is_none() {
+            self.lsp_uri = untitled_uri.expect("an untitled replacement carries a URI");
+        }
+        self.stats = DocStats::of_str(text);
+        self.saved_digest = Some(digest(text));
+        self.dirty = false;
+        self.engine_diagnostics.clear();
+        self.lsp_diagnostics.clear();
+        self.last_output = None;
+        self.compiled_version = 0;
+        self.pages.clear();
+        self.page_sizes.clear();
+        // A fresh document invalidates both the outline and the places
+        // the cursor history points at.
+        self.outline_entries = tw_markup::outline::outline(text);
+        self.cursor_history = CursorHistory::default();
+        self.compile_status = CompileStatus::Compiling;
+    }
+
     /// The document's current text snapshot.
     fn editor_text(&self, cx: &App) -> String {
         self.editor.read(cx).value().to_string()
@@ -635,31 +713,17 @@ impl WorkspaceView {
         .detach();
 
         let mut this = Self {
-            documents: vec![OpenDocument {
-                id: 1,
+            documents: vec![OpenDocument::new(
+                1,
                 editor,
-                line_numbers: app_settings.line_numbers,
-                soft_wrap: app_settings.soft_wrap,
-                file_path: None,
-                untitled_ordinal: Some(1),
-                lsp_uri: untitled_uri(1),
-                lsp_open: false,
-                dirty: false,
-                saved_digest: Some(digest(DEFAULT_DOC)),
-                disk_snapshot: None,
-                external_changed: false,
-                changed_version: 1,
-                compiled_version: 0,
-                stats: DocStats::of_str(DEFAULT_DOC),
-                engine_diagnostics: Vec::new(),
-                lsp_diagnostics: Vec::new(),
-                last_output: None,
-                compile_status: CompileStatus::Compiling,
-                pages: Vec::new(),
-                page_sizes: Vec::new(),
-                outline_entries: Vec::new(),
-                cursor_history: CursorHistory::default(),
-            }],
+                app_settings.line_numbers,
+                app_settings.soft_wrap,
+                None,
+                Some(1),
+                untitled_uri(1),
+                None,
+                DEFAULT_DOC,
+            )],
             active: 0,
             split_open: false,
             secondary_active: None,

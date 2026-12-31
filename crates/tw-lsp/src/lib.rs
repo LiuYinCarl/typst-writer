@@ -29,8 +29,8 @@ mod transport;
 mod types;
 
 pub use client::{
-    ClientConfig, ClientHandle, LspEvent, LspStderr, ServerCommand, bundled_server_binary_name,
-    bundled_server_path, spawn,
+    ClientConfig, ClientHandle, INITIAL_DOCUMENT_VERSION, LspEvent, LspStderr, ServerCommand,
+    bundled_server_binary_name, bundled_server_path, spawn,
 };
 pub use error::LspError;
 pub use snippet::expand_snippet;

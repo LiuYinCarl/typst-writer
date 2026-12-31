@@ -37,13 +37,7 @@ fn testdata_dir() -> PathBuf {
 fn source_of(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap_or_else(|e| {
         let metadata = std::fs::metadata(path)
-            .map(|meta| {
-                format!(
-                    "{} bytes, modified {:?}",
-                    meta.len(),
-                    meta.modified().ok()
-                )
-            })
+            .map(|meta| format!("{} bytes, modified {:?}", meta.len(), meta.modified().ok()))
             .unwrap_or_else(|meta_error| {
                 format!(
                     "not stat-able ({meta_error}); parent exists: {}, is dir: {}",

@@ -27,34 +27,16 @@ impl WorkspaceView {
             self.untitled_count += 1;
             let ordinal = self.untitled_count;
             let doc = &mut self.documents[ix];
-            doc.file_path = path;
-            doc.disk_snapshot = disk_snapshot;
-            doc.external_changed = false;
-            doc.untitled_ordinal = if doc.file_path.is_none() {
-                Some(ordinal)
-            } else {
-                None
-            };
-            if doc.file_path.is_none() {
-                doc.lsp_uri = untitled_uri(ordinal);
-            }
+            doc.reset_for_replacement(
+                &text,
+                path.clone(),
+                path.is_none().then_some(ordinal),
+                path.is_none().then(|| untitled_uri(ordinal)),
+                disk_snapshot,
+            );
             doc.editor.update(cx, |ed, cx| {
                 ed.set_value(text.clone(), window, cx);
             });
-            doc.stats = DocStats::of_str(&text);
-            doc.saved_digest = Some(digest(&text));
-            doc.dirty = false;
-            doc.engine_diagnostics.clear();
-            doc.lsp_diagnostics.clear();
-            doc.last_output = None;
-            doc.compiled_version = 0;
-            doc.pages.clear();
-            doc.page_sizes.clear();
-            // A fresh document invalidates both the outline and the places
-            // the cursor history points at.
-            doc.outline_entries = tw_markup::outline::outline(&text);
-            doc.cursor_history = CursorHistory::default();
-            doc.compile_status = CompileStatus::Compiling;
         }
         // The follow state belongs to the old document; the viewport returns
         // to the top and the next caret move re-establishes the follow. A
@@ -111,31 +93,17 @@ impl WorkspaceView {
         // Baseline for the external-change notice: the state on disk at the
         // moment the document was opened.
         let disk_snapshot = path.as_deref().and_then(DiskSnapshot::stat);
-        let doc = OpenDocument {
-            id: self.next_document_id,
-            editor: editor.clone(),
-            line_numbers: seed_line_numbers,
-            soft_wrap: seed_soft_wrap,
-            file_path: path,
-            untitled_ordinal: ordinal,
+        let doc = OpenDocument::new(
+            self.next_document_id,
+            editor.clone(),
+            seed_line_numbers,
+            seed_soft_wrap,
+            path,
+            ordinal,
             lsp_uri,
-            lsp_open: false,
-            dirty: false,
-            saved_digest: Some(digest(&text)),
             disk_snapshot,
-            external_changed: false,
-            changed_version: 1,
-            compiled_version: 0,
-            stats: DocStats::of_str(&text),
-            engine_diagnostics: Vec::new(),
-            lsp_diagnostics: Vec::new(),
-            last_output: None,
-            compile_status: CompileStatus::Compiling,
-            pages: Vec::new(),
-            page_sizes: Vec::new(),
-            outline_entries: tw_markup::outline::outline(&text),
-            cursor_history: CursorHistory::default(),
-        };
+            &text,
+        );
         self.documents.push(doc);
         let ix = self.documents.len() - 1;
         self.active = ix;
