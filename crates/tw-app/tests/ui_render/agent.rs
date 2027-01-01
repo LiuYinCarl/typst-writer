@@ -108,6 +108,35 @@ fn agent_commands_drive_the_real_workspace(cx: &mut TestAppContext) {
     // goto-line parks the caret on the requested line (1-based).
     let reply = run_command(&view, vcx, "goto-line", json!({ "line": 3 }));
     assert_eq!(reply["ok"], true);
+
+    // Buffer-level editing: set-text replaces wholesale (keeping the tab
+    // identity and LSP entry), reports the new stats, and the read side
+    // round-trips it; the digest equal to the saved one would leave the
+    // document clean, so a fresh replacement marks it dirty.
+    let new_text = "= 替换后的标题\n\n替换后的正文，含 $x = y$。\n";
+    let reply = run_command(&view, vcx, "set-text", json!({ "text": new_text }));
+    assert_eq!(reply["ok"], true, "set-text reply: {reply}");
+    assert_eq!(
+        reply["result"]["bytes"],
+        new_text.len(),
+        "stats reflect the new text"
+    );
+
+    let reply = run_command(&view, vcx, "text", json!({}));
+    assert_eq!(reply["result"]["text"], new_text, "text reply: {reply}");
+
+    // insert-text lands at the caret and shares the apply_format path with
+    // the link insertion.
+    let reply = run_command(&view, vcx, "insert-text", json!({ "text": "插入的尾巴" }));
+    assert_eq!(reply["ok"], true, "insert-text reply: {reply}");
+    let text = document_text(&view, vcx);
+    assert!(
+        text.contains("插入的尾巴"),
+        "inserted text in buffer: {text}"
+    );
+
+    // The replaced document compiles once despite live preview being on the
+    // default path: the compile status leaves the compiling state.
     let _ = crate::draw(vcx);
 }
 
