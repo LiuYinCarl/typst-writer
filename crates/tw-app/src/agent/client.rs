@@ -20,6 +20,10 @@ pub fn run_client(args: &[String]) -> i32 {
     fn print_line(text: &str) {
         println!("{text}");
     }
+    #[allow(clippy::print_stdout)]
+    fn print_raw(text: &str) {
+        print!("{text}");
+    }
 
     match args.first().map(String::as_str) {
         None | Some("help") => {
@@ -27,17 +31,32 @@ pub fn run_client(args: &[String]) -> i32 {
             0
         }
         Some("compile") => run_headless_compile(&args[1..]),
-        Some(command) => match run_remote(command, &args[1..]) {
-            Ok(reply) => {
-                print_line(&reply.to_string());
-                let ok = reply.get("ok").and_then(Value::as_bool).unwrap_or(false);
-                if ok { 0 } else { 1 }
+        Some(command) => {
+            let raw = command == "text" && args[1..].iter().any(|flag| flag == "--raw");
+            match prepare_args(command, &args[1..])
+                .and_then(|prepared| run_remote(command, &prepared))
+            {
+                Ok(reply) => {
+                    if raw {
+                        // `agent text --raw` prints the buffer verbatim for
+                        // piping; the JSON envelope stays available without
+                        // the flag.
+                        match reply["result"]["text"].as_str() {
+                            Some(text) => print_raw(text),
+                            None => print_line(&reply.to_string()),
+                        }
+                    } else {
+                        print_line(&reply.to_string());
+                    }
+                    let ok = reply.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                    if ok { 0 } else { 1 }
+                }
+                Err(message) => {
+                    print_line(&error_json(&message));
+                    1
+                }
             }
-            Err(message) => {
-                print_line(&error_json(&message));
-                1
-            }
-        },
+        }
     }
 }
 
@@ -102,13 +121,17 @@ fn parse_args(command_args: &[super::ArgDef], raw: &[String]) -> Result<Value, S
         let value = raw
             .get(index + 1)
             .ok_or_else(|| format!("--{flag} 需要一个值"))?;
+        // 能解析成小整数且不含换行按数字（--line/--limit/--timeout），
+        // 否则一律按字符串（--text 等自由文本不受影响）。
+        let numeric = value
+            .parse::<u64>()
+            .ok()
+            .filter(|_| value.len() <= 10 && !value.contains('\n'));
         out.insert(
             flag.to_owned(),
-            value.parse::<u64>().map(Value::from).unwrap_or_else(|_| {
-                // 布尔参数与字符串参数共用一个入口：能解析成数字按数字，
-                // 否则按字符串。
-                Value::String(value.clone())
-            }),
+            numeric
+                .map(Value::from)
+                .unwrap_or_else(|| Value::String(value.clone())),
         );
         index += 2;
     }
@@ -118,6 +141,33 @@ fn parse_args(command_args: &[super::ArgDef], raw: &[String]) -> Result<Value, S
         }
     }
     Ok(Value::Object(out))
+}
+
+/// Client-side preprocessing of the raw flag list. `set-text --file` reads
+/// the file here so large documents never traverse the command line.
+fn prepare_args(command: &str, raw: &[String]) -> Result<Vec<String>, String> {
+    if command != "set-text" {
+        return Ok(raw.to_vec());
+    }
+    let file = raw.iter().position(|flag| flag == "--file");
+    let Some(position) = file else {
+        return Ok(raw.to_vec());
+    };
+    let path = raw.get(position + 1).ok_or("--file 需要一个路径")?.clone();
+    let rest = raw
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != position && *index != position + 1)
+        .map(|(_, value)| value.clone())
+        .collect::<Vec<_>>();
+    if rest.iter().any(|flag| flag == "--text") {
+        return Err("--text 与 --file 二选一".to_owned());
+    }
+    let content =
+        std::fs::read_to_string(&path).map_err(|error| format!("读取 {} 失败：{error}", path))?;
+    let mut prepared = vec!["--text".to_owned(), content];
+    prepared.extend(rest);
+    Ok(prepared)
 }
 
 pub(super) fn run_remote(command: &str, raw: &[String]) -> Result<Value, String> {

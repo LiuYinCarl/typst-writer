@@ -318,6 +318,14 @@ pub(crate) struct OpenDocument {
     pub cursor_history: CursorHistory,
 }
 
+impl WorkspaceView {
+    /// The focused document's current text snapshot (the agent `text`
+    /// command's read side).
+    pub(crate) fn focused_text(&self, cx: &App) -> String {
+        self.focus_doc().editor_text(cx)
+    }
+}
+
 impl OpenDocument {
     /// A fresh document behind tab `id`: per-tab view switches seeded as
     /// given, a clean save state against `disk_snapshot`, empty pipeline

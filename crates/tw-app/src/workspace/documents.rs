@@ -52,6 +52,41 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// Replace the focused document's buffer content wholesale, keeping its
+    /// tab identity, path and language-server entry. The `set_value` fires
+    /// the editor's Change event, which drives stats, the dirty mark (the
+    /// digest decides), the edit version and the language-server push; this
+    /// method adds what a wholesale replacement needs beyond that: cursor
+    /// history invalidation and an unconditional compile (the same
+    /// 「替换必达预览」contract as [`Self::load_document_at`]).
+    pub(crate) fn set_document_text(
+        &mut self,
+        ix: usize,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.document_generation = self.document_generation.wrapping_add(1);
+        let doc = &mut self.documents[ix];
+        doc.editor.update(cx, |ed, cx| {
+            ed.set_value(text.clone(), window, cx);
+        });
+        // The editor's Change event is queued, so stats and the outline are
+        // refreshed here as well -- the event's own recomputation is
+        // idempotent and lands right after.
+        let doc = &mut self.documents[ix];
+        doc.stats = DocStats::of_str(&text);
+        doc.outline_entries = tw_markup::outline::outline(&text);
+        doc.cursor_history = CursorHistory::default();
+        doc.compile_status = CompileStatus::Compiling;
+        // The replacement must reach the preview once even with live
+        // preview off (the Change-driven submit is gated by the switch).
+        self.submit_entry(cx);
+        self.reset_preview_follow();
+        self.focus_editor(window, cx);
+        cx.notify();
+    }
+
     /// [`Self::load_document_at`] for the left group's document. The command
     /// line startup path and tests land here.
     pub fn load_document(

@@ -126,6 +126,18 @@ pub(crate) const COMMANDS: &[CommandDef] = &[
         Some("typst_writer::SaveAs"),
     ),
     def(
+        "set-text",
+        "把焦点文档的缓冲整体替换为新文本（不经磁盘；digest 与已存内容一致时不标脏；触发 LSP 同步与一次编译）",
+        &[arg("text", false, true), arg("file", false, true)],
+        None,
+    ),
+    def(
+        "insert-text",
+        "在焦点文档光标处插入文本（与链接插入同一条 apply_format 通路）",
+        &[arg("text", true, true)],
+        None,
+    ),
+    def(
         "goto-line",
         "把光标跳到指定行（1 起，替代「跳转到行…」输入框）",
         &[arg("line", true, true)],
@@ -161,8 +173,8 @@ pub(crate) const COMMANDS: &[CommandDef] = &[
     ),
     def(
         "export-pdf",
-        "重新编译预览入口并把 PDF 写到指定路径（替代「导出 PDF…」对话框；异步，回复随完成送达）",
-        &[arg("out", true, true)],
+        "重新编译预览入口并把 PDF 写到指定路径（替代「导出 PDF…」对话框；异步，回复随完成送达；--timeout 秒数默认 60）",
+        &[arg("out", true, true), arg("timeout", false, true)],
         Some("typst_writer::ExportPdf"),
     ),
     def(
@@ -190,6 +202,12 @@ pub(crate) const COMMANDS: &[CommandDef] = &[
         Some("typst_writer::Quit"),
     ),
     // ---- read layer: what the human sees, as JSON ----
+    def(
+        "text",
+        "焦点文档的当前缓冲文本（--raw 由客户端原样输出，便于管道）",
+        &[arg("raw", false, false)],
+        None,
+    ),
     def(
         "status",
         "文档列表（标签/脏/路径/统计）、活动与副组指针、视图开关、分屏、编译与 LSP 状态、预览入口固定",
@@ -552,7 +570,13 @@ fn run_parameterized(
 ) -> Value {
     let mutating = !matches!(
         name,
-        "status" | "diagnostics" | "outline" | "recent-files" | "templates" | "symbol-search"
+        "status"
+            | "diagnostics"
+            | "outline"
+            | "recent-files"
+            | "templates"
+            | "symbol-search"
+            | "text"
     );
     if mutating && this.modal_open() {
         return err("对话框打开中；请先由人关闭对话框（或重启实例）再执行修改类命令".to_owned());
@@ -577,6 +601,41 @@ fn run_parameterized(
                 let saved = this.write_active_document_to(path.clone(), cx);
                 cx.notify();
                 ok(json!({ "saved": saved, "path": path }))
+            }
+            Err(error) => err(error),
+        },
+        "set-text" => {
+            let result = (|| {
+                let text = args
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .ok_or("set-text 需要 --text <内容>（或客户端 --file <路径>）")?;
+                Ok(text)
+            })();
+            match result {
+                Ok(text) => {
+                    let ix = this.focus_doc_index();
+                    this.set_document_text(ix, text, window, cx);
+                    let stats = &this.focus_doc().stats;
+                    ok(json!({
+                        "replaced": ix,
+                        "bytes": stats.bytes,
+                        "words": stats.words,
+                        "lines": stats.lines,
+                    }))
+                }
+                Err(error) => err(error),
+            }
+        }
+        "insert-text" => match args_str(args, "text") {
+            Ok(text) => {
+                this.apply_format(
+                    |t, r| tw_markup::insert::insert_literal(t, r, &text),
+                    window,
+                    cx,
+                );
+                ok(json!({ "inserted": "text" }))
             }
             Err(error) => err(error),
         },
@@ -659,6 +718,7 @@ fn run_parameterized(
                 ok(json!({ "quitting": false, "dirty_documents": dirty }))
             }
         }
+        "text" => ok(json!({ "text": this.focused_text(cx) })),
         "status" => ok(status(this)),
         "diagnostics" => ok(diagnostics(this, cx)),
         "outline" => ok(outline(this)),
@@ -801,10 +861,15 @@ fn export_pdf(this: &mut WorkspaceView, cx: &mut Context<WorkspaceView>, args: &
     // Export must reflect the current preview entry even when live preview
     // is paused -- the same contract the dialog path follows.
     this.submit_entry(cx);
+    let timeout = args
+        .get("timeout")
+        .and_then(Value::as_u64)
+        .unwrap_or(60)
+        .min(600);
     let engine = std::sync::Arc::clone(&this.engine);
     let task = cx.background_spawn(async move {
         let pdf = engine
-            .export_pdf(Duration::from_secs(60))
+            .export_pdf(Duration::from_secs(timeout))
             .map_err(|error| error.to_string())?;
         let bytes = pdf.len();
         tw_text::atomic_write(&out, &pdf)

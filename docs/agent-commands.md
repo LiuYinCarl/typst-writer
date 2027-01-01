@@ -13,16 +13,19 @@
 | `open` | --path <值> | 以新标签页打开文档（替代「打开…」对话框） | `typst_writer::Open` |
 | `open-recent` | --path <值> | 以新标签页打开最近列表中的文档（OpenRecent 是参数化动作，无法按名构造） | `typst_writer::OpenRecent` |
 | `save-as` | --path <值> | 把焦点文档写到指定路径（替代「存储为…」对话框） | `typst_writer::SaveAs` |
+| `set-text` | --text <值>（可选） --file <值>（可选） | 把焦点文档的缓冲整体替换为新文本（不经磁盘；digest 与已存内容一致时不标脏；触发 LSP 同步与一次编译） | — |
+| `insert-text` | --text <值> | 在焦点文档光标处插入文本（与链接插入同一条 apply_format 通路） | — |
 | `goto-line` | --line <值> | 把光标跳到指定行（1 起，替代「跳转到行…」输入框） | `typst_writer::GotoLine` |
 | `insert-table` | --rows <值> --cols <值> | 在焦点文档选区插入表格骨架（替代表格对话框） | `typst_writer::InsertTable` |
 | `insert-link` | --url <值> --text <值>（可选） | 在焦点文档选区插入链接（替代链接对话框；空文字时显示地址） | `typst_writer::InsertLink` |
 | `insert-image` | --file <值> --strategy <值>（可选） | 把图片复制到文档旁 assets/ 并插入引用；文档须已保存；同名不同内容时需 --strategy（overwrite 覆盖，rename 编号改名） | `typst_writer::InsertImage` |
 | `text-color` | --named <值>（可选） --hex <值>（可选） --clear | 包裹/清除文字颜色（替代颜色调色板）：--named red / --hex ff5500 / --clear 三选一 | `typst_writer::TextColor` |
-| `export-pdf` | --out <值> | 重新编译预览入口并把 PDF 写到指定路径（替代「导出 PDF…」对话框；异步，回复随完成送达） | `typst_writer::ExportPdf` |
+| `export-pdf` | --out <值> --timeout <值>（可选） | 重新编译预览入口并把 PDF 写到指定路径（替代「导出 PDF…」对话框；异步，回复随完成送达；--timeout 秒数默认 60） | `typst_writer::ExportPdf` |
 | `export-png` | --dir <值> --overwrite | 重新编译预览入口并把每页 PNG 写到目录；目标目录已有同名文件时需 --overwrite | `typst_writer::ExportPng` |
 | `pin-tree-root` | --dir <值> | 把目录树根固定到指定目录（替代目录选择对话框） | `typst_writer::PinTreeRoot` |
 | `new-from-template` | --id <值> | 按模板新建文档（先 `agent templates` 查 id） | `typst_writer::NewFromTemplate` |
 | `quit` | --force | 退出应用；有未保存文档时默认拒绝并列出它们，--force 才真正退出 | `typst_writer::Quit` |
+| `text` | --raw | 焦点文档的当前缓冲文本（--raw 由客户端原样输出，便于管道） | — |
 | `status` | — | 文档列表（标签/脏/路径/统计）、活动与副组指针、视图开关、分屏、编译与 LSP 状态、预览入口固定 | — |
 | `diagnostics` | — | 当前文档生效的诊断（LSP 优先，引擎兜底） | — |
 | `outline` | — | 当前文档的大纲条目（层级/标题/字节偏移） | — |
