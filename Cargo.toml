@@ -55,6 +55,8 @@ futures = "0.3"
 image = "0.25"
 anyhow = "1"
 jiff = "0.2"
+# Moving files to the system trash / recycle bin (the tree's delete command).
+trash = "5.4.2"
 
 # Dev / test
 tempfile = "3"

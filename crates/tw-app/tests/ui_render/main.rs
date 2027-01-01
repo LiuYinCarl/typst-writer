@@ -24,6 +24,7 @@ mod split_fill_probe;
 mod symbols;
 mod tabs;
 mod tree_anchor;
+mod tree_ops;
 mod workspace;
 
 use std::time::{Duration, Instant};

@@ -85,9 +85,11 @@ mod dialogs;
 mod documents;
 mod export;
 mod external_change;
+mod file_ops;
 pub(crate) mod generation;
 pub(crate) mod image_assets;
 pub(crate) use compile_artifacts::{CompileArtifacts, Compiled};
+pub(crate) use file_ops::{TrashFn, TreeNaming};
 pub(crate) use generation::Generation;
 mod lsp;
 mod lsp_link;
@@ -623,6 +625,11 @@ pub struct WorkspaceView {
     /// Path the tree currently highlights (the active document); `None`
     /// after a root change so the next sync re-applies it.
     pub(crate) tree_highlight: Option<PathBuf>,
+    /// The tree row whose name is being typed inline, while one is.
+    pub(crate) tree_naming: Option<TreeNaming>,
+    /// How the tree's delete command removes a path; the system trash,
+    /// swapped for a plain removal in tests.
+    pub(crate) trash_delete: TrashFn,
     /// Whether the outline sidebar shows over the editor pane.
     pub(crate) outline_open: bool,
     /// Window title last handed to the platform, to avoid resetting it.
@@ -790,6 +797,8 @@ impl WorkspaceView {
             tree_state,
             tree_model: crate::tree_panel::TreeModel::default(),
             tree_highlight: None,
+            tree_naming: None,
+            trash_delete: file_ops::move_to_trash,
             outline_open: false,
             window_title: String::new(),
             pinned_entry: None,
@@ -1354,6 +1363,31 @@ impl WorkspaceView {
     #[doc(hidden)]
     pub fn pinned_tree_root_for_testing(&self) -> Option<PathBuf> {
         self.pinned_tree_root.clone()
+    }
+
+    /// Swap the system trash for `remove` in tests, so deleting from the
+    /// tree never fills the developer's trash.
+    #[doc(hidden)]
+    pub fn set_trash_for_testing(&mut self, remove: TrashFn) {
+        self.trash_delete = remove;
+    }
+
+    /// Why the tree's name box last refused a name, exposed for UI
+    /// verification of the file operations.
+    #[doc(hidden)]
+    pub fn tree_naming_error_for_testing(&self) -> Option<String> {
+        self.tree_naming
+            .as_ref()
+            .and_then(|naming| naming.error.clone())
+    }
+
+    /// The text in the tree's name box, exposed for UI verification of
+    /// the file operations.
+    #[doc(hidden)]
+    pub fn tree_naming_value_for_testing(&self, cx: &App) -> Option<String> {
+        self.tree_naming
+            .as_ref()
+            .map(|naming| naming.input.read(cx).value().to_string())
     }
 
     /// Path of the document on screen, exposed for UI verification of the
@@ -2177,9 +2211,15 @@ impl WorkspaceView {
     /// Reveal the current document in the platform file manager. Untitled
     /// documents have no file to reveal and do nothing.
     fn reveal_current_document(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = self.active_doc().file_path.as_deref() else {
-            return;
-        };
+        if let Some(path) = self.active_doc().file_path.clone() {
+            self.reveal_path(&path, cx);
+        }
+    }
+
+    /// The tree context menu's「在文件管理器中显示」, and the core of the
+    /// document command above: show `path` selected in the platform file
+    /// manager.
+    pub(crate) fn reveal_path(&mut self, path: &Path, cx: &mut Context<Self>) {
         #[cfg(target_os = "macos")]
         let mut command = {
             let mut command = std::process::Command::new("open");
@@ -2195,7 +2235,14 @@ impl WorkspaceView {
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let mut command = {
             let mut command = std::process::Command::new("xdg-open");
-            command.arg(path.parent().unwrap_or(path));
+            // No selection on this platform: a folder opens itself, a file
+            // opens the folder it is in.
+            let target = if path.is_dir() {
+                path
+            } else {
+                path.parent().unwrap_or(path)
+            };
+            command.arg(target);
             command
         };
         if let Err(error) = command.spawn() {
