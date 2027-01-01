@@ -1,4 +1,4 @@
-issue: 未创建（本机 gh 未登录，待 `gh auth login` 后按 issue-body.md 立案）
+issue: #91（https://github.com/LiuYinCarl/typst-writer/issues/91）
 
 # [bug] 界面：Windows 标题栏工具栏按钮落在拖动命中区，点击变成拖窗口且无响应
 
