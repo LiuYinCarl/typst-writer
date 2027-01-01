@@ -235,6 +235,9 @@ impl WorkspaceView {
                 this.open_template_picker(window, cx);
             }))
             .on_action(
+                cx.listener(|this, _: &FontFamily, window, cx| this.open_font_picker(window, cx)),
+            )
+            .on_action(
                 cx.listener(|this, _: &TextColor, window, cx| this.open_color_palette(window, cx)),
             )
             .on_action(cx.listener(|this, _: &ToggleBold, window, cx| {

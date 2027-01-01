@@ -10,6 +10,7 @@
 mod agent;
 mod completions;
 mod files;
+mod font_picker;
 mod formatting;
 mod lsp;
 mod markdown;

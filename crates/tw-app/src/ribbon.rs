@@ -23,8 +23,8 @@ use crate::assets::Lucide;
 use crate::workspace::WorkspaceView;
 use crate::{
     AlignCenter, AlignLeft, AlignRight, BlockMath, Blockquote, BulletList, ClearFormatting,
-    CodeBlock, Heading1, Heading2, InlineMath, InsertImage, InsertLink, InsertOutline, InsertTable,
-    OrderedList, TextColor, ToggleBold, ToggleItalic, ToggleStrike, ToggleUnderline,
+    CodeBlock, FontFamily, Heading1, Heading2, InlineMath, InsertImage, InsertLink, InsertOutline,
+    InsertTable, OrderedList, TextColor, ToggleBold, ToggleItalic, ToggleStrike, ToggleUnderline,
 };
 
 /// Quick-insert symbols of the formula group as `(name, codex path,
@@ -98,7 +98,19 @@ impl WorkspaceView {
             .child(act("heading-1", Lucide::Heading1, "标题 1", &Heading1))
             .child(act("heading-2", Lucide::Heading2, "标题 2", &Heading2))
             .child(separator())
-            // Character styles.
+            // Font family picker and character styles.
+            .child(
+                Button::new(format!("{prefix}-font"))
+                    .ghost()
+                    .small()
+                    .debug_selector(move || format!("{prefix}-font"))
+                    .icon(Lucide::CaseSensitive)
+                    .label("字体")
+                    .tooltip("选择字体…")
+                    .on_click(move |_, window, cx| {
+                        window.dispatch_action(Box::new(FontFamily), cx);
+                    }),
+            )
             .child(act("bold", Lucide::Bold, "粗体", &ToggleBold))
             .child(act("italic", Lucide::Italic, "斜体", &ToggleItalic))
             .child(act(

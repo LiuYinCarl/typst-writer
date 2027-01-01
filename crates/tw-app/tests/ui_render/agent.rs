@@ -385,6 +385,84 @@ fn agent_reports_markdown_kind_and_refuses_headless_md_compile(cx: &mut TestAppC
     assert!(!dir.path().join("out.pdf").exists());
 }
 
+/// Font commands: `fonts` lists the compiler's available families and
+/// `font-family` applies one through the same downstream method as the
+/// picker. The agent path is also the regression cover for the two edit
+/// shapes: a selection is wrapped, no selection sets the document rule.
+#[gpui::test]
+fn agent_font_commands_list_and_apply_fonts(cx: &mut TestAppContext) {
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    let _ = crate::draw(vcx);
+
+    let reply = run_command(&view, vcx, "fonts", json!({}));
+    assert_eq!(reply["ok"], true, "fonts reply: {reply}");
+    let families: Vec<String> = reply["result"]["fonts"]
+        .as_array()
+        .expect("fonts array")
+        .iter()
+        .map(|value| value.as_str().expect("font name").to_owned())
+        .collect();
+    assert!(
+        families
+            .iter()
+            .any(|family| family.eq_ignore_ascii_case("Libertinus Serif")),
+        "embedded fonts are listed: {families:?}"
+    );
+    assert!(families.len() >= 2, "several families are available");
+    let first = families[0].clone();
+    let second = families[1].clone();
+    assert_ne!(first, second);
+
+    let reply = run_command(&view, vcx, "set-text", json!({ "text": "hello world" }));
+    assert_eq!(reply["ok"], true, "set-text reply: {reply}");
+    vcx.run_until_parked();
+    vcx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.editor_entity().update(cx, |editor, cx| {
+                editor.set_selections(vec![(0..5, false)], cx);
+            });
+        });
+    });
+
+    let reply = run_command(&view, vcx, "font-family", json!({ "name": first }));
+    assert_eq!(reply["ok"], true, "font-family reply: {reply}");
+    let text = document_text(&view, vcx);
+    assert_eq!(text, format!("#text(font: \"{first}\")[hello] world"));
+
+    // Applying another family to the same selection replaces the family in
+    // place instead of nesting a second wrap.
+    let reply = run_command(&view, vcx, "font-family", json!({ "name": second }));
+    assert_eq!(reply["ok"], true, "second font-family reply: {reply}");
+    let text = document_text(&view, vcx);
+    assert_eq!(text, format!("#text(font: \"{second}\")[hello] world"));
+    assert_eq!(text.matches("#text(font:").count(), 1);
+
+    // With a collapsed caret the command writes the document font rule.
+    vcx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.editor_entity().update(cx, |editor, cx| {
+                let end = editor.value().len();
+                editor.set_selections(vec![(end..end, false)], cx);
+            });
+        });
+    });
+    let reply = run_command(&view, vcx, "font-family", json!({ "name": first }));
+    assert_eq!(reply["ok"], true, "document font reply: {reply}");
+    let text = document_text(&view, vcx);
+    assert!(
+        text.starts_with(&format!("#set text(font: \"{first}\")\n")),
+        "document font rule inserted at the top: {text}"
+    );
+
+    let reply = run_command(&view, vcx, "font-family", json!({ "name": "no-such-font" }));
+    assert_eq!(reply["ok"], false, "unknown font is refused: {reply}");
+    assert!(
+        reply["error"].as_str().unwrap_or("").contains("fonts"),
+        "error points at the read command: {reply}"
+    );
+}
+
 /// The transport: endpoint file + loopback framing + token, with a stub
 /// consumer answering instead of the UI pump. `run_remote` (the real
 /// client path) must round-trip through it.

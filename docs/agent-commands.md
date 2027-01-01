@@ -20,6 +20,7 @@
 | `insert-link` | --url <值> --text <值>（可选） | 在焦点文档选区插入链接（替代链接对话框；空文字时显示地址） | `typst_writer::InsertLink` |
 | `insert-image` | --file <值> --strategy <值>（可选） | 把图片复制到文档旁 assets/ 并插入引用；文档须已保存；同名不同内容时需 --strategy（overwrite 覆盖，rename 编号改名） | `typst_writer::InsertImage` |
 | `text-color` | --named <值>（可选） --hex <值>（可选） --clear | 包裹/清除文字颜色（替代颜色调色板）：--named red / --hex ff5500 / --clear 三选一 | `typst_writer::TextColor` |
+| `font-family` | --name <值> | 设置字体（替代字体选择对话框）：有选区时用 #text(font: ...) 包裹选区，无选区时写入/更新文档的 #set text(font: ...)；--name 取自 `fonts` 命令 | `typst_writer::FontFamily` |
 | `export-pdf` | --out <值> --timeout <值>（可选） | 重新编译预览入口并把 PDF 写到指定路径（替代「导出 PDF…」对话框；异步，回复随完成送达；--timeout 秒数默认 60） | `typst_writer::ExportPdf` |
 | `export-png` | --dir <值> --overwrite | 重新编译预览入口并把每页 PNG 写到目录；目标目录已有同名文件时需 --overwrite | `typst_writer::ExportPng` |
 | `pin-tree-root` | --dir <值> | 打开指定目录：目录树以它为根并记住它，下次启动恢复（替代「打开目录…」的目录选择对话框） | `typst_writer::PinTreeRoot` |
@@ -35,6 +36,7 @@
 | `outline` | — | 当前文档的大纲条目（层级/标题/字节偏移） | — |
 | `recent-files` | — | 「打开最近」列表 | — |
 | `templates` | — | 内置模板的 id 与名称 | — |
+| `fonts` | — | 当前可用的字体家族（嵌入字体 + 本机系统与用户字体） | — |
 | `symbol-search` | --query <值> --limit <值>（可选） | 符号目录模糊搜索（与符号面板同一打分） | — |
 
 ## 通用动作命令

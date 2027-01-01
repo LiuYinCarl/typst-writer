@@ -172,6 +172,12 @@ pub(crate) const COMMANDS: &[CommandDef] = &[
         Some("typst_writer::TextColor"),
     ),
     def(
+        "font-family",
+        "设置字体（替代字体选择对话框）：有选区时用 #text(font: ...) 包裹选区，无选区时写入/更新文档的 #set text(font: ...)；--name 取自 `fonts` 命令",
+        &[arg("name", true, true)],
+        Some("typst_writer::FontFamily"),
+    ),
+    def(
         "export-pdf",
         "重新编译预览入口并把 PDF 写到指定路径（替代「导出 PDF…」对话框；异步，回复随完成送达；--timeout 秒数默认 60）",
         &[arg("out", true, true), arg("timeout", false, true)],
@@ -252,6 +258,12 @@ pub(crate) const COMMANDS: &[CommandDef] = &[
     ),
     def("recent-files", "「打开最近」列表", &[], None),
     def("templates", "内置模板的 id 与名称", &[], None),
+    def(
+        "fonts",
+        "当前可用的字体家族（嵌入字体 + 本机系统与用户字体）",
+        &[],
+        None,
+    ),
     def(
         "symbol-search",
         "符号目录模糊搜索（与符号面板同一打分）",
@@ -599,6 +611,7 @@ fn run_parameterized(
             | "outline"
             | "recent-files"
             | "templates"
+            | "fonts"
             | "symbol-search"
             | "text"
     );
@@ -709,6 +722,7 @@ fn run_parameterized(
         }
         "insert-image" => insert_image(this, window, cx, args),
         "text-color" => text_color(this, window, cx, args),
+        "font-family" => font_family(this, window, cx, args),
         "export-png" => export_png(this, cx, args),
         "pin-tree-root" => match args_path(args, "dir") {
             Ok(dir) => {
@@ -798,6 +812,9 @@ fn run_parameterized(
                 .iter()
                 .map(|meta| json!({ "id": meta.id, "name": meta.name, "description": meta.description }))
                 .collect::<Vec<_>>(),
+        })),
+        "fonts" => ok(json!({
+            "fonts": this.engine.font_families(),
         })),
         "symbol-search" => {
             let result = (|| {
@@ -917,6 +934,30 @@ fn text_color(
         );
     }
     ok(json!({ "applied": "text-color" }))
+}
+
+fn font_family(
+    this: &mut WorkspaceView,
+    window: &mut Window,
+    cx: &mut Context<WorkspaceView>,
+    args: &Value,
+) -> Value {
+    let name = match args_str(args, "name") {
+        Ok(name) => name,
+        Err(error) => return err(error),
+    };
+    let families = this.engine.font_families();
+    let Some(family) = families
+        .iter()
+        .find(|family| family.eq_ignore_ascii_case(name.trim()))
+        .cloned()
+    else {
+        return err(format!(
+            "没有名为 `{name}` 的字体；用 `fonts` 查看当前可用字体"
+        ));
+    };
+    this.apply_font_family(&family, window, cx);
+    ok(json!({ "font": family }))
 }
 
 /// export-pdf is async: the compile lands on the engine thread and the

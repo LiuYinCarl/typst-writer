@@ -283,6 +283,317 @@ fn unwrap_color(text: &str, range: Range<usize>) -> (String, Range<usize>) {
     (out, opener_start..(range.end - opener_len))
 }
 
+/// Quoted Typst string literal for a font family name.
+fn quoted_font(family: &str) -> String {
+    format!("\"{}\"", crate::insert::escape_typst_string(family.trim()))
+}
+
+/// The font value inside a single-argument `#text(font: ...)[` opener that
+/// ends exactly at the selection.
+struct TextFontOpener {
+    value_start: usize,
+    value_end: usize,
+}
+
+/// Recognize a `#text(font: value)[` opener ending exactly at `start` and
+/// return the byte span of its font value. Only `font` as the sole argument
+/// is recognized, matching the wrap this module generates.
+fn match_text_font_opener(text: &str, start: usize) -> Option<TextFontOpener> {
+    let bytes = text.as_bytes();
+    if start < 2 || bytes[start - 1] != b'[' || bytes[start - 2] != b')' {
+        return None;
+    }
+    let mut depth = 0u32;
+    let mut open = None;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut i = start - 2;
+    loop {
+        let b = bytes[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+        } else {
+            match b {
+                b'"' => in_string = true,
+                b')' => depth += 1,
+                b'(' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        open = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if i == 0 {
+            break;
+        }
+        i -= 1;
+    }
+    let open = open?;
+    if open < 5 || !text.is_char_boundary(open - 5) || &text[open - 5..open] != "#text" {
+        return None;
+    }
+    let args = &text[open + 1..start - 2];
+    let colon = args.find(':')?;
+    if args[..colon].trim() != "font" {
+        return None;
+    }
+    let mut nested = 0i32;
+    let mut in_string = false;
+    let mut escaped = false;
+    for b in args.bytes() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'(' | b'[' | b'{' => nested += 1,
+            b')' | b']' | b'}' => nested -= 1,
+            b',' if nested == 0 => return None,
+            _ => {}
+        }
+    }
+    let value = &args[colon + 1..];
+    if value.trim().is_empty() {
+        return None;
+    }
+    let leading = value.len() - value.trim_start().len();
+    let trailing = value.len() - value.trim_end().len();
+    Some(TextFontOpener {
+        value_start: open + 1 + colon + 1 + leading,
+        value_end: start - 2 - trailing,
+    })
+}
+
+/// Wrap the selection in a `#text(font: "...")[...]` wrap.
+///
+/// A selection already sitting directly inside a simple `#text(font:
+/// "Old")[...]` wrap has its font value replaced instead of nesting. An
+/// empty selection inserts an empty wrap and the range stays inside it.
+fn wrap_font(text: &str, range: Range<usize>, family: &str) -> (String, Range<usize>) {
+    if !is_valid_range(text, range.clone()) {
+        return (text.to_string(), range);
+    }
+    let quoted = quoted_font(family);
+    if let Some(opener) = match_text_font_opener(text, range.start)
+        && text.as_bytes().get(range.end) == Some(&b']')
+    {
+        let mut out = String::with_capacity(text.len() + quoted.len());
+        out.push_str(&text[..opener.value_start]);
+        out.push_str(&quoted);
+        out.push_str(&text[opener.value_end..]);
+        let delta = quoted.len() as isize - (opener.value_end - opener.value_start) as isize;
+        let start = (range.start as isize + delta) as usize;
+        let end = (range.end as isize + delta) as usize;
+        return (out, start..end);
+    }
+    let prefix = format!("#text(font: {quoted})[");
+    let mut out = String::with_capacity(text.len() + prefix.len() + 1);
+    out.push_str(&text[..range.start]);
+    out.push_str(&prefix);
+    out.push_str(&text[range.start..range.end]);
+    out.push(']');
+    out.push_str(&text[range.end..]);
+    let inner_start = range.start + prefix.len();
+    let inner_end = range.end + prefix.len();
+    (out, inner_start..inner_end)
+}
+
+/// Find the closing parenthesis matching the `(` at `open`, skipping nested
+/// parentheses and double-quoted strings.
+fn matching_paren(text: &str, open: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (i, &b) in bytes.iter().enumerate().skip(open) {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The byte span of the value of a `key: value` argument, when `key` is
+/// `font` and the value is non-empty.
+fn font_value_span(text: &str, range: Range<usize>) -> Option<(usize, usize)> {
+    let segment = &text[range.clone()];
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut colon = None;
+    for (i, b) in segment.bytes().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b':' if depth == 0 => {
+                colon = Some(i);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let colon = colon?;
+    if segment[..colon].trim() != "font" {
+        return None;
+    }
+    let value = &segment[colon + 1..];
+    if value.trim().is_empty() {
+        return None;
+    }
+    let leading = value.len() - value.trim_start().len();
+    let trailing = value.len() - value.trim_end().len();
+    Some((range.start + colon + 1 + leading, range.end - trailing))
+}
+
+/// Find the `font:` value span of a top-level `#set text(...)` rule. Lines
+/// inside fenced code blocks are ignored.
+fn find_set_text_font(text: &str) -> Option<(usize, usize)> {
+    let mut offset = 0usize;
+    let mut in_fence = false;
+    for line in text.split_inclusive('\n') {
+        let line_start = offset;
+        offset += line.len();
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || !trimmed.starts_with("#set text(") {
+            continue;
+        }
+        let leading = line.len() - trimmed.len();
+        let open = line_start + leading + "#set text".len();
+        let close = matching_paren(text, open)?;
+        let mut arg_start = open + 1;
+        let mut depth = 0i32;
+        let mut in_string = false;
+        let mut escaped = false;
+        let bytes = text.as_bytes();
+        let mut i = arg_start;
+        while i <= close {
+            let b = if i == close { b',' } else { bytes[i] };
+            if i < close && in_string {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_string = false;
+                }
+                i += 1;
+                continue;
+            }
+            match b {
+                b'"' => in_string = true,
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth -= 1,
+                b',' if depth == 0 => {
+                    if let Some(span) = font_value_span(text, arg_start..i) {
+                        return Some(span);
+                    }
+                    arg_start = i + 1;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Clamp a caret to a valid UTF-8 boundary inside `text`.
+fn clamp_caret(text: &str, caret: usize) -> usize {
+    let mut caret = caret.min(text.len());
+    while caret > 0 && !text.is_char_boundary(caret) {
+        caret -= 1;
+    }
+    caret
+}
+
+/// Set the document font through a top-level `#set text(font: "...")` rule.
+///
+/// The first top-level `#set text(...)` rule carrying a `font:` argument has
+/// its value replaced in place; other arguments are preserved. When the
+/// document has no such rule, one is inserted at the very top, followed by
+/// a newline. `caret` is the collapsed cursor to keep after the edit (shifted
+/// by the changed span).
+///
+/// The whole-document engine behind [`set_document_font_plan`]; the workspace
+/// only consumes plans.
+///
+/// # Panics
+///
+/// Never: an invalid `caret` is clamped onto a character boundary.
+fn set_document_font(text: &str, caret: usize, family: &str) -> (String, usize) {
+    let caret = clamp_caret(text, caret);
+    let quoted = quoted_font(family);
+    if let Some((value_start, value_end)) = find_set_text_font(text) {
+        let mut out = String::with_capacity(text.len() + quoted.len());
+        out.push_str(&text[..value_start]);
+        out.push_str(&quoted);
+        out.push_str(&text[value_end..]);
+        let delta = quoted.len() as isize - (value_end - value_start) as isize;
+        let new_caret = if caret <= value_start {
+            caret
+        } else if caret >= value_end {
+            (caret as isize + delta) as usize
+        } else {
+            value_start + quoted.len()
+        };
+        return (out, new_caret);
+    }
+    let rule = format!("#set text(font: {quoted})\n");
+    let mut out = String::with_capacity(text.len() + rule.len());
+    out.push_str(&rule);
+    out.push_str(text);
+    (out, caret + rule.len())
+}
+
 /// Byte delimiter behind a markup style (`*` for bold, `_` for italic).
 fn delimiter_of(style: CharStyle) -> Option<u8> {
     match style {
@@ -869,6 +1180,23 @@ pub fn wrap_color_plan(text: &str, range: Range<usize>, color: ColorValue<'_>) -
 pub fn unwrap_color_plan(text: &str, range: Range<usize>) -> EditPlan {
     let (new_text, new_selection) = unwrap_color(text, range);
     plan_from_result(text, &new_text, new_selection)
+}
+
+/// Wrap the selection in a `#text(font: "...")[...]` font wrap as an
+/// [`EditPlan`]. A selection already directly inside a simple font wrap has
+/// its family replaced instead of nesting another wrap.
+pub fn wrap_font_plan(text: &str, range: Range<usize>, family: &str) -> EditPlan {
+    let (new_text, new_selection) = wrap_font(text, range, family);
+    plan_from_result(text, &new_text, new_selection)
+}
+
+/// Set the document font through a top-level `#set text(font: "...")` rule
+/// as an [`EditPlan`]. The first rule carrying a `font:` argument is updated
+/// in place; otherwise one is inserted at the top. The collapsed caret passed
+/// in stays after the edit, shifted by the changed span.
+pub fn set_document_font_plan(text: &str, caret: usize, family: &str) -> EditPlan {
+    let (new_text, new_caret) = set_document_font(text, caret, family);
+    plan_from_result(text, &new_text, new_caret..new_caret)
 }
 
 #[cfg(test)]
@@ -1614,5 +1942,80 @@ mod tests {
         assert_eq!(plan.replaced, 2..2);
         assert_eq!(plan.replacement, "");
         assert_eq!(plan.selection, 2..7);
+    }
+
+    #[test]
+    fn font_wrap_wraps_selection_and_escapes_the_family() {
+        let (out, selection) = wrap_font("hello world", 0..5, "SimSun");
+        assert_eq!(out, "#text(font: \"SimSun\")[hello] world");
+        assert_eq!(&out[selection.clone()], "hello");
+        assert_eq!(selection.start, "#text(font: \"SimSun\")[".len());
+
+        let (escaped, _) = wrap_font("x", 0..1, "A \"B\"");
+        assert_eq!(escaped, "#text(font: \"A \\\"B\\\"\")[x]");
+    }
+
+    #[test]
+    fn font_wrap_replaces_an_existing_font_wrap_in_place() {
+        let text = "#text(font: \"Old\")[hello]";
+        let inner = text.find("hello").unwrap()..text.find("hello").unwrap() + 5;
+        let (out, selection) = wrap_font(text, inner, "Long Font Name");
+        assert_eq!(out, "#text(font: \"Long Font Name\")[hello]");
+        assert_eq!(&out[selection], "hello");
+        // A non-font wrap (or one with extra arguments) is left nested.
+        let extra = "#text(size: 12pt)[x]";
+        let (nested, _) = wrap_font(extra, 18..19, "Serif");
+        assert_eq!(nested, "#text(size: 12pt)[#text(font: \"Serif\")[x]]");
+    }
+
+    #[test]
+    fn font_wrap_empty_selection_inserts_empty_wrap() {
+        let (out, selection) = wrap_font("ab", 1..1, "Serif");
+        assert_eq!(out, "a#text(font: \"Serif\")[]b");
+        assert_eq!(selection.start, selection.end);
+        assert!(out[..selection.start].ends_with(")["));
+        assert!(out[selection.start..].starts_with("]"));
+    }
+
+    #[test]
+    fn set_document_font_inserts_a_leading_rule_and_keeps_the_caret() {
+        let text = "#set page(width: 1pt)\nHello";
+        let (out, caret) = set_document_font(text, 5, "SimSun");
+        let rule = "#set text(font: \"SimSun\")\n";
+        assert_eq!(out, format!("{rule}{text}"));
+        assert_eq!(caret, 5 + rule.len());
+
+        let plan = set_document_font_plan("", 0, "SimSun");
+        assert_eq!(plan.replaced, 0..0);
+        assert_eq!(plan.replacement, rule);
+        assert_eq!(plan.selection, rule.len()..rule.len());
+    }
+
+    #[test]
+    fn set_document_font_updates_existing_rule_and_preserves_other_args() {
+        let text = "#set text(font: \"Old\", size: 11pt)\n正文";
+        let (out, caret) = set_document_font(text, text.len(), "New");
+        assert_eq!(out, "#set text(font: \"New\", size: 11pt)\n正文");
+        assert_eq!(caret, out.len());
+
+        let text = "#set text(size: 12pt, font: \"Old\")\nbody";
+        let (out, _) = set_document_font(text, 0, "宋体");
+        assert_eq!(out, "#set text(size: 12pt, font: \"宋体\")\nbody");
+
+        // A code fence is prose, not a document rule: the rule is inserted
+        // at the top and the fenced example stays untouched.
+        let fenced = "```rust\n#set text(font: \"Old\")\n```\n= 标题\n";
+        let (out, _) = set_document_font(fenced, 0, "New");
+        assert!(out.starts_with("#set text(font: \"New\")\n```rust"));
+        assert!(out.contains("```rust\n#set text(font: \"Old\")\n```"));
+    }
+
+    #[test]
+    fn set_document_font_clamps_invalid_caret_to_char_boundary() {
+        let text = "你好";
+        let (out, caret) = set_document_font(text, 1, "New");
+        assert!(out.starts_with("#set text(font: \"New\")\n"));
+        assert!(out.is_char_boundary(caret - "#set text(font: \"New\")\n".len()));
+        assert!(set_document_font_plan("abc", 99, "X").selection.start <= "abc".len() + 30);
     }
 }

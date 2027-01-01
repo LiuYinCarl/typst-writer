@@ -1,9 +1,9 @@
 //! Overlay dialogs glued to the workspace: the goto-line jump and its
 //! dialog, the insert-link and insert-table dialogs, and the openers of
-//! the「新建自模板」picker and the「文字颜色」palette. The overlay
-//! constructors themselves live in `pickers.rs`.
+//! the「新建自模板」picker, the「字体」picker and the「文字颜色」palette.
+//! The overlay constructors themselves live in `pickers.rs`.
 
-use super::pickers::{build_color_palette, build_template_picker};
+use super::pickers::{build_color_palette, build_font_picker, build_template_picker};
 use super::*;
 
 impl WorkspaceView {
@@ -234,5 +234,61 @@ impl WorkspaceView {
             .clone();
         window.focus(&handle, cx);
         cx.notify();
+    }
+
+    /// Open the「字体」picker over the workspace, listing every font family
+    /// the engine can resolve. Choosing one applies it as an edit and closes
+    /// the picker; cancelling closes without touching the document.
+    pub(crate) fn open_font_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
+        let fonts = self.engine.font_families();
+        if fonts.is_empty() {
+            self.show_command_notice("没有可用字体", NoticeKind::Error, cx);
+            return;
+        }
+        let workspace = cx.entity().downgrade();
+        self.font_picker = Some(build_font_picker(workspace, fonts, window, cx));
+        cx.notify();
+    }
+
+    /// Apply `family` to the focused document: a non-empty selection is
+    /// wrapped as `#text(font: "...")[...]` (an existing simple font wrap
+    /// has its family replaced); with no selection the document font rule
+    /// `#set text(font: "...")` is inserted at the top or updated in place.
+    pub(crate) fn apply_font_family(
+        &mut self,
+        family: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let family = family.trim().to_string();
+        if family.is_empty() {
+            return;
+        }
+        let Some(range) = self
+            .focus_doc()
+            .editor
+            .read(cx)
+            .selections()
+            .first()
+            .map(|(range, _)| range.clone())
+        else {
+            return;
+        };
+        if range.start < range.end {
+            self.apply_format(
+                |text, range| tw_markup::format::wrap_font_plan(text, range, &family),
+                window,
+                cx,
+            );
+        } else {
+            self.apply_format(
+                |text, range| tw_markup::format::set_document_font_plan(text, range.start, &family),
+                window,
+                cx,
+            );
+        }
     }
 }
