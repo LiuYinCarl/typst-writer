@@ -2,7 +2,7 @@
 # smoke.sh），这里只做薄封装，避免两份逻辑漂移。约定详见 AGENTS.md。
 
 .PHONY: help build release run check fmt fmt-check clippy test coverage gate \
-        deps-dup deps-deny deps-update smoke clean
+        deps-dup deps-deny deps-update smoke clean bench perf-full
 
 help: ## 列出全部指令
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | \
@@ -35,8 +35,11 @@ test: ## 全部测试
 coverage: ## 覆盖率门禁（library crates 阈值 85，详见 scripts/coverage.sh）
 	scripts/coverage.sh
 
-bench: ## 性能基准：编辑路径组件 + 引擎编译落地（详见 scripts/bench.sh）
-	scripts/bench.sh
+bench: ## 性能测试套件（release，预算门禁；ARGS 可传 --full / --json / --baseline）
+	scripts/bench.sh $(ARGS)
+
+perf-full: ## 性能测试套件全量（含 1MB 大文档压力场景）
+	scripts/bench.sh --full
 
 agent-docs: ## 重新生成 docs/agent-commands.md（agent 命令快照的基准）
 	TW_AGENT_DOCS_WRITE=1 cargo test -p tw-app --test ui_render agent_docs
