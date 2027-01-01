@@ -69,6 +69,74 @@ fn toolbar_buttons_toggle_their_panes_round_trip(cx: &mut TestAppContext) {
     assert!(vcx.debug_bounds("preview-pane").is_some());
 }
 
+/// Windows turns the title bar's `WindowControlArea::Drag` stretch into a
+/// caption hit-test region: everything inside it starts a window move
+/// instead of receiving clicks. The toolbar buttons and the caption
+/// buttons must therefore sit outside that stretch, not inside it.
+#[gpui::test]
+fn title_bar_toolbar_sits_outside_the_window_drag_region(cx: &mut TestAppContext) {
+    let (_view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    let _ = draw(vcx);
+
+    let drag = vcx
+        .debug_bounds("title-bar-drag")
+        .expect("title bar drag region");
+    let toolbar = vcx
+        .debug_bounds("title-toolbar")
+        .expect("title bar toolbar");
+    assert!(
+        drag.right() <= toolbar.left() + px(0.5),
+        "the drag region must stop before the toolbar: drag {drag:?}, toolbar {toolbar:?}"
+    );
+    for selector in [
+        "btn-side",
+        "btn-symbols",
+        "btn-editor-toggle",
+        "btn-preview-toggle",
+        "btn-tree",
+        "btn-math",
+        "btn-diag",
+        "btn-pdf",
+    ] {
+        let button = vcx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} is on screen"));
+        assert!(
+            button.left() >= drag.right() - px(0.5),
+            "{selector} must sit outside the window drag hit-test region: \
+             drag {drag:?}, button {button:?}"
+        );
+        assert!(
+            button.left() >= toolbar.left() - px(0.5)
+                && button.right() <= toolbar.right() + px(0.5),
+            "{selector} belongs to the toolbar: toolbar {toolbar:?}, button {button:?}"
+        );
+    }
+
+    // The caption buttons exist where the system does not paint them, and
+    // share the same guarantee: never inside the drag stretch.
+    if !cfg!(target_os = "macos") {
+        let controls = vcx
+            .debug_bounds("window-controls")
+            .expect("window controls on screen");
+        assert!(
+            controls.left() >= toolbar.right() - px(0.5),
+            "the caption buttons sit after the toolbar: toolbar {toolbar:?}, controls {controls:?}"
+        );
+        for selector in ["titlebar-minimize", "titlebar-maximize", "titlebar-close"] {
+            let button = vcx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("{selector} is on screen"));
+            assert!(
+                button.left() >= drag.right() - px(0.5),
+                "{selector} must sit outside the window drag hit-test region: \
+                 drag {drag:?}, button {button:?}"
+            );
+        }
+    }
+}
+
 #[gpui::test]
 fn hiding_the_last_visible_pane_is_rejected_with_a_notice(cx: &mut TestAppContext) {
     let (view, vcx) = setup(cx);
