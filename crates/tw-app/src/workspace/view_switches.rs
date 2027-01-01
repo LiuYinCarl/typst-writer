@@ -56,7 +56,7 @@ impl WorkspaceView {
         // A toggle kills any pending reverse sync: while sync is off the
         // wheel listener does not schedule one, and re-enabling follows the
         // caret instead of a burst that was already in flight.
-        self.reverse_scroll_version += 1;
+        self.reverse_scroll_version.bump();
         if self.settings.scroll_sync {
             self.synced_cursor_byte = None;
             self.scheduled_cursor_byte = None;

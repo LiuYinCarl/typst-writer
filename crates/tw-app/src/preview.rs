@@ -476,12 +476,11 @@ impl WorkspaceView {
             return;
         }
         self.scheduled_cursor_byte = Some(byte);
-        self.scroll_sync_version += 1;
-        let version = self.scroll_sync_version;
+        let version = self.scroll_sync_version.bump();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(CURSOR_SYNC_DEBOUNCE).await;
             this.update(cx, |this, cx| {
-                if this.scroll_sync_version == version {
+                if this.scroll_sync_version.is_current(version) {
                     this.sync_preview_to_cursor(cx);
                 }
             })
@@ -501,14 +500,13 @@ impl WorkspaceView {
             return;
         }
         self.reverse_scroll_baseline_y = self.preview_scroll.offset().y.to_f64();
-        self.reverse_scroll_version += 1;
-        let version = self.reverse_scroll_version;
+        let version = self.reverse_scroll_version.bump();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(PREVIEW_SETTLE_DEBOUNCE)
                 .await;
             this.update(cx, |this, cx| {
-                if this.reverse_scroll_version == version {
+                if this.reverse_scroll_version.is_current(version) {
                     this.sync_editor_to_preview(cx);
                 }
             })

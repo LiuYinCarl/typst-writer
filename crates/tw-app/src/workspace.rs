@@ -74,7 +74,9 @@ mod dialogs;
 mod documents;
 mod export;
 mod external_change;
+pub(crate) mod generation;
 pub(crate) mod image_assets;
+pub(crate) use generation::Generation;
 mod lsp;
 mod pane_flip;
 mod pane_visibility;
@@ -571,11 +573,11 @@ pub struct WorkspaceView {
     pub(crate) scheduled_cursor_byte: Option<usize>,
     /// Bumped on every observed caret move; the debounce timer only acts
     /// when its captured version is still the newest one.
-    pub(crate) scroll_sync_version: u64,
+    pub(crate) scroll_sync_version: Generation,
     /// Bumped on every observed preview wheel scroll; the reverse follow's
     /// debounce timer only acts when its captured version is still the
     /// newest one.
-    pub(crate) reverse_scroll_version: u64,
+    pub(crate) reverse_scroll_version: Generation,
     /// Preview scroll offset when the current wheel burst started, so a
     /// burst that never moved the viewport (wheeling at a scroll edge, a
     /// horizontal swipe) does not scroll the editor when its debounce fires.
@@ -588,15 +590,15 @@ pub struct WorkspaceView {
     /// dispatch path through the workspace's own handlers instead of dying
     /// on a focus handle that is no longer in the rendered frame.
     pub(crate) workspace_focus: gpui::FocusHandle,
-    settings_save_generation: u64,
+    settings_save_generation: Generation,
     pub(crate) catalog: SymbolCatalog,
     pub(crate) usage: tw_symbols::UsageStore,
     pub(crate) usage_path: Option<PathBuf>,
     pub(crate) selected_category: Option<tw_symbols::Category>,
     pub(crate) inserted_symbol: Option<InsertedSymbol>,
-    inserted_symbol_generation: u64,
+    inserted_symbol_generation: Generation,
     pub(crate) command_notice: Option<CommandNotice>,
-    command_notice_generation: u64,
+    command_notice_generation: Generation,
     /// Until-instant while the「已自动保存」note is showing in the status
     /// bar, cleared by its own timer.
     pub(crate) auto_saved_note_until: Option<Instant>,
@@ -756,22 +758,22 @@ impl WorkspaceView {
             preview_scroll: gpui::ScrollHandle::new(),
             synced_cursor_byte: None,
             scheduled_cursor_byte: None,
-            scroll_sync_version: 0,
-            reverse_scroll_version: 0,
+            scroll_sync_version: Generation::default(),
+            reverse_scroll_version: Generation::default(),
             reverse_scroll_baseline_y: 0.0,
             preview_width: Arc::new(Mutex::new(None)),
             settings: app_settings,
             settings_path,
             workspace_focus: cx.focus_handle(),
-            settings_save_generation: 0,
+            settings_save_generation: Generation::default(),
             catalog: SymbolCatalog::build(),
             usage,
             usage_path,
             selected_category: None,
             inserted_symbol: None,
-            inserted_symbol_generation: 0,
+            inserted_symbol_generation: Generation::default(),
             command_notice: None,
-            command_notice_generation: 0,
+            command_notice_generation: Generation::default(),
             auto_saved_note_until: None,
             template_picker: None,
             color_palette: None,
@@ -999,7 +1001,7 @@ impl WorkspaceView {
         self.preview_pan = None;
         self.synced_cursor_byte = None;
         self.scheduled_cursor_byte = None;
-        self.reverse_scroll_version += 1;
+        self.reverse_scroll_version.bump();
         self.reverse_scroll_baseline_y = 0.0;
     }
 
@@ -1329,8 +1331,7 @@ impl WorkspaceView {
         kind: NoticeKind,
         cx: &mut Context<Self>,
     ) {
-        self.command_notice_generation += 1;
-        let generation = self.command_notice_generation;
+        let generation = self.command_notice_generation.bump();
         self.command_notice = Some(CommandNotice {
             kind,
             message: message.into(),
@@ -1341,7 +1342,7 @@ impl WorkspaceView {
                 .timer(COMMAND_NOTICE_DURATION)
                 .await;
             this.update(cx, |this, cx| {
-                if this.command_notice_generation == generation {
+                if this.command_notice_generation.is_current(generation) {
                     this.command_notice = None;
                     cx.notify();
                 }
@@ -1561,19 +1562,17 @@ impl WorkspaceView {
     }
 
     pub fn save_settings(&mut self) {
-        self.settings_save_generation = self.settings_save_generation.wrapping_add(1);
         if let Some(path) = self.settings_path.clone() {
             settings::save(&path, &self.settings).ok();
         }
     }
 
     fn schedule_settings_save(&mut self, cx: &mut Context<Self>) {
-        self.settings_save_generation = self.settings_save_generation.wrapping_add(1);
-        let generation = self.settings_save_generation;
+        let generation = self.settings_save_generation.bump();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SETTINGS_SAVE_DEBOUNCE).await;
             this.update(cx, |this, _| {
-                if this.settings_save_generation == generation {
+                if this.settings_save_generation.is_current(generation) {
                     this.save_settings();
                 }
             })
@@ -1631,8 +1630,7 @@ impl WorkspaceView {
     /// Show the confirmation mark on a tile, then clear it once it has been
     /// on screen long enough to read.
     fn mark_inserted(&mut self, path: String, cx: &mut Context<Self>) {
-        self.inserted_symbol_generation += 1;
-        let generation = self.inserted_symbol_generation;
+        let generation = self.inserted_symbol_generation.bump();
         self.inserted_symbol = Some(InsertedSymbol {
             path,
             until: cx.background_executor().now() + crate::controls::INSERTED_FLASH,
@@ -1642,7 +1640,7 @@ impl WorkspaceView {
                 .timer(crate::controls::INSERTED_FLASH)
                 .await;
             this.update(cx, |this, cx| {
-                if this.inserted_symbol_generation == generation {
+                if this.inserted_symbol_generation.is_current(generation) {
                     this.inserted_symbol = None;
                 }
                 cx.notify();
