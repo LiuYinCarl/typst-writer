@@ -190,6 +190,30 @@ pub(crate) const COMMANDS: &[CommandDef] = &[
         Some("typst_writer::PinTreeRoot"),
     ),
     def(
+        "new-file",
+        "在 --path（完整路径，父目录须已存在）新建空文件并刷新目录树；名字不合法或已存在则拒绝",
+        &[arg("path", true, true)],
+        None,
+    ),
+    def(
+        "new-folder",
+        "在 --path（完整路径，父目录须已存在）新建文件夹并刷新目录树；名字不合法或已存在则拒绝",
+        &[arg("path", true, true)],
+        None,
+    ),
+    def(
+        "rename",
+        "把 --from 指向的文件/文件夹改名为 --to（新名字，不是路径）；已打开的标签页与最近列表跟随",
+        &[arg("from", true, true), arg("to", true, true)],
+        None,
+    ),
+    def(
+        "delete",
+        "把 --path 移到系统回收站；有未保存修改的文件拒绝；删文件夹须加 --recursive",
+        &[arg("path", true, true), arg("recursive", false, false)],
+        None,
+    ),
+    def(
         "new-from-template",
         "按模板新建文档（先 `agent templates` 查 id）",
         &[arg("id", true, true)],
@@ -693,6 +717,50 @@ fn run_parameterized(
             }
             Err(error) => err(error),
         },
+        "new-file" => match args_path(args, "path") {
+            Ok(path) => match this.agent_new_file(path.clone(), cx) {
+                Ok(()) => ok(json!({ "created": path })),
+                Err(error) => err(error),
+            },
+            Err(error) => err(error),
+        },
+        "new-folder" => match args_path(args, "path") {
+            Ok(path) => match this.agent_new_folder(path.clone(), cx) {
+                Ok(()) => ok(json!({ "created": path })),
+                Err(error) => err(error),
+            },
+            Err(error) => err(error),
+        },
+        "rename" => {
+            let parsed = (|| {
+                let from = args_path(args, "from")?;
+                let to = args_str(args, "to")?;
+                Ok((from, to))
+            })();
+            match parsed {
+                Ok((from, to)) => match this.agent_rename(from.clone(), &to, cx) {
+                    Ok(renamed) => ok(json!({ "renamed_from": from, "renamed_to": renamed })),
+                    Err(error) => err(error),
+                },
+                Err(error) => err(error),
+            }
+        }
+        "delete" => match args_path(args, "path") {
+            Ok(path) => {
+                if path.is_dir() && !args_flag(args, "recursive") {
+                    err(format!(
+                        "{} 是文件夹；确认递归删除请加 --recursive",
+                        path.display()
+                    ))
+                } else {
+                    match this.trash_tree_path(path.clone(), window, cx) {
+                        Ok(()) => ok(json!({ "deleted": path, "destination": "trash" })),
+                        Err(error) => err(error),
+                    }
+                }
+            }
+            Err(error) => err(error),
+        },
         "new-from-template" => match args_str(args, "id") {
             Ok(id) => match crate::templates::all().iter().find(|meta| meta.id == id) {
                 Some(meta) => {
@@ -943,6 +1011,7 @@ fn status(this: &WorkspaceView) -> Value {
         "split_open": this.split_open,
         "split_vertical": this.settings.split_vertical,
         "pinned_preview_entry": this.pinned_entry,
+        "tree_root": this.tree_root_dir(),
         "lsp_status": format!("{:?}", this.lsp_link.status()),
         "compile": compile,
         "settings": {

@@ -393,7 +393,9 @@ impl WorkspaceView {
                 return;
             };
             this.update_in(cx, |this, window, cx| {
-                this.trash_tree_path(path, window, cx)
+                if let Err(error) = this.trash_tree_path(path, window, cx) {
+                    this.show_command_notice(error, NoticeKind::Error, cx);
+                }
             })
             .ok();
         })
@@ -402,12 +404,20 @@ impl WorkspaceView {
 
     /// The confirmed deletion: close the (clean) documents that lived
     /// there, move the entry to the trash, and forget the path everywhere
-    /// it was remembered.
-    fn trash_tree_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+    /// it was remembered. Also the agent `delete` command's downstream
+    /// method; the refusal reasons come back instead of becoming notices.
+    pub(crate) fn trash_tree_path(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if !path.exists() {
+            return Err(format!("{} 不存在", path.display()));
+        }
         // The prompt was up for a while: the cheap dirty check runs again.
         if let Some(message) = dirty_document_message(&self.documents, &path) {
-            self.show_command_notice(message, NoticeKind::Error, cx);
-            return;
+            return Err(message);
         }
         let open: Vec<u64> = self
             .documents
@@ -422,10 +432,7 @@ impl WorkspaceView {
         for id in open {
             self.close_confirmed(id, window, cx);
         }
-        if let Err(error) = (self.trash_delete)(&path) {
-            self.show_command_notice(format!("无法删除：{error}"), NoticeKind::Error, cx);
-            return;
-        }
+        (self.trash_delete)(&path).map_err(|error| format!("无法删除：{error}"))?;
         let remembered_root = self
             .pinned_tree_root
             .as_deref()
@@ -450,6 +457,7 @@ impl WorkspaceView {
             self.refresh_app_menus(cx);
         }
         self.refresh_tree(cx);
+        Ok(())
     }
 
     /// `from` on disk is now `to`: every path the workspace remembers
@@ -494,6 +502,70 @@ impl WorkspaceView {
                 self.apply_doc_diagnostics(ix, &text, cx);
             }
             self.lsp_sync_document_uri(ix, &text, cx);
+        }
+    }
+
+    /// The agent `new-file` command: create an empty file at `path`. The
+    /// name is validated, the parent must exist and the target must be
+    /// free -- an agent states the final path instead of naming inline.
+    pub(crate) fn agent_new_file(
+        &mut self,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if let Some(reason) = invalid_name_reason(&file_name(&path)) {
+            return Err(format!("{}：{reason}", path.display()));
+        }
+        if !path.parent().is_some_and(|parent| parent.is_dir()) {
+            return Err(format!("父目录不存在：{}", path.display()));
+        }
+        if path.exists() {
+            return Err(format!("{} 已存在", path.display()));
+        }
+        write_document_atomic(&path, "").map_err(|error| format!("无法新建文件：{error}"))?;
+        self.refresh_tree(cx);
+        Ok(())
+    }
+
+    /// The agent `new-folder` command, with the same rules.
+    pub(crate) fn agent_new_folder(
+        &mut self,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if let Some(reason) = invalid_name_reason(&file_name(&path)) {
+            return Err(format!("{}：{reason}", path.display()));
+        }
+        if !path.parent().is_some_and(|parent| parent.is_dir()) {
+            return Err(format!("父目录不存在：{}", path.display()));
+        }
+        if path.exists() {
+            return Err(format!("{} 已存在", path.display()));
+        }
+        std::fs::create_dir(&path).map_err(|error| format!("无法新建文件夹：{error}"))?;
+        self.refresh_tree(cx);
+        Ok(())
+    }
+
+    /// The agent `rename` command: `to` is the entry's new name (not a
+    /// path), validated and checked against the folder like the inline
+    /// naming; every remembered path follows.
+    pub(crate) fn agent_rename(
+        &mut self,
+        from: PathBuf,
+        to: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<PathBuf, String> {
+        if !from.exists() {
+            return Err(format!("{} 不存在", from.display()));
+        }
+        match naming_target(&from, to)? {
+            Some(target) => {
+                std::fs::rename(&from, &target).map_err(|error| format!("无法重命名：{error}"))?;
+                self.path_moved_on_disk(&from, &target, cx);
+                Ok(target)
+            }
+            None => Ok(from),
         }
     }
 }

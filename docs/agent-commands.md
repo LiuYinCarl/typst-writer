@@ -23,6 +23,10 @@
 | `export-pdf` | --out <值> --timeout <值>（可选） | 重新编译预览入口并把 PDF 写到指定路径（替代「导出 PDF…」对话框；异步，回复随完成送达；--timeout 秒数默认 60） | `typst_writer::ExportPdf` |
 | `export-png` | --dir <值> --overwrite | 重新编译预览入口并把每页 PNG 写到目录；目标目录已有同名文件时需 --overwrite | `typst_writer::ExportPng` |
 | `pin-tree-root` | --dir <值> | 打开指定目录：目录树以它为根并记住它，下次启动恢复（替代「打开目录…」的目录选择对话框） | `typst_writer::PinTreeRoot` |
+| `new-file` | --path <值> | 在 --path（完整路径，父目录须已存在）新建空文件并刷新目录树；名字不合法或已存在则拒绝 | — |
+| `new-folder` | --path <值> | 在 --path（完整路径，父目录须已存在）新建文件夹并刷新目录树；名字不合法或已存在则拒绝 | — |
+| `rename` | --from <值> --to <值> | 把 --from 指向的文件/文件夹改名为 --to（新名字，不是路径）；已打开的标签页与最近列表跟随 | — |
+| `delete` | --path <值> --recursive | 把 --path 移到系统回收站；有未保存修改的文件拒绝；删文件夹须加 --recursive | — |
 | `new-from-template` | --id <值> | 按模板新建文档（先 `agent templates` 查 id） | `typst_writer::NewFromTemplate` |
 | `quit` | --force | 退出应用；有未保存文档时默认拒绝并列出它们，--force 才真正退出 | `typst_writer::Quit` |
 | `text` | --raw | 焦点文档的当前缓冲文本（--raw 由客户端原样输出，便于管道） | — |
