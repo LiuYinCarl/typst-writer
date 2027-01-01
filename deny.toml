@@ -21,14 +21,20 @@ ignore = [
     "RUSTSEC-2026-0194",
     # https://rustsec.org/advisories/RUSTSEC-2026-0195
     "RUSTSEC-2026-0195",
-    # zbus 6.9.0 的两条 D-Bus DoS（单条消息可断连或吃内存）。5.x 线已随
-    # cargo update 升到 5.19.2（两条公告的修复版本）；6.x 的修复在
-    # >=6.10.0，但 6.9.0 被 ashpd 0.14.3（oo7 0.7.3 <- gpui_platform_linux
-    # 锁定）的上游版本要求卡住，无法在不跨大版本升级 gpui 生态的前提下
-    # 到达。仅影响 Linux D-Bus（密钥环 oo7 / 通知 notify-rust），攻击面
-    # 为本机可发消息的 peer；待 gpui-platform 更新 ashpd 后移除。
+    # zbus 6.9.0（连同其配套 zgvariant 2.0.0，均被 ashpd 0.14.3 ——
+    # oo7 0.7.3 <- gpui_platform_linux 锁定 —— 的上游版本要求卡住，
+    # 无法在不跨大版本升级 gpui 生态的前提下到达修复版本）的三条
+    # D-Bus 公告：0740 单消息断连/吃内存、0752 死锁、0751 栈溢出
+    # （zgvariant）。5.x 线已随 cargo update 升到 5.19.3（各公告的
+    # 修复版本），不在此列。攻击面为本机可发消息的 peer（Linux
+    # D-Bus：密钥环 oo7 / 通知 notify-rust）；待 gpui-platform 更新
+    # ashpd 后整体移除。
     # https://rustsec.org/advisories/RUSTSEC-2026-0740
+    # https://rustsec.org/advisories/RUSTSEC-2026-0751
+    # https://rustsec.org/advisories/RUSTSEC-2026-0752
     "RUSTSEC-2026-0740",
+    "RUSTSEC-2026-0751",
+    "RUSTSEC-2026-0752",
 ]
 
 [licenses]
