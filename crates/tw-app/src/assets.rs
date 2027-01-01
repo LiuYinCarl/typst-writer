@@ -300,12 +300,30 @@ mod tests {
     /// compiled gpui-component sources, located through `cargo metadata` so
     /// registry, path and git dependencies all resolve.
     fn component_icon_requests() -> BTreeSet<String> {
+        // `--filter-platform` limits resolution to the platform the test
+        // runs on: the offline flag makes metadata refuse to download
+        // anything, and unfiltered resolution needs every other platform's
+        // dependencies on disk (the macOS gate never builds them), so a
+        // fresh runner fails on a Windows-only crate. The component's
+        // source path appears either way.
+        let host = Command::new("rustc")
+            .args(["--version", "--verbose"])
+            .output()
+            .expect("rustc runs");
+        let host = String::from_utf8_lossy(&host.stdout)
+            .lines()
+            .find_map(|line| line.strip_prefix("host: "))
+            .expect("rustc prints its host triple")
+            .trim()
+            .to_string();
         let output = Command::new(env!("CARGO"))
             .args([
                 "metadata",
                 "--format-version",
                 "1",
                 "--offline",
+                "--filter-platform",
+                &host,
                 "--manifest-path",
             ])
             .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
