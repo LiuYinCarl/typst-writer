@@ -1,0 +1,26 @@
+# flaky run: make gate in worktree refactor/68-pin-slots @ 9d1b451, 2027-01-01 (pin-slots refactor touches no completion code)
+
+## ui_render binary result of the failing run
+330:test completions::tinymist_completions_arrive_when_typing_a_trigger ... FAILED
+334:---- completions::tinymist_completions_arrive_when_typing_a_trigger stdout ----
+336:thread 'completions::tinymist_completions_arrive_when_typing_a_trigger' (10977012) panicked at crates/tw-app/tests/ui_render/completions.rs:278:9:
+342:    completions::tinymist_completions_arrive_when_typing_a_trigger
+344:test result: FAILED. 128 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.56s
+
+## stdout of the failing test
+
+---- completions::tinymist_completions_arrive_when_typing_a_trigger stdout ----
+
+thread 'completions::tinymist_completions_arrive_when_typing_a_trigger' (10977012) panicked at crates/tw-app/tests/ui_render/completions.rs:278:9:
+typing a trigger character must open the menu with server items (open=false, items=0)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+## the same test alone right after (3 runs)
+test completions::tinymist_completions_arrive_when_typing_a_trigger ... ok (0.19s / 0.20s / 0.23s)
+
+## full-suite ui_render durations today (same test, passing runs)
+4.71s (icons worktree) / 4.05s (LspLink gate) / 4.19s; failing run: 10.56s
+
+## test wait loop (crates/tw-app/tests/ui_render/completions.rs:253-282)
+polls menu state with a 10 s real-time deadline; the LSP client's per-request timeout is 5 s (tw-lsp client.rs:144)

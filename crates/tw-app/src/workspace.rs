@@ -20,10 +20,13 @@
 //!
 //! State with invariants of its own is gathered into sub-structures rather
 //! than loose fields: `Generation` (`workspace/generation.rs`) guards every
-//! scheduled follow-up that a newer event may supersede, and `LspLink`
+//! scheduled follow-up that a newer event may supersede; `LspLink`
 //! (`workspace/lsp_link.rs`) owns the language-server connection together
 //! with the start-attempt bookkeeping that keeps a superseded attempt from
-//! acting.
+//! acting; and `CompileArtifacts` (`workspace/compile_artifacts.rs`) holds
+//! what a finished compile produced for a pinned entry whose tab is closed,
+//! lending it to the entry accessors in the same borrowed shape an open
+//! document does.
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -76,6 +79,7 @@ use crate::{
 use tw_markup::outline::OutlineEntry;
 
 mod actions_assembly;
+mod compile_artifacts;
 mod cursor_history;
 mod dialogs;
 mod documents;
@@ -83,6 +87,7 @@ mod export;
 mod external_change;
 pub(crate) mod generation;
 pub(crate) mod image_assets;
+pub(crate) use compile_artifacts::{CompileArtifacts, Compiled};
 pub(crate) use generation::Generation;
 mod lsp;
 mod lsp_link;
@@ -635,13 +640,10 @@ pub struct WorkspaceView {
     pub(crate) pinned_tree_root: Option<PathBuf>,
     /// Compile artifacts of a pinned entry whose tab is closed. Such an
     /// entry compiles from disk, and no [`OpenDocument`] exists to carry its
-    /// pages and jump data, so workspace-level slots hold them; they are
-    /// cleared whenever the pin starts, ends or regains a tab.
-    pub(crate) pinned_pages: Vec<Arc<gpui::RenderImage>>,
-    pub(crate) pinned_page_sizes: Vec<(f64, f64)>,
-    pub(crate) pinned_last_output: Option<Arc<tw_typst_engine::CompileOutput>>,
-    pub(crate) pinned_status: CompileStatus,
-    pub(crate) pinned_engine_diagnostics: Vec<tw_typst_engine::Diagnostic>,
+    /// pages and jump data, so this slot holds them; it is cleared whenever
+    /// the pin starts, ends or regains a tab. See
+    /// [`compile_artifacts::CompileArtifacts`].
+    pub(crate) pinned_artifacts: CompileArtifacts,
     /// Engine submission token the newest compile request carries; the
     /// reverse follow only consumes jump data of this newest submission.
     pub(crate) latest_submission: u64,
@@ -781,11 +783,7 @@ impl WorkspaceView {
             window_title: String::new(),
             pinned_entry: None,
             pinned_tree_root: None,
-            pinned_pages: Vec::new(),
-            pinned_page_sizes: Vec::new(),
-            pinned_last_output: None,
-            pinned_status: CompileStatus::Compiling,
-            pinned_engine_diagnostics: Vec::new(),
+            pinned_artifacts: CompileArtifacts::pending(),
             latest_submission: default_submission,
             document_generation: 0,
             pending_open: None,
@@ -936,51 +934,33 @@ impl WorkspaceView {
     }
 
     /// Pages the preview pane shows: the pinned entry's when one is pinned
-    /// (its own tab's slots, or the workspace-level slots while the entry
-    /// compiles from disk), the focused document's otherwise.
+    /// (its own tab's slots, or the detached pin's while the entry compiles
+    /// from disk), the focused document's otherwise. The slot is chosen once
+    /// in [`Self::entry_artifacts`], which every `entry_*` accessor reads
+    /// through, so the artifacts never mix slots.
     pub(crate) fn entry_pages(&self) -> &[Arc<gpui::RenderImage>] {
-        match self.pinned_doc_index() {
-            Some(ix) => &self.documents[ix].pages,
-            None if self.pinned_entry.is_some() => &self.pinned_pages,
-            None => &self.focus_doc().pages,
-        }
+        self.entry_artifacts().pages
     }
 
     /// Typographic page sizes behind [`Self::entry_pages`].
     pub(crate) fn entry_page_sizes(&self) -> &[(f64, f64)] {
-        match self.pinned_doc_index() {
-            Some(ix) => &self.documents[ix].page_sizes,
-            None if self.pinned_entry.is_some() => &self.pinned_page_sizes,
-            None => &self.focus_doc().page_sizes,
-        }
+        self.entry_artifacts().page_sizes
     }
 
     /// Compiled output backing the preview jumps: the entry's, per
     /// [`Self::entry_pages`].
     pub(crate) fn entry_output(&self) -> Option<Arc<tw_typst_engine::CompileOutput>> {
-        match self.pinned_doc_index() {
-            Some(ix) => self.documents[ix].last_output.clone(),
-            None if self.pinned_entry.is_some() => self.pinned_last_output.clone(),
-            None => self.focus_doc().last_output.clone(),
-        }
+        self.entry_artifacts().last_output.cloned()
     }
 
     /// Compile status the status surfaces report: the entry's.
     pub(crate) fn entry_status(&self) -> &CompileStatus {
-        match self.pinned_doc_index() {
-            Some(ix) => &self.documents[ix].compile_status,
-            None if self.pinned_entry.is_some() => &self.pinned_status,
-            None => &self.focus_doc().compile_status,
-        }
+        self.entry_artifacts().status
     }
 
     /// Engine diagnostics of the entry's newest compile.
     pub(crate) fn entry_engine_diagnostics(&self) -> &[tw_typst_engine::Diagnostic] {
-        match self.pinned_doc_index() {
-            Some(ix) => &self.documents[ix].engine_diagnostics,
-            None if self.pinned_entry.is_some() => &self.pinned_engine_diagnostics,
-            None => &self.focus_doc().engine_diagnostics,
-        }
+        self.entry_artifacts().engine_diagnostics
     }
 
     /// Reset the preview follow state for a newly targeted compile entry:
@@ -1180,36 +1160,23 @@ impl WorkspaceView {
                         return;
                     }
                     let page_count = pages.len();
+                    let compiled = Compiled {
+                        pages,
+                        page_sizes: sizes,
+                        output: snapshot,
+                        status,
+                        engine_diagnostics: diagnostics,
+                    };
                     // The output belongs to the preview entry: the pinned
                     // document's own slots while its tab is open, the
-                    // workspace-level slots while it compiles from disk, and
-                    // the active document's when nothing is pinned.
+                    // detached pin's while it compiles from disk, and the
+                    // active document's when nothing is pinned.
                     match this.pinned_doc_index() {
-                        Some(ix) => {
-                            let doc = &mut this.documents[ix];
-                            doc.compiled_version = version;
-                            doc.pages = pages;
-                            doc.page_sizes = sizes;
-                            doc.last_output = Some(snapshot);
-                            doc.compile_status = status;
-                            doc.engine_diagnostics = diagnostics;
-                        }
+                        Some(ix) => compiled.store_in(&mut this.documents[ix], version),
                         None if this.pinned_entry.is_some() => {
-                            this.pinned_pages = pages;
-                            this.pinned_page_sizes = sizes;
-                            this.pinned_last_output = Some(snapshot);
-                            this.pinned_status = status;
-                            this.pinned_engine_diagnostics = diagnostics;
+                            compiled.store_in_pin(&mut this.pinned_artifacts);
                         }
-                        None => {
-                            let doc = this.focus_doc_mut();
-                            doc.compiled_version = version;
-                            doc.pages = pages;
-                            doc.page_sizes = sizes;
-                            doc.last_output = Some(snapshot);
-                            doc.compile_status = status;
-                            doc.engine_diagnostics = diagnostics;
-                        }
+                        None => compiled.store_in(this.focus_doc_mut(), version),
                     }
                     *this.page_bounds.lock().unwrap() = vec![None; page_count];
                     // Squiggles only when the compiled entry describes the
@@ -1393,7 +1360,7 @@ impl WorkspaceView {
             // A closed pinned entry has no language-server entry; only the
             // engine artifacts exist for it.
             None if self.pinned_entry.is_some() => {
-                add_engine_counts(&mut counts, &self.pinned_engine_diagnostics);
+                add_engine_counts(&mut counts, &self.pinned_artifacts.engine_diagnostics);
             }
             None => {
                 let doc = self.focus_doc();
@@ -3189,9 +3156,11 @@ impl WorkspaceView {
                 .as_deref()
                 .and_then(|path| std::fs::read_to_string(path).ok())
                 .unwrap_or_default();
-            return convert_engine_diagnostics(&self.pinned_engine_diagnostics, &text, &|path| {
-                self.other_file_text(path, cx)
-            });
+            return convert_engine_diagnostics(
+                &self.pinned_artifacts.engine_diagnostics,
+                &text,
+                &|path| self.other_file_text(path, cx),
+            );
         }
         let doc = self.focus_doc();
         if self.lsp_link.is_ready() {
