@@ -56,13 +56,9 @@ impl WorkspaceView {
         cx.notify();
     }
 
-    /// Reset the workspace-level slots of a closed pinned entry. Stale
-    /// output must never survive a pin change.
+    /// Reset the slots of a closed pinned entry. Stale output must never
+    /// survive a pin change.
     pub(crate) fn clear_pinned_slots(&mut self) {
-        self.pinned_pages.clear();
-        self.pinned_page_sizes.clear();
-        self.pinned_last_output = None;
-        self.pinned_status = CompileStatus::Compiling;
-        self.pinned_engine_diagnostics.clear();
+        self.pinned_artifacts.clear();
     }
 }
