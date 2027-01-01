@@ -47,10 +47,10 @@ jobs:
             exit 0
           fi
 
-          RUN="$(gh run view "${RUN_ID}" --json status,conclusion,runAttempt,jobs)"
+          RUN="$(gh run view "${RUN_ID}" --json status,conclusion,attempt,jobs)"
           STATUS="$(echo "${RUN}" | jq -r .status)"
           CONCLUSION="$(echo "${RUN}" | jq -r '.conclusion // ""')"
-          ATTEMPT="$(echo "${RUN}" | jq -r .runAttempt)"
+          ATTEMPT="$(echo "${RUN}" | jq -r .attempt)"
 
           echo "run ${RUN_ID}: status=${STATUS} conclusion=${CONCLUSION} attempt=${ATTEMPT}"
           if [[ "${STATUS}" != "completed" ]]; then
