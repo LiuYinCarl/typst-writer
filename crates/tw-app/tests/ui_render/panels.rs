@@ -592,10 +592,10 @@ fn tree_root_stays_with_the_pin_after_its_tab_closes(cx: &mut TestAppContext) {
     );
 }
 
-/// A hand-pinned tree root (「固定目录树根…」) outranks everything: it
-/// holds across tab switches and even while the preview entry is pinned
-/// elsewhere. Unpinning hands the root to the pinned entry's folder, and
-/// dropping that pin too falls back to the active document's folder.
+/// An opened folder (「打开目录…」) outranks everything as the tree root:
+/// it holds across tab switches and even while the preview entry is pinned
+/// elsewhere. Closing the folder hands the root to the pinned entry's
+/// folder, and dropping that pin too falls back to the active document's.
 #[gpui::test]
 fn tree_root_holds_the_manual_pin_across_tabs_and_preview_pins(cx: &mut TestAppContext) {
     use tw_app::{PinPreviewEntry, UnpinPreviewEntry, UnpinTreeRoot};
@@ -722,9 +722,9 @@ fn tree_root_holds_the_manual_pin_across_tabs_and_preview_pins(cx: &mut TestAppC
     );
 }
 
-/// The「固定目录树根…」command drives a directory chooser: the chosen
-/// folder pins the tree (with the unpin button appearing in the header) and
-/// canceling leaves everything untouched. The header button unpins.
+/// The「打开目录…」command drives a directory chooser: the chosen folder
+/// roots the tree (with the close button appearing in the header) and
+/// canceling leaves everything untouched. The header button closes it.
 #[gpui::test]
 fn pin_tree_root_command_roots_the_tree_at_the_chosen_folder(cx: &mut TestAppContext) {
     use tw_app::PinTreeRoot;
@@ -802,6 +802,137 @@ fn pin_tree_root_command_roots_the_tree_at_the_chosen_folder(cx: &mut TestAppCon
     assert!(
         shown.iter().any(|path| path.ends_with("side.typ")),
         "the tree falls back to the active document's folder: {shown:?}"
+    );
+}
+
+/// A fresh workspace has no folder to show, so instead of only saying so
+/// the empty tree offers the way in: its button opens the same chooser as
+/// the「打开目录…」command.
+#[gpui::test]
+fn the_empty_tree_offers_a_button_to_open_a_folder(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("paper");
+    std::fs::create_dir(&folder).unwrap();
+    let main = folder.join("main.typ");
+    std::fs::write(&main, "= main\n").unwrap();
+
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    let _ = draw(vcx);
+    assert!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.tree_visible_paths_for_testing()))
+            .is_empty(),
+        "the tree starts empty without a saved document or an opened folder"
+    );
+
+    let button = vcx
+        .debug_bounds("tree-open-folder")
+        .expect("the empty tree shows the open-folder button");
+    vcx.simulate_click(button.center(), Modifiers::none());
+    vcx.simulate_path_prompt_response(|options| {
+        assert!(
+            options.directories && !options.files && !options.multiple,
+            "the button asks for one folder, like the command"
+        );
+        Some(vec![folder.clone()])
+    });
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.pinned_tree_root_for_testing())),
+        Some(folder.clone()),
+        "the chosen folder roots the tree"
+    );
+    assert!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.tree_visible_paths_for_testing()))
+            .iter()
+            .any(|path| path.ends_with("main.typ")),
+        "the tree lists the folder right away"
+    );
+    assert!(
+        vcx.debug_bounds("tree-open-folder").is_none(),
+        "the empty-state button is gone once the tree has a folder"
+    );
+}
+
+/// 「打开目录…」on a hidden tree brings the panel up with the chosen folder
+/// as its root, and the folder is remembered in the settings.「关闭目录」
+/// forgets it again, so the next launch starts without a folder.
+#[gpui::test]
+fn opening_a_folder_shows_the_hidden_tree_and_remembers_the_folder(cx: &mut TestAppContext) {
+    use tw_app::{PinTreeRoot, UnpinTreeRoot};
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("paper");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("main.typ"), "= main\n").unwrap();
+    let settings_path = dir.path().join("settings.json");
+    tw_app::settings::save(
+        &settings_path,
+        &tw_app::settings::Settings {
+            tree_visible: false,
+            ..tw_app::settings::Settings::default()
+        },
+    )
+    .unwrap();
+
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        tw_app::theme::install(cx);
+        tw_app::register_typst_language(cx);
+        cx.bind_keys(tw_app::key_bindings());
+        cx.set_reduce_motion(true);
+    });
+    let (view, vcx) = cx.add_window_view(|window, cx| {
+        WorkspaceView::with_storage(window, cx, None, Some(settings_path.clone()), None)
+    });
+    vcx.update(|window, cx| view.update(cx, |view, cx| view.focus_editor(window, cx)));
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    let _ = draw(vcx);
+    assert!(
+        vcx.debug_bounds("tree-panel").is_none(),
+        "the tree starts hidden as the settings say"
+    );
+
+    vcx.dispatch_action(PinTreeRoot);
+    vcx.simulate_path_prompt_response(|_| Some(vec![folder.clone()]));
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    assert!(
+        vcx.debug_bounds("tree-panel").is_some(),
+        "opening a folder brings the hidden tree up: a folder one cannot see is no use"
+    );
+    assert!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.tree_visible_paths_for_testing()))
+            .iter()
+            .any(|path| path.ends_with("main.typ")),
+        "the tree lists the opened folder"
+    );
+    let saved = tw_app::settings::load(&settings_path);
+    assert_eq!(
+        saved.workspace_folder.as_deref(),
+        Some(folder.as_path()),
+        "the opened folder is remembered for the next launch"
+    );
+    assert!(saved.tree_visible, "the panel's new visibility is kept too");
+
+    // Closing the folder forgets it, in the session and on disk.
+    vcx.dispatch_action(UnpinTreeRoot);
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.pinned_tree_root_for_testing())),
+        None,
+        "the folder is closed"
+    );
+    let saved = tw_app::settings::load(&settings_path);
+    assert_eq!(
+        saved.workspace_folder, None,
+        "a closed folder is not restored on the next launch"
+    );
+    assert!(
+        vcx.debug_bounds("tree-panel").is_some(),
+        "closing the folder leaves the panel itself open"
     );
 }
 

@@ -140,6 +140,182 @@ fn agent_commands_drive_the_real_workspace(cx: &mut TestAppContext) {
     let _ = crate::draw(vcx);
 }
 
+/// The file operations as an agent sees them: open a folder, create files
+/// and folders at explicit paths, rename one, delete with the folder
+/// guard, and read the tree root from `status`. The same downstream
+/// methods the tree's own UI runs, minus the dialogs an agent cannot
+/// answer.
+#[gpui::test]
+fn agent_file_ops_manage_the_tree(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("paper");
+    std::fs::create_dir(&folder).unwrap();
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    let _ = crate::draw(vcx);
+
+    let reply = run_command(
+        &view,
+        vcx,
+        "pin-tree-root",
+        json!({ "dir": folder.display().to_string() }),
+    );
+    assert_eq!(reply["ok"], true, "pin reply: {reply}");
+
+    // status names the opened folder as the tree root.
+    let reply = run_command(&view, vcx, "status", json!({}));
+    assert_eq!(
+        reply["result"]["tree_root"].as_str(),
+        folder.to_str(),
+        "status reply: {reply}"
+    );
+
+    // new-file creates at the stated path; the same path again, a missing
+    // parent and an invalid name are each refused with a reason.
+    let notes = folder.join("notes.typ");
+    let reply = run_command(
+        &view,
+        vcx,
+        "new-file",
+        json!({ "path": notes.display().to_string() }),
+    );
+    assert_eq!(reply["ok"], true, "new-file reply: {reply}");
+    assert!(notes.is_file());
+    let reply = run_command(
+        &view,
+        vcx,
+        "new-file",
+        json!({ "path": notes.display().to_string() }),
+    );
+    assert_eq!(reply["ok"], false, "an existing path is refused: {reply}");
+    let missing = dir.path().join("no-such/notes.typ");
+    let reply = run_command(
+        &view,
+        vcx,
+        "new-file",
+        json!({ "path": missing.display().to_string() }),
+    );
+    assert_eq!(reply["ok"], false, "a missing parent is refused: {reply}");
+    let reply = run_command(
+        &view,
+        vcx,
+        "new-file",
+        json!({ "path": folder.join("a/b.typ").display().to_string() }),
+    );
+    assert_eq!(
+        reply["ok"], false,
+        "a separator in the name is refused: {reply}"
+    );
+
+    // new-folder, then rename moves the file (nothing on disk is left
+    // under the old name).
+    let chapters = folder.join("chapters");
+    let reply = run_command(
+        &view,
+        vcx,
+        "new-folder",
+        json!({ "path": chapters.display().to_string() }),
+    );
+    assert_eq!(reply["ok"], true, "new-folder reply: {reply}");
+    assert!(chapters.is_dir());
+    let reply = run_command(
+        &view,
+        vcx,
+        "rename",
+        json!({
+            "from": notes.display().to_string(),
+            "to": "journal.typ",
+        }),
+    );
+    assert_eq!(reply["ok"], true, "rename reply: {reply}");
+    assert!(!notes.exists());
+    let journal = folder.join("journal.typ");
+    assert!(journal.is_file());
+    let reply = run_command(
+        &view,
+        vcx,
+        "rename",
+        json!({ "from": notes.display().to_string(), "to": "x.typ" }),
+    );
+    assert_eq!(
+        reply["ok"], false,
+        "renaming a missing entry is refused: {reply}"
+    );
+
+    // delete refuses a folder without --recursive, deletes a file, and
+    // takes a folder with the flag.
+    let reply = run_command(
+        &view,
+        vcx,
+        "delete",
+        json!({ "path": chapters.display().to_string() }),
+    );
+    assert_eq!(
+        reply["ok"], false,
+        "a folder without --recursive is refused: {reply}"
+    );
+    assert!(
+        reply["error"].as_str().unwrap().contains("--recursive"),
+        "the error says what is missing: {reply}"
+    );
+    let reply = run_command(
+        &view,
+        vcx,
+        "delete",
+        json!({ "path": journal.display().to_string() }),
+    );
+    assert_eq!(reply["ok"], true, "delete reply: {reply}");
+    assert!(!journal.exists());
+    let reply = run_command(
+        &view,
+        vcx,
+        "delete",
+        json!({ "path": chapters.display().to_string(), "recursive": true }),
+    );
+    assert_eq!(reply["ok"], true, "recursive delete reply: {reply}");
+    assert!(!chapters.exists());
+    let reply = run_command(
+        &view,
+        vcx,
+        "delete",
+        json!({ "path": journal.display().to_string() }),
+    );
+    assert_eq!(
+        reply["ok"], false,
+        "deleting a missing path is refused: {reply}"
+    );
+
+    // A document with unsaved changes is refused like from the UI: open
+    // one, edit it through set-text, and try to delete it.
+    let kept = folder.join("kept.typ");
+    std::fs::write(&kept, "= kept\n").unwrap();
+    let reply = run_command(
+        &view,
+        vcx,
+        "open",
+        json!({ "path": kept.display().to_string() }),
+    );
+    assert_eq!(reply["ok"], true, "open reply: {reply}");
+    let reply = run_command(&view, vcx, "set-text", json!({ "text": "= edited\n" }));
+    assert_eq!(reply["ok"], true, "set-text reply: {reply}");
+    // The dirty mark rides the editor's queued Change event; let it land
+    // before the next command, exactly as it would between two real
+    // requests.
+    vcx.run_until_parked();
+    let reply = run_command(
+        &view,
+        vcx,
+        "delete",
+        json!({ "path": kept.display().to_string() }),
+    );
+    assert_eq!(reply["ok"], false, "a dirty document is refused: {reply}");
+    assert!(kept.is_file(), "the dirty file stays");
+    assert!(
+        reply["error"].as_str().unwrap().contains("未保存的修改"),
+        "the error names the reason: {reply}"
+    );
+}
+
 /// The transport: endpoint file + loopback framing + token, with a stub
 /// consumer answering instead of the UI pump. `run_remote` (the real
 /// client path) must round-trip through it.

@@ -2,9 +2,42 @@
 //! closing and quitting, and auto-save (idle debounce plus the conflict
 //! suppression while an external change is pending).
 
+use std::future::Future;
+
 use super::*;
+use tw_text::paths::ensure_extension;
+
+/// The name a Save As dialog suggests for a document that has none.
+const UNTITLED_SAVE_NAME: &str = "未命名.typ";
 
 impl WorkspaceView {
+    /// Start the Save As dialog for the focused document: it opens in the
+    /// document's own folder when the document is already on disk, else in
+    /// the opened folder (the tree's root), else wherever the system picks,
+    /// suggesting `未命名.typ`. The dialog is registered before returning,
+    /// so the caller only awaits the answer: a chosen name without an
+    /// extension gains `.typ`; a canceled or failed dialog answers `None`.
+    pub(crate) fn prompt_save_as(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> impl Future<Output = Option<PathBuf>> + use<> {
+        let start = self
+            .focus_doc()
+            .file_path
+            .as_deref()
+            .and_then(Path::parent)
+            .or(self.tree_root_dir().as_deref())
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        let prompt = cx.prompt_for_new_path(&start, Some(UNTITLED_SAVE_NAME));
+        async move {
+            match prompt.await {
+                Ok(Ok(Some(path))) => Some(ensure_extension(&path, "typ")),
+                _ => None,
+            }
+        }
+    }
+
     /// Auto-save timer fired: write the document back to its file when it
     /// still carries unsaved changes and auto-save is enabled. Untitled
     /// documents have no destination and are never written. The write is
@@ -95,9 +128,9 @@ impl WorkspaceView {
             }
             return;
         }
-        let task = cx.prompt_for_new_path(Path::new(""), None);
+        let task = self.prompt_save_as(cx);
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(path))) = task.await else {
+            let Some(path) = task.await else {
                 this.update_in(cx, |this, window, cx| {
                     this.focus_editor(window, cx);
                     cx.notify();
@@ -158,6 +191,13 @@ impl WorkspaceView {
                         self.apply_doc_diagnostics(ix, &text, cx);
                     }
                     self.lsp_sync_document_uri(ix, &text, cx);
+                    // The saved file is new on disk (a first save, or a Save
+                    // As to another name or folder): re-read the tree now so
+                    // it lists the file, following the root to the
+                    // document's new folder when the tree had none of its
+                    // own.
+                    self.sync_tree(cx);
+                    self.refresh_tree(cx);
                 }
                 true
             }
@@ -195,9 +235,9 @@ impl WorkspaceView {
         if self.modal_open() {
             return;
         }
-        let task = cx.prompt_for_new_path(std::path::Path::new(""), None);
+        let task = self.prompt_save_as(cx);
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(path))) = task.await else {
+            let Some(path) = task.await else {
                 return;
             };
             this.update(cx, |this, cx| {

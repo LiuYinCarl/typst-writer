@@ -79,6 +79,10 @@ impl WorkspaceView {
         doc.outline_entries = tw_markup::outline::outline(&text);
         doc.cursor_history = CursorHistory::default();
         doc.compile_status = CompileStatus::Compiling;
+        // `set_value` suppresses the editor's Change event, so the saved
+        // state is settled here too: the buffer differs from its file
+        // exactly when the digest differs from the saved one.
+        doc.dirty = doc.saved_digest != Some(digest(&text));
         // The replacement must reach the preview once even with live
         // preview off (the Change-driven submit is gated by the switch).
         self.submit_entry(cx);

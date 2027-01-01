@@ -1,4 +1,4 @@
-//! Document files: recent files, auto save, the unsaved-changes guard, PNG export, and external change detection and reload.
+//! Document files: recent files, the remembered workspace folder, Save As, auto save, the unsaved-changes guard, PNG export, and external change detection and reload.
 
 use std::time::{Duration, Instant};
 
@@ -95,6 +95,174 @@ fn startup_prunes_missing_recent_files_and_persists(cx: &mut TestAppContext) {
     let saved = std::fs::read_to_string(&settings_path).unwrap();
     assert!(!saved.contains("prune-me-stale"), "{saved}");
     assert!(saved.contains("exists.typ"), "{saved}");
+}
+
+/// The folder opened last time comes back as the tree root on the next
+/// launch. A remembered folder that no longer exists is forgotten, and the
+/// settings file is rewritten so it stops naming the folder.
+#[gpui::test]
+fn startup_restores_the_remembered_folder_and_forgets_a_vanished_one(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("paper");
+    std::fs::create_dir(&folder).unwrap();
+    let main = folder.join("main.typ");
+    std::fs::write(&main, "= main\n").unwrap();
+    let vanished = dir.path().join("moved-away");
+    let settings_path = dir.path().join("settings.json");
+    fn launch<'a>(
+        cx: &'a mut TestAppContext,
+        settings_path: &std::path::Path,
+        remembered: std::path::PathBuf,
+    ) -> (gpui::Entity<WorkspaceView>, &'a mut gpui::VisualTestContext) {
+        tw_app::settings::save(
+            settings_path,
+            &tw_app::settings::Settings {
+                workspace_folder: Some(remembered),
+                ..tw_app::settings::Settings::default()
+            },
+        )
+        .unwrap();
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            tw_app::register_typst_language(cx);
+            cx.set_reduce_motion(true);
+        });
+        let (view, vcx) = cx.add_window_view(|window, cx| {
+            WorkspaceView::with_storage(window, cx, None, Some(settings_path.to_path_buf()), None)
+        });
+        vcx.simulate_resize(size(px(1200.), px(800.)));
+        vcx.run_until_parked();
+        let _ = draw(vcx);
+        (view, vcx)
+    }
+
+    // A folder that is still there roots the tree from the first frame.
+    let (view, vcx) = launch(cx, &settings_path, folder.clone());
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.pinned_tree_root_for_testing())),
+        Some(folder.clone()),
+        "the remembered folder is restored as the tree root"
+    );
+    assert!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.tree_visible_paths_for_testing()))
+            .iter()
+            .any(|path| path.ends_with("main.typ")),
+        "the tree lists the restored folder"
+    );
+    assert!(
+        vcx.debug_bounds("tree-unpin").is_some(),
+        "the restored folder can be closed like any other"
+    );
+
+    // A folder that has moved or gone since is dropped for good.
+    let (view, vcx) = launch(cx, &settings_path, vanished.clone());
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.pinned_tree_root_for_testing())),
+        None,
+        "a vanished folder is not restored"
+    );
+    assert!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.tree_visible_paths_for_testing()))
+            .is_empty(),
+        "nothing is listed without a folder or a saved document"
+    );
+    let saved = std::fs::read_to_string(&settings_path).unwrap();
+    assert!(
+        !saved.contains("moved-away"),
+        "the vanished folder is dropped from the settings: {saved}"
+    );
+}
+
+/// The Save As dialog of an untitled document opens in the opened folder
+/// with「未命名.typ」suggested, a typed name without an extension gains
+/// `.typ`, and the saved file shows up in the tree at once.
+#[gpui::test]
+fn save_as_starts_in_the_opened_folder_and_completes_the_name(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("paper");
+    std::fs::create_dir(&folder).unwrap();
+
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    vcx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.pin_tree_root_for_testing(folder.clone(), cx)
+        })
+    });
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+
+    vcx.dispatch_action(tw_app::SaveAs);
+    vcx.simulate_new_path_selection(|start| {
+        assert_eq!(
+            start,
+            folder.as_path(),
+            "the dialog opens in the opened folder rather than nowhere"
+        );
+        Some(start.join("未命名"))
+    });
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+
+    let saved = folder.join("未命名.typ");
+    assert!(saved.is_file(), "the chosen name gained the .typ extension");
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.active_path_for_testing())),
+        Some(saved.clone()),
+        "the document now lives at the completed path"
+    );
+    assert!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.tree_visible_paths_for_testing()))
+            .iter()
+            .any(|path| path.ends_with("未命名.typ")),
+        "the tree lists the saved file without waiting for a repaint trigger"
+    );
+    assert!(!vcx.update(|_, cx| view.read_with(cx, |view, _| view.is_dirty())));
+}
+
+/// A document that is already on disk opens its Save As dialog in its own
+/// folder, and a name typed with an extension of its own is kept as typed.
+#[gpui::test]
+fn save_as_starts_in_the_documents_own_folder_and_keeps_a_typed_extension(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let own = dir.path().join("own");
+    let opened = dir.path().join("opened");
+    std::fs::create_dir(&own).unwrap();
+    std::fs::create_dir(&opened).unwrap();
+    let doc = own.join("doc.typ");
+    std::fs::write(&doc, "= doc\n").unwrap();
+
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    open_recent(vcx, doc.clone());
+    vcx.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.pin_tree_root_for_testing(opened.clone(), cx)
+        })
+    });
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+
+    vcx.dispatch_action(tw_app::SaveAs);
+    vcx.simulate_new_path_selection(|start| {
+        assert_eq!(
+            start,
+            own.as_path(),
+            "the document's own folder outranks the opened one"
+        );
+        Some(start.join("notes.md"))
+    });
+    vcx.run_until_parked();
+
+    assert!(
+        own.join("notes.md").is_file(),
+        "a name with its own extension is saved exactly as typed"
+    );
+    assert!(
+        !own.join("notes.md.typ").exists() && !own.join("notes.typ").exists(),
+        "nothing is appended to a completed name"
+    );
 }
 
 #[gpui::test]
