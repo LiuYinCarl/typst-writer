@@ -1,8 +1,34 @@
 //! Byte-level transports between the client and the server process.
 
 use std::io::{self, Read, Write};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
+
+/// The server is a console program, and a graphical host has no console for
+/// it to inherit: started with the default flags on Windows, every start (and
+/// every reconnect) opens a console window of its own on the desktop. This
+/// flag gives the process a console without a window; the piped stdio the
+/// protocol runs over is unaffected.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// The spawn-ready command for a server process: `program` with `args`,
+/// stdin/stdout piped, and the server's stderr — the channel LSP servers use
+/// for their own logs — going wherever `stderr` points, keeping the host
+/// process's terminal clean.
+fn server_command(program: &str, args: &[String], stderr: Stdio) -> Command {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(stderr);
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
+    command
+}
 
 /// Lock a mutex, recovering from poisoning: a panicked sibling thread must not
 /// wedge the whole client.
@@ -42,16 +68,11 @@ pub(crate) struct StdioTransport {
 }
 
 impl StdioTransport {
-    /// Spawn `program` with `args`, piping stdin/stdout. The server's
-    /// stderr — the channel LSP servers use for their own logs — goes
-    /// wherever `stderr` points, keeping the host process's terminal clean.
+    /// Spawn `program` with `args`, piping stdin/stdout. See
+    /// [`server_command`] for the stdio wiring and the Windows console
+    /// handling.
     pub(crate) fn spawn(program: &str, args: &[String], stderr: Stdio) -> io::Result<Self> {
-        let mut child = Command::new(program)
-            .args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(stderr)
-            .spawn()?;
+        let mut child = server_command(program, args, stderr).spawn()?;
         let stdin = child.stdin.take().expect("stdin was configured as piped");
         let stdout = child.stdout.take().expect("stdout was configured as piped");
         Ok(Self {

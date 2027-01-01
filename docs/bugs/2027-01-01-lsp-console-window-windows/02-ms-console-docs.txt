@@ -1,0 +1,28 @@
+Microsoft Learn, "Creation of a Console" (https://learn.microsoft.com/en-us/windows/console/creation-of-a-console), fetched 2027-01-01:
+
+  "A GUI or console process that is not currently attached to a console can use the
+  AllocConsole function to create a new console. (GUI processes are not attached to a
+  console when they are created. ...)"
+
+  "Creating a new console results in a new console window, as well as separate I/O
+  buffers for output to the screen and input from the user."
+
+Microsoft Learn, "CreateProcessW" (https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessw):
+
+  "If the dwCreationFlags parameter has a value of 0: The process inherits both the
+  error mode of the caller and the parent's console."
+
+Microsoft Learn, "Process Creation Flags" (https://learn.microsoft.com/en-us/windows/win32/procthread/process-creation-flags):
+
+  "CREATE_NO_WINDOW 0x08000000: The process is a console application that is being run
+  without a console window. Therefore, the console handle for the application is not set.
+  This flag is ignored if the application is not a console application, or if it is used
+  with either CREATE_NEW_CONSOLE or DETACHED_PROCESS."
+
+  "DETACHED_PROCESS 0x00000008: For console processes, the new process does not inherit
+  its parent's console (the default). The new process can call the AllocConsole function
+  at a later time to create a console."
+
+Chain: the release typst-writer.exe is a GUI process (no console) -> tinymist.exe is a
+console process spawned with creation flags 0 -> it cannot inherit a console -> the system
+creates one -> a visible console window.

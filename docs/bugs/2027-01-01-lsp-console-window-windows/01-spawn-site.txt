@@ -1,0 +1,39 @@
+# main @ 61d5909
+
+## crates/tw-app/src/main.rs:3 (release build is a GUI-subsystem process: no console of its own)
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+## crates/tw-lsp/src/transport.rs:48-54 (the only console-program spawn; no creation flags)
+    pub(crate) fn spawn(program: &str, args: &[String], stderr: Stdio) -> io::Result<Self> {
+        let mut child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(stderr)
+            .spawn()?;
+
+## every process spawn in the workspace (crates/)
+crates/tw-app/src/workspace.rs:2197:            let mut command = std::process::Command::new("open");
+crates/tw-app/src/workspace.rs:2203:            let mut command = std::process::Command::new("explorer");
+crates/tw-app/src/workspace.rs:2209:            let mut command = std::process::Command::new("xdg-open");
+crates/tw-app/src/workspace.rs:3453:    if let Err(error) = std::process::Command::new(program)
+crates/tw-lsp/src/transport.rs:49:        let mut child = Command::new(program)
+
+## Windows creation flags anywhere in the workspace
+(none)
+
+## reconnect policy: crates/tw-app/src/workspace/lsp_link.rs
+28:/// before each retry doubles from [`LSP_RECONNECT_BACKOFF`].
+29:const LSP_RECONNECT_MAX: u32 = 3;
+30:const LSP_RECONNECT_BACKOFF: Duration = Duration::from_secs(1);
+35:    (used < LSP_RECONNECT_MAX).then(|| LSP_RECONNECT_BACKOFF * (1 << used))
+
+## exit -> reconnect: crates/tw-app/src/workspace/lsp.rs
+260:            tw_lsp::LspEvent::Exited(reason) => {
+261-                log::info!("tw-app: tinymist exited: {reason:?}");
+262-                // Over a live connection the exit tears the link down and
+263-                // reconnects; an exit that raced a start attempt still in
+264-                // flight is only recorded by the link and handled when that
+265-                // attempt's result applies.
+266-                if self.lsp_link.note_exit() {
+267-                    self.schedule_lsp_reconnect(cx);

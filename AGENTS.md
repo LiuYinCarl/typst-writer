@@ -97,6 +97,9 @@ scripts/coverage.sh 90             # 临时提高覆盖率阈值
 - tinymist 二进制随发布产物附带：release 工作流按 `TINYMIST_VERSION` 下载并嵌入
   （macOS 在 `.app/Contents/MacOS`，Linux/Windows 与主程序同目录）；运行时经
   `tw_lsp::ServerCommand::from_environment` 优先取可执行文件同目录副本，PATH 仅作开发兜底。
+- 子进程纪律：release 版主程序是 GUI 子系统进程，Windows 上 spawn 任何控制台程序（tinymist
+  即是）都必须带 `CREATE_NO_WINDOW`（见 `tw_lsp::transport::server_command`），否则每次启动
+  与每次重连都会在桌面弹出一个终端窗口；新增 spawn 点沿用该函数或同样处理。
 - typst 编译必须运行在专用线程（comemo 记忆化是 thread-local 的），禁止在多线程间共享
   同一 World 实例并发编译。
 - 预览渲染管线：typst compile -> typst-render(Pixmap RGBA) -> GPUI RenderImage，页级缓存。
