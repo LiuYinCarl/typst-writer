@@ -1,9 +1,9 @@
-The files window-minimize.svg, window-maximize.svg, window-restore.svg and
-window-close.svg in this directory are copied verbatim from gpui-kit-assets
-1.0.0 (https://github.com/longbridge/gpui-kit, crate gpui-kit-assets, directory
-assets/icons/), the icon bundle of GPUI Kit / gpui-component. They are the
-glyphs gpui-component's TitleBar draws for the window controls on Windows
-and Linux.
+The files window-minimize.svg, window-maximize.svg, window-restore.svg,
+window-close.svg and github.svg in this directory are copied verbatim from
+gpui-kit-assets 1.0.0 (https://github.com/longbridge/gpui-kit, crate
+gpui-kit-assets, directory assets/icons/), the icon bundle of GPUI Kit /
+gpui-component. The window glyphs are the ones gpui-component's TitleBar
+draws for the window controls on Windows and Linux.
 
 The crate declares the Apache License, Version 2.0 in its metadata. A copy
 of the license is in the repository root (LICENSE, "Apache License,
@@ -16,5 +16,5 @@ WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
 License for the specific language governing permissions and limitations under
 the License.
 
-loader.svg in this directory is Lucide's "loader" and is covered by
-LICENSE-LUCIDE alongside the rest of the set.
+Every other .svg file in this directory is Lucide and covered by
+LICENSE-LUCIDE.
