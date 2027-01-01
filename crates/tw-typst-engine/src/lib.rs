@@ -93,6 +93,18 @@ impl Engine {
         self.fonts.skipped_files
     }
 
+    /// Every font family the compiler can resolve: the fonts embedded with
+    /// typst-assets plus the system and user fonts discovered in the
+    /// configured font directories. The names are exactly the family names
+    /// Typst accepts in `#set text(font: "...")`, without duplicates.
+    pub fn font_families(&self) -> Vec<String> {
+        self.fonts
+            .book
+            .families()
+            .map(|(family, _)| family.to_owned())
+            .collect()
+    }
+
     /// Update the main source file and wake the compile thread. Repeated
     /// submits merge: only the most recent source is compiled, and at most a
     /// handful of [`EngineEvent::Compiled`] events are produced per burst.
@@ -207,6 +219,26 @@ mod tests {
         let output = compile("Hello");
         fn take<T: Send + Sync>(_: &T) {}
         take(&output);
+    }
+
+    #[test]
+    fn font_families_lists_each_available_family_once() {
+        let engine = Engine::new(EngineConfig::default()).expect("engine creation");
+        let families = engine.font_families();
+        assert!(
+            families
+                .iter()
+                .any(|family| family.eq_ignore_ascii_case("Libertinus Serif")),
+            "embedded fonts must be listed: {families:?}"
+        );
+        let mut unique = families.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(
+            unique.len(),
+            families.len(),
+            "each family is listed once: {families:?}"
+        );
     }
 
     #[test]

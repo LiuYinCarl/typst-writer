@@ -66,8 +66,8 @@ use crate::title_bar::document_title;
 use crate::{
     About, AlignCenter, AlignLeft, AlignRight, BlockMath, Blockquote, BulletList, ClearFormatting,
     ClearRecentFiles, Close, CodeBlock, CursorBack, CursorForward, ExportPdf, ExportPng, Find,
-    GotoLine, GotoOutline, Heading1, Heading2, Heading3, HeadingDemote, HeadingPromote, InlineMath,
-    InsertHorizontalRule, InsertImage, InsertLink, InsertOutline, InsertTable, New,
+    FontFamily, GotoLine, GotoOutline, Heading1, Heading2, Heading3, HeadingDemote, HeadingPromote,
+    InlineMath, InsertHorizontalRule, InsertImage, InsertLink, InsertOutline, InsertTable, New,
     NewFromTemplate, Open, OpenRecent, OpenTypstDocs, OrderedList, PinPreviewEntry, PinTreeRoot,
     Quit, RefreshPreview, Replace, RevealInFinder, Save, SaveAs, SetThemeDark, SetThemeLight,
     SetThemeSystem, SplitHorizontal, SplitVertical, TextColor, ToggleAutoSave, ToggleBold,
@@ -616,6 +616,8 @@ pub struct WorkspaceView {
     pub(crate) template_picker: Option<Entity<crate::template_dialog::TemplatePicker>>,
     /// Mounted「文字颜色」palette, `None` while closed.
     pub(crate) color_palette: Option<Entity<crate::color_palette::ColorPaletteOverlay>>,
+    /// Mounted「字体」picker, `None` while closed.
+    pub(crate) font_picker: Option<Entity<crate::font_picker::FontPickerOverlay>>,
     /// Mounted「跳转到行」dialog, `None` while closed.
     pub(crate) goto_dialog: Option<Entity<crate::goto_dialog::GotoDialog>>,
     /// Mounted「插入链接」dialog, `None` while closed.
@@ -796,6 +798,7 @@ impl WorkspaceView {
             auto_saved_note_until: None,
             template_picker: None,
             color_palette: None,
+            font_picker: None,
             goto_dialog: None,
             link_dialog: None,
             table_dialog: None,
@@ -1047,6 +1050,18 @@ impl WorkspaceView {
     #[doc(hidden)]
     pub fn close_color_palette_for_testing(&mut self) {
         self.color_palette = None;
+    }
+
+    /// Test hook: close the font picker without driving its UI.
+    #[doc(hidden)]
+    pub fn close_font_picker_for_testing(&mut self) {
+        self.font_picker = None;
+    }
+
+    /// Whether the font picker is currently mounted, for UI verification.
+    #[doc(hidden)]
+    pub fn font_picker_open_for_testing(&self) -> bool {
+        self.font_picker.is_some()
     }
 
     /// Test hook: close the goto-line dialog without driving its UI.
@@ -1309,6 +1324,7 @@ impl WorkspaceView {
     pub(crate) fn modal_open(&self) -> bool {
         self.template_picker.is_some()
             || self.color_palette.is_some()
+            || self.font_picker.is_some()
             || self.goto_dialog.is_some()
             || self.link_dialog.is_some()
             || self.table_dialog.is_some()
@@ -3420,6 +3436,20 @@ impl Render for WorkspaceView {
                         .justify_center()
                         .debug_selector(|| "color-palette-overlay".into())
                         .child(palette),
+                )
+            })
+            .when_some(self.font_picker.clone(), |this, picker| {
+                this.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(gpui::black().opacity(0.35))
+                        .occlude()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .debug_selector(|| "font-picker-overlay".into())
+                        .child(picker),
                 )
             })
             .when_some(self.goto_dialog.clone(), |this, dialog| {

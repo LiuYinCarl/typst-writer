@@ -1,6 +1,7 @@
-//! Constructors of the two workspace overlays: the「新建自模板」template
-//! picker and the「文字颜色」palette, wired back into the workspace with
-//! their confirm/cancel callbacks. The openers live in `dialogs.rs`.
+//! Constructors of the workspace overlays: the「新建自模板」template picker,
+//! the「字体」picker and the「文字颜色」palette, wired back into the
+//! workspace with their confirm/cancel callbacks. The openers live in
+//! `dialogs.rs`.
 
 use super::*;
 
@@ -129,6 +130,51 @@ pub(crate) fn build_color_palette(
             if let Some(workspace) = ws_cancel.upgrade() {
                 workspace.update(cx, |this, cx| {
                     this.color_palette = None;
+                    this.focus_editor(window, cx);
+                    cx.notify();
+                });
+            }
+        })
+    })
+}
+
+/// Build the「字体」picker wired back into the workspace: choosing a family
+/// applies it to the focused document through the format primitives, closes
+/// the picker, reports the change and returns focus to the editor;
+/// cancelling just closes and refocuses the editor.
+pub(crate) fn build_font_picker(
+    workspace: gpui::WeakEntity<WorkspaceView>,
+    fonts: Vec<String>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<crate::font_picker::FontPickerOverlay> {
+    let ws_apply = workspace.clone();
+    let ws_cancel = workspace;
+    cx.new(|picker_cx| {
+        crate::font_picker::FontPickerOverlay::new(
+            picker_cx,
+            window,
+            fonts,
+            move |family, window, cx| {
+                if let Some(workspace) = ws_apply.upgrade() {
+                    workspace.update(cx, |this, cx| {
+                        this.font_picker = None;
+                        this.apply_font_family(&family, window, cx);
+                        this.show_command_notice(
+                            format!("已设置字体：{family}"),
+                            NoticeKind::Info,
+                            cx,
+                        );
+                        this.focus_editor(window, cx);
+                        cx.notify();
+                    });
+                }
+            },
+        )
+        .with_on_cancel(move |window, cx| {
+            if let Some(workspace) = ws_cancel.upgrade() {
+                workspace.update(cx, |this, cx| {
+                    this.font_picker = None;
                     this.focus_editor(window, cx);
                     cx.notify();
                 });

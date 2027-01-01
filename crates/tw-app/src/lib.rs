@@ -8,6 +8,7 @@ pub mod color_palette;
 pub mod controls;
 pub mod diagnostics_panel;
 pub mod export;
+pub mod font_picker;
 pub mod goto_dialog;
 pub mod link_dialog;
 pub mod logger;
@@ -130,6 +131,9 @@ actions!(
         // Real: the text color palette (see workspace/dialogs.rs and
         // color_palette.rs).
         TextColor,
+        // Real: the font family picker over the engine's available fonts
+        // (see workspace/dialogs.rs and font_picker.rs).
+        FontFamily,
         // Real: insert commands; the table and link ones open dialogs first
         // (see workspace/dialogs.rs).
         InlineMath,
@@ -422,6 +426,7 @@ pub fn app_menus(
                         MenuItem::action("右对齐", AlignRight),
                     ],
                 }),
+                MenuItem::action("字体…", FontFamily),
                 MenuItem::action("文字颜色…", TextColor),
             ],
         },
@@ -812,6 +817,7 @@ mod tests {
             "居中",
             "左对齐",
             "右对齐",
+            "字体…",
             "文字颜色…",
             "行内公式",
             "独立公式",
