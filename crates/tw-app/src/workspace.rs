@@ -47,6 +47,7 @@ use gpui_base::motion::{Presence, Transition};
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Editor, EditorState, InputEvent, InputState};
 use gpui_component::tab::{Tab, TabBar};
+use gpui_component::text::TextViewState;
 use gpui_component::{
     ActiveTheme, Selectable as _, Sizable as _, WindowExt as _, h_flex, h_resizable,
     resizable_panel, v_flex,
@@ -471,7 +472,7 @@ impl OpenDocument {
     }
 
     /// The document's current text snapshot.
-    fn editor_text(&self, cx: &App) -> String {
+    pub(crate) fn editor_text(&self, cx: &App) -> String {
         self.editor.read(cx).value().to_string()
     }
 }
@@ -678,6 +679,10 @@ pub struct WorkspaceView {
     pub(crate) tree_highlight: Option<PathBuf>,
     /// The tree row whose name is being typed inline, while one is.
     pub(crate) tree_naming: Option<TreeNaming>,
+    /// The rendered Markdown preview state and the path it was built for,
+    /// rebuilt when the preview entry moves to another document.
+    pub(crate) markdown_view: Option<Entity<TextViewState>>,
+    pub(crate) markdown_view_source: Option<PathBuf>,
     /// How the tree's delete command removes a path; the system trash,
     /// swapped for a plain removal in tests.
     pub(crate) trash_delete: TrashFn,
@@ -852,6 +857,8 @@ impl WorkspaceView {
             tree_model: crate::tree_panel::TreeModel::default(),
             tree_highlight: None,
             tree_naming: None,
+            markdown_view: None,
+            markdown_view_source: None,
             trash_delete: file_ops::move_to_trash,
             outline_open: false,
             window_title: String::new(),
@@ -1324,14 +1331,14 @@ impl WorkspaceView {
 
     /// Which kind of source the current preview entry holds: the pinned
     /// document's while a pin is set, the focused document's otherwise.
-    fn entry_kind(&self) -> DocumentKind {
+    pub(crate) fn entry_kind(&self) -> DocumentKind {
         self.entry_doc().kind
     }
 
     /// The preview entry's document: the pinned one while it is open, the
     /// focused one otherwise. A pin pointing at a file no tab holds has no
     /// in-memory document; the fallback stays the focused one.
-    fn entry_doc(&self) -> &OpenDocument {
+    pub(crate) fn entry_doc(&self) -> &OpenDocument {
         match self.pinned_doc_index() {
             Some(ix) => &self.documents[ix],
             None => self.focus_doc(),

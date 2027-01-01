@@ -87,6 +87,110 @@ fn typst_only_commands_refuse_a_markdown_document(cx: &mut TestAppContext) {
     );
 }
 
+/// A Markdown document's preview renders the document directly: the pane
+/// carries the markdown view instead of page images, the footer names the
+/// format, and edits show up without a compile round-trip.
+#[gpui::test]
+fn the_preview_renders_a_markdown_document_directly(cx: &mut TestAppContext) {
+    let (_dir, doc) = folder_with_notes();
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    open_recent(vcx, doc.clone());
+    let _ = draw(vcx);
+    assert!(
+        vcx.debug_bounds("markdown-preview").is_some(),
+        "the pane renders the Markdown view"
+    );
+    assert!(
+        vcx.debug_bounds("preview-content").is_none(),
+        "no page pipeline content is mounted"
+    );
+    assert!(vcx.debug_bounds("preview-footer").is_some());
+
+    // An edit lands in the rendered view through the incremental text
+    // update; the compile state never spins.
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.editor_entity().update(cx, |editor, cx| {
+                editor.insert("\n\n## 新章节\n".to_string(), window, cx)
+            });
+        })
+    });
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    assert!(vcx.debug_bounds("markdown-preview").is_some());
+    assert!(
+        matches!(
+            vcx.update(|_, cx| view.read_with(cx, |view, _| view.compile_status_for_testing())),
+            tw_app::workspace::CompileStatus::Ok(_)
+        ),
+        "the entry stays terminal across edits"
+    );
+}
+
+/// Pinning the Markdown entry keeps the preview on it even after switching
+/// to a Typst tab.
+#[gpui::test]
+fn the_markdown_preview_follows_the_pinned_entry(cx: &mut TestAppContext) {
+    use tw_app::PinPreviewEntry;
+    let dir = tempfile::tempdir().unwrap();
+    let md = dir.path().join("notes.md");
+    std::fs::write(&md, "# 笔记\n正文\n").unwrap();
+    let typ = dir.path().join("doc.typ");
+    std::fs::write(&typ, "= 一级\n正文\n").unwrap();
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    open_recent(vcx, md.clone());
+    open_recent(vcx, typ.clone());
+    let _ = draw(vcx);
+    assert!(
+        vcx.debug_bounds("markdown-preview").is_none()
+            && vcx.debug_bounds("preview-content").is_some(),
+        "the Typst tab shows the paged pipeline"
+    );
+
+    // The initial demo tab makes the indices unpredictable; find them by
+    // label instead.
+    let labels = vcx.update(|_, cx| view.read_with(cx, |view, _| view.tab_labels_for_testing()));
+    let md_ix = labels
+        .iter()
+        .position(|l| l.contains("notes"))
+        .expect("md tab");
+    let typ_ix = labels
+        .iter()
+        .position(|l| l.contains("doc"))
+        .expect("typ tab");
+
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.switch_to_tab_for_testing(md_ix, window, cx)
+        })
+    });
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    assert!(vcx.debug_bounds("markdown-preview").is_some());
+
+    vcx.dispatch_action(PinPreviewEntry);
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.pinned_entry_for_testing())),
+        Some(md.clone()),
+        "the Markdown entry is pinned"
+    );
+
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.switch_to_tab_for_testing(typ_ix, window, cx)
+        })
+    });
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    assert!(
+        vcx.debug_bounds("markdown-preview").is_some(),
+        "the pinned Markdown entry keeps the pane on Markdown"
+    );
+}
+
 /// Saving a Typst document under a `.md` name moves it to the Markdown
 /// kind: the grammar, the outline and the pipelines all follow, without a
 /// restart.
