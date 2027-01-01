@@ -23,9 +23,9 @@ impl WorkspaceView {
         let compile_failed = matches!(entry_status, CompileStatus::Failed(_));
         // Three states the user can tell apart: starting up (with the retry
         // count once reconnects are involved), connected, and out for good
-        // with the reason. Readiness for requests is `lsp_bridge_ready`;
+        // with the reason. Readiness for requests is `LspLink::is_ready`;
         // this reports where the server is on that way.
-        let (lsp_color, lsp_text) = match &self.lsp_status {
+        let (lsp_color, lsp_text) = match self.lsp_link.status() {
             crate::providers::LspStatus::Ready => (theme.success, "tinymist 已连接".to_string()),
             crate::providers::LspStatus::Connecting { attempt } => (
                 theme.muted_foreground,

@@ -46,7 +46,7 @@ impl ConnectedLsp {
 }
 
 /// User-visible language-server availability, reported by the status bar.
-/// `lsp_bridge_ready` answers "can requests go out"; this answers "what is
+/// `LspLink::is_ready` answers "can requests go out"; this answers "what is
 /// the server doing" for the three states the user can tell apart.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LspStatus {
