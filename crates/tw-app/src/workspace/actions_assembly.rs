@@ -96,7 +96,9 @@ impl WorkspaceView {
                 cx.listener(|this, _: &ToggleSymbols, window, cx| this.toggle_symbols(window, cx)),
             )
             .on_action(cx.listener(|this, _: &ToggleTree, window, cx| this.toggle_tree(window, cx)))
-            .on_action(cx.listener(|this, _: &PinTreeRoot, _, cx| this.handle_pin_tree_root(cx)))
+            .on_action(cx.listener(|this, _: &PinTreeRoot, window, cx| {
+                this.handle_pin_tree_root(window, cx)
+            }))
             .on_action(cx.listener(|this, _: &UnpinTreeRoot, _, cx| this.unpin_tree_root(cx)))
             .on_action(
                 cx.listener(|this, _: &ToggleDiagnostics, _, cx| this.toggle_diagnostics(cx)),

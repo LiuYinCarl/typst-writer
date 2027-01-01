@@ -633,10 +633,11 @@ pub struct WorkspaceView {
     /// path on the next launch would silently re-target the preview at a
     /// file the user may no longer have open.
     pub(crate) pinned_entry: Option<PathBuf>,
-    /// Folder the directory tree is pinned to by hand (「固定目录树根…」),
-    /// sitting above the pinned entry and the active document in the tree
-    /// root's priority chain. Window-session state like [`Self::pinned_entry`]:
-    /// it names one folder of one editing session and is not persisted.
+    /// The folder opened with「打开目录…」, sitting above the pinned entry
+    /// and the active document in the tree root's priority chain. Unlike
+    /// [`Self::pinned_entry`] it outlives the session: [`Self::save_settings`]
+    /// mirrors it into [`Settings::workspace_folder`], which the next launch
+    /// restores while the folder still exists.
     pub(crate) pinned_tree_root: Option<PathBuf>,
     /// Compile artifacts of a pinned entry whose tab is closed. Such an
     /// entry compiles from disk, and no [`OpenDocument`] exists to carry its
@@ -678,10 +679,20 @@ impl WorkspaceView {
         settings_path: Option<PathBuf>,
         usage_path: Option<PathBuf>,
     ) -> Self {
-        let app_settings = settings_path
+        let mut app_settings = settings_path
             .as_deref()
             .map(settings::load)
             .unwrap_or_default();
+        // The folder opened last time comes back as the tree root while it
+        // still exists; one that has moved or gone since is forgotten for
+        // good, so the settings never name a folder the tree is not at.
+        let remembered_folder = app_settings.workspace_folder.take();
+        let workspace_folder = remembered_folder
+            .as_ref()
+            .filter(|dir| dir.is_dir())
+            .cloned();
+        let workspace_folder_gone = remembered_folder.is_some() && workspace_folder.is_none();
+        app_settings.workspace_folder = workspace_folder.clone();
         let usage = usage_path
             .as_deref()
             .map(tw_symbols::UsageStore::load)
@@ -782,7 +793,7 @@ impl WorkspaceView {
             outline_open: false,
             window_title: String::new(),
             pinned_entry: None,
-            pinned_tree_root: None,
+            pinned_tree_root: workspace_folder,
             pinned_artifacts: CompileArtifacts::pending(),
             latest_submission: default_submission,
             document_generation: 0,
@@ -792,10 +803,13 @@ impl WorkspaceView {
         };
         this.subscribe_document(0, cx);
 
-        // Prune stale recent entries once at startup. The disk is only
-        // touched when the loaded list was non-empty and pruning actually
-        // removed something, so a clean start never writes.
-        if !this.settings.recent_files.is_empty() && this.settings.prune_recent_files() {
+        // Prune stale recent entries once at startup, and drop a remembered
+        // folder that no longer exists. The disk is only touched when the
+        // loaded list was non-empty and pruning actually removed something,
+        // or the folder was dropped, so a clean start never writes.
+        let pruned_recents =
+            !this.settings.recent_files.is_empty() && this.settings.prune_recent_files();
+        if pruned_recents || workspace_folder_gone {
             this.save_settings();
         }
         // Rebuild the menus from the loaded settings so the「打开最近」
@@ -1335,11 +1349,18 @@ impl WorkspaceView {
         self.pinned_entry.clone()
     }
 
-    /// The folder the directory tree is manually pinned to, exposed for UI
-    /// verification of the「固定目录树根」chain.
+    /// The folder opened with「打开目录…」, exposed for UI verification of
+    /// the tree-root chain.
     #[doc(hidden)]
     pub fn pinned_tree_root_for_testing(&self) -> Option<PathBuf> {
         self.pinned_tree_root.clone()
+    }
+
+    /// Path of the document on screen, exposed for UI verification of the
+    /// save paths.
+    #[doc(hidden)]
+    pub fn active_path_for_testing(&self) -> Option<PathBuf> {
+        self.active_doc().file_path.clone()
     }
 
     /// Error and warning counts for whichever diagnostics source is live,
@@ -2218,10 +2239,10 @@ impl WorkspaceView {
         .detach();
     }
 
-    /// The「固定目录树根…」command: choose a folder and root the directory
-    /// tree at it for the rest of the session, above the pinned entry and
-    /// the active document. Canceling the dialog changes nothing.
-    pub fn handle_pin_tree_root(&mut self, cx: &mut Context<Self>) {
+    /// The「打开目录…」command: choose a folder and root the directory
+    /// tree at it, above the pinned entry and the active document, for this
+    /// session and the next ones. Canceling the dialog changes nothing.
+    pub fn handle_pin_tree_root(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.modal_open() {
             return;
         }
@@ -2231,14 +2252,14 @@ impl WorkspaceView {
             multiple: false,
             prompt: None,
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(paths))) = task.await else {
                 return;
             };
             let Some(dir) = paths.into_iter().next() else {
                 return;
             };
-            this.update(cx, |this, cx| this.pin_tree_root_to(dir, cx))
+            this.update_in(cx, |this, window, cx| this.open_folder(dir, window, cx))
                 .ok();
         })
         .detach();
@@ -2365,12 +2386,11 @@ impl WorkspaceView {
                     None => {
                         // Untitled: ask for a destination. Cancelling the prompt
                         // aborts the whole quit so nothing is dropped silently.
-                        let Ok(task) = this
-                            .update_in(cx, |_, _, cx| cx.prompt_for_new_path(Path::new(""), None))
+                        let Ok(task) = this.update_in(cx, |this, _, cx| this.prompt_save_as(cx))
                         else {
                             return;
                         };
-                        let Ok(Ok(Some(path))) = task.await else {
+                        let Some(path) = task.await else {
                             this.update_in(cx, |this, window, cx| {
                                 this.focus_editor(window, cx);
                                 cx.notify();

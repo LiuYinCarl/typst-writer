@@ -335,9 +335,9 @@ use crate::workspace::WorkspaceView;
 
 impl WorkspaceView {
     /// The directory the tree is rooted at, in strict priority order: the
-    /// folder pinned by hand through「固定目录树根…」while it still exists
-    /// on disk; else the pinned preview entry's folder while the pin exists
-    /// and its file still sits on disk; else the active document's folder.
+    /// folder opened with「打开目录…」while it still exists on disk; else
+    /// the pinned preview entry's folder while the pin exists and its file
+    /// still sits on disk; else the active document's folder.
     /// A stale manual pin (its folder deleted) falls through to the
     /// automatic semantics, the same way a deleted pinned entry does, so a
     /// removed folder never leaves the tree empty on purpose. Without any
@@ -360,12 +360,11 @@ impl WorkspaceView {
             .map(Path::to_path_buf)
     }
 
-    /// The「固定目录树根…」core, shared by the directory chooser and the
-    /// tests: root the tree at `dir` for the rest of the session, above the
-    /// pinned entry and the active document. The pin is deliberately a
-    /// window-session state like `pinned_entry`: it names one folder of one
-    /// editing session, and restoring it on the next launch would point the
-    /// tree at a directory the user may no longer care about.
+    /// The「打开目录…」core, shared by the directory chooser, the empty
+    /// tree's button, the tests and the agent command: root the tree at
+    /// `dir`, above the pinned entry and the active document, and remember
+    /// the folder ([`Settings::workspace_folder`]) so the next launch opens
+    /// it again while it still exists.
     pub(crate) fn pin_tree_root_to(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
         if self.modal_open() {
             return;
@@ -373,13 +372,30 @@ impl WorkspaceView {
         if self.pinned_tree_root.as_deref() == Some(dir.as_path()) {
             return;
         }
-        self.pinned_tree_root = Some(dir);
+        self.pinned_tree_root = Some(dir.clone());
+        self.settings.workspace_folder = Some(dir);
+        self.save_settings();
         cx.notify();
     }
 
-    /// The「解除固定目录树根」command and tree-header button: drop the
-    /// manual pin so the root falls back to the pinned entry, then the
-    /// active document. Re-rooting happens on the next render through
+    /// The「打开目录…」command once a folder is chosen: root the tree there
+    /// and bring the tree panel up, since a folder one cannot see is of no
+    /// use.
+    pub(crate) fn open_folder(
+        &mut self,
+        dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pin_tree_root_to(dir, cx);
+        if !self.settings.tree_visible {
+            self.set_tree_visible(true, window, cx);
+        }
+    }
+
+    /// The「关闭目录」command and tree-header button: forget the opened
+    /// folder so the root falls back to the pinned entry, then the active
+    /// document. Re-rooting happens on the next render through
     /// [`Self::sync_tree`], like every other root change.
     pub(crate) fn unpin_tree_root(&mut self, cx: &mut Context<Self>) {
         if self.modal_open() {
@@ -388,6 +404,8 @@ impl WorkspaceView {
         if self.pinned_tree_root.take().is_none() {
             return;
         }
+        self.settings.workspace_folder = None;
+        self.save_settings();
         cx.notify();
     }
 
@@ -409,9 +427,10 @@ impl WorkspaceView {
     }
 
     /// Keep the model and its mirror in the shared tree state in step with
-    /// the tree root (the pinned entry's folder when one holds, the active
-    /// document's otherwise): a new folder becomes the root, a tab switch
-    /// moves the highlight (loading whatever the path needs).
+    /// the tree root (the opened folder when there is one, else the pinned
+    /// entry's folder, else the active document's): a new folder becomes
+    /// the root, a tab switch moves the highlight (loading whatever the path
+    /// needs).
     pub(crate) fn sync_tree(&mut self, cx: &mut Context<Self>) {
         let root = self.tree_root_dir();
         let mut root_moved = false;
@@ -607,7 +626,7 @@ impl WorkspaceView {
                                 .xsmall()
                                 .debug_selector(|| "tree-unpin".to_string())
                                 .icon(Lucide::PinOff)
-                                .tooltip("解除固定目录树根")
+                                .tooltip("关闭目录")
                                 .on_click(cx.listener(|this, _, _, cx| this.unpin_tree_root(cx))),
                         )
                     })
@@ -633,15 +652,29 @@ impl WorkspaceView {
                     ),
             );
         if empty {
+            // No folder to show yet: offer the way in instead of only
+            // describing it. Opening a single file roots the tree at that
+            // file's folder by itself.
             panel = panel.child(
                 v_flex()
                     .flex_1()
                     .items_center()
                     .justify_center()
+                    .gap(px(10.0))
                     .px(px(16.0))
                     .text_size(px(SMALL_TEXT))
                     .text_color(theme.muted_foreground)
-                    .child("保存文档后显示所在目录"),
+                    .child("打开一个目录，在这里浏览和新建文件")
+                    .child(
+                        Button::new("tree-open-folder")
+                            .outline()
+                            .small()
+                            .debug_selector(|| "tree-open-folder".to_string())
+                            .label("打开目录…")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.handle_pin_tree_root(window, cx)
+                            })),
+                    ),
             );
         } else {
             panel = panel.child(

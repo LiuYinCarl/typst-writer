@@ -22,7 +22,7 @@
 | `text-color` | --named <值>（可选） --hex <值>（可选） --clear | 包裹/清除文字颜色（替代颜色调色板）：--named red / --hex ff5500 / --clear 三选一 | `typst_writer::TextColor` |
 | `export-pdf` | --out <值> --timeout <值>（可选） | 重新编译预览入口并把 PDF 写到指定路径（替代「导出 PDF…」对话框；异步，回复随完成送达；--timeout 秒数默认 60） | `typst_writer::ExportPdf` |
 | `export-png` | --dir <值> --overwrite | 重新编译预览入口并把每页 PNG 写到目录；目标目录已有同名文件时需 --overwrite | `typst_writer::ExportPng` |
-| `pin-tree-root` | --dir <值> | 把目录树根固定到指定目录（替代目录选择对话框） | `typst_writer::PinTreeRoot` |
+| `pin-tree-root` | --dir <值> | 打开指定目录：目录树以它为根并记住它，下次启动恢复（替代「打开目录…」的目录选择对话框） | `typst_writer::PinTreeRoot` |
 | `new-from-template` | --id <值> | 按模板新建文档（先 `agent templates` 查 id） | `typst_writer::NewFromTemplate` |
 | `quit` | --force | 退出应用；有未保存文档时默认拒绝并列出它们，--force 才真正退出 | `typst_writer::Quit` |
 | `text` | --raw | 焦点文档的当前缓冲文本（--raw 由客户端原样输出，便于管道） | — |

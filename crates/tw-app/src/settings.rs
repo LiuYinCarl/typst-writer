@@ -73,6 +73,11 @@ pub struct Settings {
     pub symbols_visible: bool,
     /// Whether the directory tree sidebar is open over the source editor.
     pub tree_visible: bool,
+    /// The folder opened with「打开目录…」, which the directory tree is
+    /// rooted at on the next launch while the folder still exists. `None`
+    /// when no folder is open and the tree follows the active document's
+    /// folder instead.
+    pub workspace_folder: Option<PathBuf>,
     /// Whether the two split editor groups stack vertically (the first
     /// group on top) instead of side by side. Only shapes the editor area's
     /// group containers; the preview keeps its own side setting.
@@ -122,6 +127,7 @@ impl Default for Settings {
             editor_zoom: 1.0,
             symbols_visible: false,
             tree_visible: true,
+            workspace_folder: None,
             split_vertical: false,
             theme_mode: ThemeModeSetting::System,
             live_preview: true,
@@ -182,6 +188,14 @@ impl Settings {
             self.document_view_overrides.push(entry);
         }
         self.document_view_overrides.truncate(MAX_VIEW_OVERRIDES);
+        // A hand-edited empty string names no folder.
+        if self
+            .workspace_folder
+            .as_ref()
+            .is_some_and(|folder| folder.as_os_str().is_empty())
+        {
+            self.workspace_folder = None;
+        }
         self
     }
 
@@ -357,6 +371,7 @@ fn parse(text: &str) -> (Settings, Vec<String>) {
         editor_zoom: file.field("editor_zoom", defaults.editor_zoom, plain),
         symbols_visible: file.field("symbols_visible", defaults.symbols_visible, plain),
         tree_visible: file.field("tree_visible", defaults.tree_visible, plain),
+        workspace_folder: file.field("workspace_folder", defaults.workspace_folder, plain),
         split_vertical: file.field("split_vertical", defaults.split_vertical, plain),
         theme_mode: file.field("theme_mode", defaults.theme_mode, plain),
         live_preview: file.field("live_preview", defaults.live_preview, plain),
@@ -458,6 +473,7 @@ mod tests {
             editor_zoom: 1.2,
             symbols_visible: true,
             tree_visible: false,
+            workspace_folder: Some(PathBuf::from("/tmp/paper")),
             split_vertical: true,
             theme_mode: ThemeModeSetting::Dark,
             live_preview: false,
@@ -573,6 +589,21 @@ mod tests {
             );
             assert_eq!(settings, Settings::default(), "{name} alone falls back");
         }
+    }
+
+    /// The remembered folder is optional on disk: absent and `null` both
+    /// read as no folder, a path reads as itself, and an empty string names
+    /// nothing.
+    #[test]
+    fn workspace_folder_reads_from_absent_null_and_path() {
+        let read = |text: &str| parse(text).0.workspace_folder;
+        assert_eq!(read("{}"), None);
+        assert_eq!(read(r#"{"workspace_folder": null}"#), None);
+        assert_eq!(
+            read(r#"{"workspace_folder": "/tmp/notes"}"#),
+            Some(PathBuf::from("/tmp/notes"))
+        );
+        assert_eq!(read(r#"{"workspace_folder": ""}"#), None);
     }
 
     #[test]

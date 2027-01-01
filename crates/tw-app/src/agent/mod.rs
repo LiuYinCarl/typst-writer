@@ -185,7 +185,7 @@ pub(crate) const COMMANDS: &[CommandDef] = &[
     ),
     def(
         "pin-tree-root",
-        "把目录树根固定到指定目录（替代目录选择对话框）",
+        "打开指定目录：目录树以它为根并记住它，下次启动恢复（替代「打开目录…」的目录选择对话框）",
         &[arg("dir", true, true)],
         Some("typst_writer::PinTreeRoot"),
     ),
