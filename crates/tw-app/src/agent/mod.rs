@@ -943,7 +943,7 @@ fn status(this: &WorkspaceView) -> Value {
         "split_open": this.split_open,
         "split_vertical": this.settings.split_vertical,
         "pinned_preview_entry": this.pinned_entry,
-        "lsp_status": format!("{:?}", this.lsp_status),
+        "lsp_status": format!("{:?}", this.lsp_link.status()),
         "compile": compile,
         "settings": {
             "live_preview": this.settings.live_preview,

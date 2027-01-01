@@ -17,6 +17,13 @@
 //! types. The group handlers — tabs, save, pins, split, the language-server
 //! link, view switches — live in the `workspace/` submodules through the
 //! same `impl WorkspaceView` pattern.
+//!
+//! State with invariants of its own is gathered into sub-structures rather
+//! than loose fields: `Generation` (`workspace/generation.rs`) guards every
+//! scheduled follow-up that a newer event may supersede, and `LspLink`
+//! (`workspace/lsp_link.rs`) owns the language-server connection together
+//! with the start-attempt bookkeeping that keeps a superseded attempt from
+//! acting.
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -78,6 +85,7 @@ pub(crate) mod generation;
 pub(crate) mod image_assets;
 pub(crate) use generation::Generation;
 mod lsp;
+mod lsp_link;
 mod pane_flip;
 mod pane_visibility;
 mod pickers;
@@ -92,10 +100,11 @@ use self::cursor_history::CURSOR_HISTORY_LIMIT;
 use self::cursor_history::CursorHistory;
 use self::external_change::DiskSnapshot;
 pub use self::external_change::EXTERNAL_CHANGE_POLL;
-// Test seam for the language-server startup (see the function's docs).
 #[cfg(test)]
 use self::external_change::{disk_differs, snapshot_differs};
+// Test seam for the language-server startup (see the function's docs).
 pub use self::lsp::set_lsp_server_command_for_testing;
+pub(crate) use self::lsp_link::LspLink;
 pub(crate) use self::pane_flip::{
     PaneSlot, draggable_preview_footer, pane_flip_drop_target, pane_flip_highlight,
 };
@@ -543,20 +552,10 @@ pub struct WorkspaceView {
     pub(crate) secondary_cursor_status: Entity<CursorStatus>,
     pub(crate) symbol_query: Entity<InputState>,
     pub(crate) engine: Arc<Engine>,
-    pub(crate) lsp: Option<crate::providers::ConnectedLsp>,
-    pub(crate) lsp_bridge_ready: bool,
-    /// What the status bar reports about the language server.
-    pub(crate) lsp_status: crate::providers::LspStatus,
-    /// Bumped on every start attempt so a late `initialize` result or a
-    /// stale reconnect timer cannot act on a superseded attempt.
-    pub(crate) lsp_generation: u64,
-    /// Automatic reconnects already spent on the current outage; reset to
-    /// zero by every successful connect.
-    pub(crate) lsp_reconnects_used: u32,
-    /// Set when the server exited while a start attempt was still running:
-    /// that attempt's result is still applied, but must not end in a ready
-    /// state pointing at a dead process.
-    pub(crate) lsp_saw_exit: bool,
+    /// The language-server link: the live connection plus the start-attempt
+    /// bookkeeping (attempt tokens, reconnect budget, exit races). Every
+    /// transition goes through its methods; see [`lsp_link::LspLink`].
+    pub(crate) lsp_link: LspLink,
     pub(crate) preview_width: Arc<Mutex<Option<gpui::Pixels>>>,
     pub(crate) page_bounds: Arc<Mutex<Vec<Option<gpui::Bounds<Pixels>>>>>,
     /// Scroll state of the preview viewport; the cursor follow drives it
@@ -748,12 +747,7 @@ impl WorkspaceView {
             secondary_cursor_status,
             symbol_query,
             engine,
-            lsp: None,
-            lsp_bridge_ready: false,
-            lsp_status: crate::providers::LspStatus::Connecting { attempt: 1 },
-            lsp_generation: 0,
-            lsp_reconnects_used: 0,
-            lsp_saw_exit: false,
+            lsp_link: LspLink::new(),
             page_bounds: Arc::new(Mutex::new(Vec::new())),
             preview_scroll: gpui::ScrollHandle::new(),
             synced_cursor_byte: None,
@@ -1221,7 +1215,7 @@ impl WorkspaceView {
                     // Squiggles only when the compiled entry describes the
                     // text on screen: the pinned entry's diagnostics speak
                     // another file's byte space.
-                    if !this.lsp_bridge_ready && this.entry_on_active_tab() {
+                    if !this.lsp_link.is_ready() && this.entry_on_active_tab() {
                         let ix = this.focus_doc_index();
                         let text = this.documents[ix].editor_text(cx);
                         this.apply_doc_diagnostics(ix, &text, cx);
@@ -1388,7 +1382,7 @@ impl WorkspaceView {
         match self.pinned_doc_index() {
             Some(ix) => {
                 let doc = &self.documents[ix];
-                if self.lsp_bridge_ready {
+                if self.lsp_link.is_ready() {
                     for entry in &doc.lsp_diagnostics {
                         counts.add(entry.severity);
                     }
@@ -1403,7 +1397,7 @@ impl WorkspaceView {
             }
             None => {
                 let doc = self.focus_doc();
-                if self.lsp_bridge_ready {
+                if self.lsp_link.is_ready() {
                     for entry in &doc.lsp_diagnostics {
                         counts.add(entry.severity);
                     }
@@ -1448,7 +1442,7 @@ impl WorkspaceView {
             {
                 self.submit_entry(cx);
             }
-            if let Some(lsp) = self.lsp.as_ref() {
+            if let Some(lsp) = self.lsp_link.connected() {
                 lsp.client
                     .did_change(&self.documents[ix].lsp_uri, version as i32, &text);
             }
@@ -1465,7 +1459,7 @@ impl WorkspaceView {
                     .get(ix)
                     .is_some_and(|doc| doc.changed_version == version)
                     && ix == this.focus_doc_index()
-                    && !this.lsp_bridge_ready
+                    && !this.lsp_link.is_ready()
                 {
                     let text = this.documents[ix].editor_text(cx);
                     this.apply_doc_diagnostics(ix, &text, cx);
@@ -1513,7 +1507,7 @@ impl WorkspaceView {
     /// [`Self::entry_on_doc`]).
     fn apply_doc_diagnostics(&mut self, ix: usize, text: &str, cx: &mut Context<Self>) {
         let doc = &self.documents[ix];
-        let source = if self.lsp_bridge_ready {
+        let source = if self.lsp_link.is_ready() {
             doc.lsp_diagnostics
                 .iter()
                 .map(|d| (d.range, d.message.clone(), d.severity))
@@ -2665,7 +2659,7 @@ impl WorkspaceView {
     /// attached, exposed for UI verification of the completion round trip.
     #[doc(hidden)]
     pub fn lsp_ready(&self) -> bool {
-        self.lsp_bridge_ready
+        self.lsp_link.is_ready()
     }
 
     /// Shut the language server down through its own `shutdown`/`exit`
@@ -2674,7 +2668,7 @@ impl WorkspaceView {
     /// verification of that recovery.
     #[doc(hidden)]
     pub fn shutdown_language_server(&self) {
-        if let Some(lsp) = self.lsp.as_ref() {
+        if let Some(lsp) = self.lsp_link.connected() {
             lsp.client.shutdown_exit();
         }
     }
@@ -3170,7 +3164,7 @@ impl WorkspaceView {
         // focused document and nothing changes.
         if let Some(ix) = self.pinned_doc_index() {
             let doc = &self.documents[ix];
-            if self.lsp_bridge_ready {
+            if self.lsp_link.is_ready() {
                 // The language server reports the entry file only; the
                 // engine's other-file diagnostics are appended so imported
                 // files stay actionable.
@@ -3200,7 +3194,7 @@ impl WorkspaceView {
             });
         }
         let doc = self.focus_doc();
-        if self.lsp_bridge_ready {
+        if self.lsp_link.is_ready() {
             let mut entries = doc.lsp_diagnostics.clone();
             entries.extend(cross_file_engine_entries(
                 &doc.engine_diagnostics,
