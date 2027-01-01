@@ -27,6 +27,7 @@ const LSP_RECONNECT_FIRST_WAIT: Duration = Duration::from_secs(1);
 /// race a fast real server: the assertion window is microseconds, the
 /// delay is a third of a second. Later readiness polls run on generous
 /// timeouts, so the extra third of a second is invisible to them.
+#[cfg(unix)]
 fn slow_tinymist_command() -> tw_lsp::ServerCommand {
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("slow-tinymist");
@@ -68,6 +69,7 @@ fn poll_until(
 /// after `with_storage` returns the server is not ready yet (the old code
 /// ran the blocking initialize inline, so this reads ready immediately),
 /// and the server then comes up on its own.
+#[cfg(unix)]
 #[gpui::test]
 fn startup_does_not_block_and_becomes_ready(cx: &mut TestAppContext) {
     if !tinymist_on_path() {

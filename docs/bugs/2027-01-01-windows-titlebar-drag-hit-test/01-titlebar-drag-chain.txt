@@ -1,0 +1,55 @@
+根因链路（均为依赖源码原文摘录，行号对应 crates.io 上的锁定版本）：
+
+1. gpui-component 1.0.0 src/title_bar.rs:581-612
+   TitleBar 把调用方的全部 children 放进一个 id="bar" 的 h_flex，并对这个容器设置
+   WindowControlArea::Drag；应用的 toolbar 正是作为 TitleBar 的 child 传入
+   （crates/tw-app/src/title_bar.rs 旧实现：TitleBar::new()...child(title)...child(self.render_toolbar(cx))）。
+
+       .child(
+           h_flex()
+               .id("bar")
+               ...
+               .when(!is_web, |this| {
+                   this.window_control_area(WindowControlArea::Drag)
+                   ...
+               })
+               .children(self.children),
+       )
+
+2. gpui 0.3.0 src/window.rs:1185-1207
+   Frame::hit_test 逆序遍历所有 hitbox，把包含指针位置的 hitbox 全部放入 ids
+   （祖先容器与子按钮都在内）：
+
+       for hitbox in self.hitboxes.iter().rev() {
+           let bounds = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
+           if bounds.contains(&position) {
+               hit_test.ids.push(hitbox.id);
+               ...
+           }
+       }
+
+3. gpui 0.3.0 src/window.rs:2594-2614
+   Windows 命中测试回调只检查 Drag 容器的 hitbox id 是否在 ids 中，在即返回 Drag；
+   不排除指针正落在其子按钮上的情况：
+
+       for (area, hitbox) in &window.rendered_frame.window_control_hitboxes {
+           if window.mouse_hit_test.ids.contains(&hitbox.id) {
+               return Some(*area);
+           }
+       }
+
+4. gpui_platform_windows 0.3.0 src/events.rs:978-1003
+   WM_NCHITTEST 把 Drag 翻译成 HTCAPTION：
+
+       WindowControlArea::Drag if self.is_movable => Some(HTCAPTION as _),
+
+5. gpui_platform_windows 0.3.0 src/events.rs:119-136, 1069-1114
+   工具栏上的点击因此以 WM_NCLBUTTONDOWN(HTCAPTION) 到达；GPUI 派发 MouseDown 后，
+   Button 只调用 window.prevent_default()（不改变 propagate），handle_nc_mouse_down_msg
+   返回 None，消息交给 DefWindowProc；DefWindowProc 进入系统移动循环，释放被吞掉，
+   Button 的 down+up 配对不成立，on_click 永不触发。窗口随指针移动，点击体感变成卡顿/拖动。
+
+修复：tw-app 自绘标题栏。WindowControlArea::Drag 只注册在文件标题所在的 flex_1 伸展区，
+工具栏（title-toolbar）和窗口按钮（window-controls）作为它的兄弟节点；窗口按钮各自注册
+Min/Max/Close 命中区。回归测试 title_bar_toolbar_sits_outside_the_window_drag_region
+断言 8 个工具栏按钮与 3 个窗口按钮都在拖动区右边界之外。

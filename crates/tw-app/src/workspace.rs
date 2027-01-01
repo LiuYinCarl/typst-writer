@@ -596,6 +596,10 @@ pub struct WorkspaceView {
     /// dispatch path through the workspace's own handlers instead of dying
     /// on a focus handle that is no longer in the rendered frame.
     pub(crate) workspace_focus: gpui::FocusHandle,
+    /// Whether a press on the title bar's drag stretch armed a window move
+    /// (see [`crate::title_bar`]): cleared on release or once the move
+    /// starts, so only a real press-drag on the title moves the window.
+    pub(crate) titlebar_drag_ready: bool,
     settings_save_generation: Generation,
     pub(crate) catalog: SymbolCatalog,
     pub(crate) usage: tw_symbols::UsageStore,
@@ -779,6 +783,7 @@ impl WorkspaceView {
             settings: app_settings,
             settings_path,
             workspace_focus: cx.focus_handle(),
+            titlebar_drag_ready: false,
             settings_save_generation: Generation::default(),
             catalog: SymbolCatalog::build(),
             usage,
@@ -3384,7 +3389,7 @@ impl Render for WorkspaceView {
             .child(body);
 
         self.assemble_actions(cx)
-            .child(self.render_title_bar(cx))
+            .child(self.render_title_bar(window, cx))
             .child(main_row)
             .when(self.settings.diagnostics_visible, |this| {
                 this.child(self.render_diagnostics_panel(window, cx))

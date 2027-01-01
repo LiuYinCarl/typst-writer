@@ -116,10 +116,6 @@ component_icons! {
     "sort-descending.svg",
     "square.svg",
     "user.svg",
-    "window-close.svg",
-    "window-maximize.svg",
-    "window-minimize.svg",
-    "window-restore.svg",
 }
 
 /// Every bundled asset, by path.
@@ -158,6 +154,10 @@ lucide_icons! {
     Star => "star.svg",
     StarFill => "star-fill.svg",
     TriangleAlert => "triangle-alert.svg",
+    WindowClose => "window-close.svg",
+    WindowMaximize => "window-maximize.svg",
+    WindowMinimize => "window-minimize.svg",
+    WindowRestore => "window-restore.svg",
     X => "x.svg",
     // Requested by path from gpui-component's input widgets (find bar,
     // fold markers, clear buttons).
@@ -239,7 +239,15 @@ mod tests {
             assert_eq!(icon.path(), *path);
             let loaded = Assets.load(path).expect("asset lookup succeeds");
             let bytes = loaded.expect("every declared icon has an asset");
-            assert!(bytes.starts_with(b"<svg"), "{path} should be an svg");
+            let text = std::str::from_utf8(&bytes).expect("svg source is utf-8");
+            // Some icons carry an XML prolog before the root element.
+            let body = if let Some(rest) = text.strip_prefix("<?xml") {
+                rest.split_once("?>")
+                    .map_or(rest, |(_, after)| after.trim_start())
+            } else {
+                text
+            };
+            assert!(body.starts_with("<svg"), "{path} should be an svg");
         }
     }
 
