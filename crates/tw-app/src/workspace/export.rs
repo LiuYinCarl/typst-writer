@@ -10,6 +10,12 @@ impl WorkspaceView {
         if self.modal_open() {
             return;
         }
+        // The export pipeline is the Typst compiler; a Markdown entry has
+        // no pages to render and never reaches the engine.
+        if self.entry_kind() == DocumentKind::Markdown {
+            self.show_command_notice("Markdown 文档暂不支持导出 PDF", NoticeKind::Info, cx);
+            return;
+        }
         // Export must reflect the current preview entry even when automatic
         // preview compilation is paused, so the exported document is the one
         // the user has been looking at.
@@ -49,6 +55,13 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) -> futures::channel::oneshot::Receiver<serde_json::Value> {
         let (sender, receiver) = futures::channel::oneshot::channel();
+        if self.entry_kind() == DocumentKind::Markdown {
+            let _ = sender.send(serde_json::json!({
+                "ok": false,
+                "error": "Markdown 文档暂不支持导出 PNG",
+            }));
+            return receiver;
+        }
         let document = self.focus_doc().file_path.clone();
         let engine = Arc::clone(&self.engine);
         // Like the PDF path, PNG export follows the preview entry so the
@@ -108,6 +121,10 @@ impl WorkspaceView {
 
     pub fn handle_export_png(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.modal_open() {
+            return;
+        }
+        if self.entry_kind() == DocumentKind::Markdown {
+            self.show_command_notice("Markdown 文档暂不支持导出 PNG", NoticeKind::Info, cx);
             return;
         }
         let task = cx.prompt_for_paths(gpui::PathPromptOptions {

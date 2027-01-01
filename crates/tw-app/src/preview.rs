@@ -1,13 +1,16 @@
 //! Preview pane: the rendered pages on a neutral backdrop, a footer with the
 //! page count and zoom, and click-to-source jump.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
+use gpui::AppContext as _;
 use gpui::{
-    Bounds, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels,
+    Bounds, Entity, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels,
     ScrollEvent, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, canvas,
     div, hsla, point, prelude::FluentBuilder as _, px,
 };
+use gpui_component::text::{TextView, TextViewState};
 use gpui_component::{ActiveTheme, v_flex};
 
 use crate::controls::{
@@ -43,7 +46,12 @@ impl WorkspaceView {
     ) -> gpui::Div {
         let theme = cx.theme().clone();
         // The pane renders the preview entry: the pinned document while a
-        // pin is set, the active document otherwise.
+        // pin is set, the active document otherwise. A Markdown entry never
+        // touches the page pipeline; its pane renders the document
+        // directly.
+        if self.entry_kind() == crate::workspace::DocumentKind::Markdown {
+            return self.render_markdown_preview(cx);
+        }
         let status = self.entry_status().clone();
         let footer_text = preview_footer_text(&status, self.entry_pages().len());
         let failed = matches!(status, CompileStatus::Failed(_));
@@ -195,6 +203,92 @@ impl WorkspaceView {
                     cx,
                 ),
             )
+    }
+
+    /// The [`Self::render_preview_pane`] branch for a Markdown entry: the
+    /// document rendered directly, no pages, zoom or cursor follow. The
+    /// footer keeps the flip handle and the collapse entry so the pane
+    /// behaves like its Typst sibling; the zoom stepper is left out since
+    /// there are no page images to scale.
+    fn render_markdown_preview(&mut self, cx: &mut gpui::Context<Self>) -> gpui::Div {
+        let theme = cx.theme().clone();
+        let state = self.sync_markdown_view(cx);
+
+        v_flex()
+            .size_full()
+            .debug_selector(|| "preview-pane".into())
+            .bg(theme.muted)
+            .child(
+                div()
+                    .id("markdown-preview-scroll")
+                    .debug_selector(|| "markdown-preview".into())
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_scroll()
+                    .track_scroll(&self.preview_scroll)
+                    .child(
+                        v_flex()
+                            .px(px(PAGE_PADDING))
+                            .py(px(PAGE_PADDING))
+                            .child(TextView::new(&state)),
+                    ),
+            )
+            .child(draggable_preview_footer(
+                pane_footer(cx)
+                    .debug_selector(|| "preview-footer".into())
+                    .when(self.pane_flip.is_some(), |footer| footer.opacity(0.45))
+                    .child(pane_hide_button(
+                        ZoomTarget::Preview,
+                        self.settings.preview_side,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(SMALL_TEXT))
+                            .text_color(theme.muted_foreground)
+                            .child("Markdown 预览"),
+                    )
+                    .child(div().flex_1()),
+                cx,
+            ))
+    }
+
+    /// The TextViewState the preview entry renders, kept in step with the
+    /// entry's content. The state is keyed to the entry's path and rebuilt
+    /// when the entry moves (tab switches, pins); an unchanged entry only
+    /// gets its text pushed, which the view parses incrementally and with
+    /// the selection kept.
+    fn sync_markdown_view(&mut self, cx: &mut gpui::Context<Self>) -> Entity<TextViewState> {
+        let source = self.entry_markdown_source();
+        let text = match &source {
+            // A pinned file whose tab is closed renders from disk, exactly
+            // like its Typst pages do.
+            Some(path) if self.pinned_doc_index().is_none() && self.pinned_entry.is_some() => {
+                std::fs::read_to_string(path).unwrap_or_default()
+            }
+            Some(_) => self.entry_doc().editor_text(cx),
+            None => String::new(),
+        };
+        if self.markdown_view_source == source
+            && let Some(state) = self.markdown_view.as_ref()
+        {
+            let state = state.clone();
+            state.update(cx, |state, cx| state.set_text(&text, cx));
+            return state;
+        }
+        let state = cx.new(|cx| TextViewState::markdown(&text, cx));
+        self.markdown_view = Some(state.clone());
+        self.markdown_view_source = source;
+        state
+    }
+
+    /// The path the Markdown preview renders, if any: the pinned file while
+    /// a pin is set, the focused document's path otherwise (an untitled
+    /// document is always Typst, so the caller never asks for `None`).
+    fn entry_markdown_source(&self) -> Option<PathBuf> {
+        self.pinned_entry
+            .clone()
+            .or_else(|| self.focus_doc().file_path.clone())
     }
 
     fn render_pages(

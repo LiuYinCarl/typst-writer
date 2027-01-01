@@ -47,6 +47,7 @@ use gpui_base::motion::{Presence, Transition};
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Editor, EditorState, InputEvent, InputState};
 use gpui_component::tab::{Tab, TabBar};
+use gpui_component::text::TextViewState;
 use gpui_component::{
     ActiveTheme, Selectable as _, Sizable as _, WindowExt as _, h_flex, h_resizable,
     resizable_panel, v_flex,
@@ -176,6 +177,47 @@ pub enum CompileStatus {
     Failed(String),
 }
 
+/// What kind of source a document holds, decided by its file extension.
+/// The kind picks the editor's syntax, the outline parser, the preview
+/// renderer and which pipelines (engine, language server) take part at
+/// all; untitled and unknown extensions are Typst, the format the app
+/// centers on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DocumentKind {
+    Typst,
+    Markdown,
+}
+
+impl DocumentKind {
+    /// The kind of a document at `path`: `.md` / `.markdown` (case
+    /// insensitive) is Markdown, everything else Typst.
+    pub(crate) fn of(path: Option<&Path>) -> Self {
+        match path.and_then(Path::extension).and_then(|e| e.to_str()) {
+            Some(ext) if ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown") => {
+                Self::Markdown
+            }
+            _ => Self::Typst,
+        }
+    }
+
+    /// The highlighter language name the editor resolves this kind by.
+    pub(crate) fn language(self) -> &'static str {
+        match self {
+            Self::Typst => "typst",
+            Self::Markdown => "markdown",
+        }
+    }
+}
+
+/// Headings of a document, parsed by its kind: the Typst `=` markers or
+/// the Markdown `#` ones, as the same [`OutlineEntry`] shape either way.
+fn outline_for(kind: DocumentKind, text: &str) -> Vec<OutlineEntry> {
+    match kind {
+        DocumentKind::Typst => tw_markup::outline::outline(text),
+        DocumentKind::Markdown => tw_markup::markdown_outline::markdown_outline(text),
+    }
+}
+
 /// Which name a confirmed image copy lands under: the plain name (a fresh
 /// destination or an overwrite the user accepted) or the next free
 /// numbered name (the rename answer).
@@ -284,6 +326,9 @@ pub(crate) struct OpenDocument {
     /// Stable identity across list mutations, so async confirmations can
     /// name a tab without holding an index.
     pub id: u64,
+    /// Whether this tab holds Typst or Markdown source, decided from the
+    /// file extension at open time and recomputed when the path changes.
+    pub kind: DocumentKind,
     /// Editor state: the rope buffer and undo history of this document.
     pub editor: Entity<EditorState>,
     /// Whether this tab shows the line-number gutter. Per-tab view state:
@@ -352,6 +397,7 @@ impl OpenDocument {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         id: u64,
+        kind: DocumentKind,
         editor: Entity<EditorState>,
         line_numbers: bool,
         soft_wrap: bool,
@@ -363,6 +409,7 @@ impl OpenDocument {
     ) -> Self {
         Self {
             id,
+            kind,
             editor,
             line_numbers,
             soft_wrap,
@@ -383,7 +430,7 @@ impl OpenDocument {
             compile_status: CompileStatus::Compiling,
             pages: Vec::new(),
             page_sizes: Vec::new(),
-            outline_entries: tw_markup::outline::outline(text),
+            outline_entries: outline_for(kind, text),
             cursor_history: CursorHistory::default(),
         }
     }
@@ -401,6 +448,7 @@ impl OpenDocument {
         disk_snapshot: Option<DiskSnapshot>,
     ) {
         self.file_path = file_path;
+        self.kind = DocumentKind::of(self.file_path.as_deref());
         self.disk_snapshot = disk_snapshot;
         self.external_changed = false;
         self.untitled_ordinal = untitled_ordinal;
@@ -418,13 +466,13 @@ impl OpenDocument {
         self.page_sizes.clear();
         // A fresh document invalidates both the outline and the places
         // the cursor history points at.
-        self.outline_entries = tw_markup::outline::outline(text);
+        self.outline_entries = outline_for(self.kind, text);
         self.cursor_history = CursorHistory::default();
         self.compile_status = CompileStatus::Compiling;
     }
 
     /// The document's current text snapshot.
-    fn editor_text(&self, cx: &App) -> String {
+    pub(crate) fn editor_text(&self, cx: &App) -> String {
         self.editor.read(cx).value().to_string()
     }
 }
@@ -631,6 +679,10 @@ pub struct WorkspaceView {
     pub(crate) tree_highlight: Option<PathBuf>,
     /// The tree row whose name is being typed inline, while one is.
     pub(crate) tree_naming: Option<TreeNaming>,
+    /// The rendered Markdown preview state and the path it was built for,
+    /// rebuilt when the preview entry moves to another document.
+    pub(crate) markdown_view: Option<Entity<TextViewState>>,
+    pub(crate) markdown_view_source: Option<PathBuf>,
     /// How the tree's delete command removes a path; the system trash,
     /// swapped for a plain removal in tests.
     pub(crate) trash_delete: TrashFn,
@@ -710,6 +762,7 @@ impl WorkspaceView {
             .unwrap_or_default();
 
         let editor = Self::create_editor_state(
+            DocumentKind::Typst,
             app_settings.line_numbers,
             app_settings.soft_wrap,
             DEFAULT_DOC,
@@ -748,6 +801,7 @@ impl WorkspaceView {
         let mut this = Self {
             documents: vec![OpenDocument::new(
                 1,
+                DocumentKind::Typst,
                 editor,
                 app_settings.line_numbers,
                 app_settings.soft_wrap,
@@ -803,6 +857,8 @@ impl WorkspaceView {
             tree_model: crate::tree_panel::TreeModel::default(),
             tree_highlight: None,
             tree_naming: None,
+            markdown_view: None,
+            markdown_view_source: None,
             trash_delete: file_ops::move_to_trash,
             outline_open: false,
             window_title: String::new(),
@@ -842,6 +898,7 @@ impl WorkspaceView {
                     // globals the initial editor was built with.
                     let (line_numbers, soft_wrap) = this.seed_view_switches(Some(&path));
                     let doc = &mut this.documents[0];
+                    doc.kind = DocumentKind::of(Some(path.as_path()));
                     doc.file_path = Some(path.clone());
                     doc.lsp_uri = document_uri(Some(path.as_path()));
                     doc.stats = DocStats::of_str(&text);
@@ -849,8 +906,10 @@ impl WorkspaceView {
                     doc.disk_snapshot = DiskSnapshot::stat(&path);
                     doc.line_numbers = line_numbers;
                     doc.soft_wrap = soft_wrap;
+                    let kind = doc.kind;
                     doc.editor.update(cx, |ed, cx| {
                         ed.set_value(text.clone(), window, cx);
+                        ed.set_highlighter(kind.language(), cx);
                         ed.set_line_number(line_numbers, window, cx);
                         ed.set_soft_wrap(soft_wrap, window, cx);
                     });
@@ -869,7 +928,8 @@ impl WorkspaceView {
         // Seed the outline from whatever the editor now holds (the demo
         // document or the file passed on the command line).
         let text = this.editor_text(cx);
-        this.active_doc_mut().outline_entries = tw_markup::outline::outline(&text);
+        let kind = this.active_doc().kind;
+        this.active_doc_mut().outline_entries = outline_for(kind, &text);
 
         this.spawn_engine_pump(cx);
         this.begin_lsp_startup(cx);
@@ -881,6 +941,7 @@ impl WorkspaceView {
     /// the caller resolved for it: those switches only decide how a new tab
     /// starts out, the tabs keep their own state afterwards.
     fn create_editor_state(
+        kind: DocumentKind,
         line_numbers: bool,
         soft_wrap: bool,
         content: &str,
@@ -889,7 +950,7 @@ impl WorkspaceView {
     ) -> Entity<EditorState> {
         cx.new(|cx| {
             EditorState::new(window, cx)
-                .language("typst")
+                .language(kind.language())
                 .line_number(line_numbers)
                 .soft_wrap(soft_wrap)
                 .default_value(content)
@@ -1252,11 +1313,44 @@ impl WorkspaceView {
     /// the entry's own imports resolve, which matters as soon as a pin
     /// points the entry away from the active tab.
     pub(crate) fn submit_entry(&mut self, cx: &Context<Self>) -> u64 {
+        // A Markdown document never reaches the engine: the preview renders
+        // it directly and the compile pipeline has no part in it. The entry
+        // state goes terminal at once (no pages, nothing to wait for), and
+        // the generation still answers the version queries.
+        if self.entry_kind() == DocumentKind::Markdown {
+            let generation = self.document_generation;
+            self.entry_doc_mut().compile_status = CompileStatus::Ok(generation);
+            return generation;
+        }
         let (text, buffers, root) = self.entry_compile_inputs(cx);
         self.engine.set_root_dir(root);
         let submission = self.engine.submit_with_buffers(text, buffers);
         self.latest_submission = submission;
         submission
+    }
+
+    /// Which kind of source the current preview entry holds: the pinned
+    /// document's while a pin is set, the focused document's otherwise.
+    pub(crate) fn entry_kind(&self) -> DocumentKind {
+        self.entry_doc().kind
+    }
+
+    /// The preview entry's document: the pinned one while it is open, the
+    /// focused one otherwise. A pin pointing at a file no tab holds has no
+    /// in-memory document; the fallback stays the focused one.
+    pub(crate) fn entry_doc(&self) -> &OpenDocument {
+        match self.pinned_doc_index() {
+            Some(ix) => &self.documents[ix],
+            None => self.focus_doc(),
+        }
+    }
+
+    /// Mutable variant of [`Self::entry_doc`].
+    fn entry_doc_mut(&mut self) -> &mut OpenDocument {
+        match self.pinned_doc_index() {
+            Some(ix) => &mut self.documents[ix],
+            None => self.focus_doc_mut(),
+        }
     }
 
     /// Source, shadow buffers and disk root of the current preview entry.
@@ -1375,6 +1469,13 @@ impl WorkspaceView {
     #[doc(hidden)]
     pub fn set_trash_for_testing(&mut self, remove: TrashFn) {
         self.trash_delete = remove;
+    }
+
+    /// The editor's highlighter language name, exposed for UI verification
+    /// of the per-kind language selection.
+    #[doc(hidden)]
+    pub fn editor_language_for_testing(&self, cx: &App) -> String {
+        self.editor_entity().read(cx).language_name().to_string()
     }
 
     /// Why the tree's name box last refused a name, exposed for UI
@@ -1515,7 +1616,8 @@ impl WorkspaceView {
                     .is_some_and(|doc| doc.changed_version == version)
                 {
                     let text = this.documents[ix].editor_text(cx);
-                    this.documents[ix].outline_entries = tw_markup::outline::outline(&text);
+                    let kind = this.documents[ix].kind;
+                    this.documents[ix].outline_entries = outline_for(kind, &text);
                     if ix == this.active && this.outline_open {
                         cx.notify();
                     }
@@ -2205,7 +2307,8 @@ impl WorkspaceView {
         self.outline_open = !self.outline_open;
         if self.outline_open {
             let text = self.editor_text(cx);
-            let entries = tw_markup::outline::outline(&text);
+            let kind = self.active_doc().kind;
+            let entries = outline_for(kind, &text);
             self.active_doc_mut().outline_entries = entries;
         } else {
             self.focus_editor(window, cx);
@@ -2490,6 +2593,14 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         if self.modal_open() {
+            return;
+        }
+        if self.focus_doc().kind == DocumentKind::Markdown {
+            self.show_command_notice(
+                "Markdown 文档暂不支持 Typst 格式化命令".to_owned(),
+                NoticeKind::Info,
+                cx,
+            );
             return;
         }
         let text = self.editor_text(cx);
@@ -3036,6 +3147,7 @@ impl WorkspaceView {
         if self.active_doc().outline_entries.is_empty() {
             rows.push(
                 v_flex()
+                    .debug_selector(|| "outline-empty".into())
                     .size_full()
                     .items_center()
                     .justify_center()
@@ -3201,6 +3313,9 @@ impl WorkspaceView {
         // The panel reports the preview entry's results, so its scope always
         // matches what the preview compiled. Without a pin the entry is the
         // focused document and nothing changes.
+        if self.entry_kind() == DocumentKind::Markdown {
+            return Vec::new();
+        }
         if let Some(ix) = self.pinned_doc_index() {
             let doc = &self.documents[ix];
             if self.lsp_link.is_ready() {

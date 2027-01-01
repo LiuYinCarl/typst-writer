@@ -27,6 +27,7 @@ impl WorkspaceView {
             self.untitled_count += 1;
             let ordinal = self.untitled_count;
             let doc = &mut self.documents[ix];
+            let kind = doc.kind;
             doc.reset_for_replacement(
                 &text,
                 path.clone(),
@@ -36,6 +37,10 @@ impl WorkspaceView {
             );
             doc.editor.update(cx, |ed, cx| {
                 ed.set_value(text.clone(), window, cx);
+                // The replacement may have brought a different kind along
+                // (reset_for_replacement recomputed it from the path); the
+                // editor follows.
+                ed.set_highlighter(kind.language(), cx);
             });
         }
         // The follow state belongs to the old document; the viewport returns
@@ -76,7 +81,7 @@ impl WorkspaceView {
         // idempotent and lands right after.
         let doc = &mut self.documents[ix];
         doc.stats = DocStats::of_str(&text);
-        doc.outline_entries = tw_markup::outline::outline(&text);
+        doc.outline_entries = outline_for(doc.kind, &text);
         doc.cursor_history = CursorHistory::default();
         doc.compile_status = CompileStatus::Compiling;
         // `set_value` suppresses the editor's Change event, so the saved
@@ -116,9 +121,10 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.document_generation = self.document_generation.wrapping_add(1);
+        let kind = DocumentKind::of(path.as_deref());
         let (seed_line_numbers, seed_soft_wrap) = self.seed_view_switches(path.as_deref());
         let editor =
-            Self::create_editor_state(seed_line_numbers, seed_soft_wrap, &text, window, cx);
+            Self::create_editor_state(kind, seed_line_numbers, seed_soft_wrap, &text, window, cx);
         let ordinal = path.is_none().then(|| {
             self.untitled_count += 1;
             self.untitled_count
@@ -134,6 +140,7 @@ impl WorkspaceView {
         let disk_snapshot = path.as_deref().and_then(DiskSnapshot::stat);
         let doc = OpenDocument::new(
             self.next_document_id,
+            kind,
             editor.clone(),
             seed_line_numbers,
             seed_soft_wrap,

@@ -879,7 +879,7 @@ fn opening_a_folder_shows_the_hidden_tree_and_remembers_the_folder(cx: &mut Test
     cx.update(|cx| {
         gpui_component::init(cx);
         tw_app::theme::install(cx);
-        tw_app::register_typst_language(cx);
+        tw_app::register_editor_languages(cx);
         cx.bind_keys(tw_app::key_bindings());
         cx.set_reduce_motion(true);
     });

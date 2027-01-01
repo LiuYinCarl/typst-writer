@@ -185,6 +185,17 @@ impl WorkspaceView {
                 }
                 self.record_recent_file(&path, cx);
                 if path_changed {
+                    // A Save As can move the document between the two
+                    // formats (an extension edit is all it takes): the
+                    // kind, the editor's grammar and the outline all
+                    // follow the new path, and the pipelines settle from
+                    // submit_entry below.
+                    self.documents[ix].kind = DocumentKind::of(Some(path.as_path()));
+                    let kind = self.documents[ix].kind;
+                    self.documents[ix].outline_entries = outline_for(kind, &text);
+                    self.documents[ix].editor.update(cx, |ed, cx| {
+                        ed.set_highlighter(kind.language(), cx);
+                    });
                     self.documents[ix].compile_status = CompileStatus::Compiling;
                     if ix == self.focus_doc_index() {
                         self.submit_entry(cx);

@@ -24,7 +24,7 @@ fn persisted_switches_apply_at_startup(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     cx.update(|cx| {
         gpui_component::init(cx);
-        tw_app::register_typst_language(cx);
+        tw_app::register_editor_languages(cx);
         cx.set_reduce_motion(true);
     });
     let (view, vcx) = cx.add_window_view(|window, cx| {
@@ -149,7 +149,7 @@ fn view_overrides_seed_new_tabs_by_path(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     cx.update(|cx| {
         gpui_component::init(cx);
-        tw_app::register_typst_language(cx);
+        tw_app::register_editor_languages(cx);
         cx.set_reduce_motion(true);
     });
     let (view, vcx) = cx.add_window_view(|window, cx| {

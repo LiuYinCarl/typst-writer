@@ -22,7 +22,7 @@
 pub(crate) mod client;
 pub(crate) mod server;
 
-pub use client::run_client;
+pub use client::{run_client, run_headless_compile_for_testing};
 #[doc(hidden)]
 pub use server::start_transport_for_testing;
 
@@ -32,7 +32,7 @@ use std::time::Duration;
 use gpui::{App, AppContext as _, Context, Window};
 use serde_json::{Value, json};
 
-use crate::workspace::{CompileStatus, WorkspaceView, image_assets, tab_label};
+use crate::workspace::{CompileStatus, DocumentKind, WorkspaceView, image_assets, tab_label};
 
 /// One CLI request as it travels from the socket to the UI thread.
 #[derive(serde::Deserialize)]
@@ -927,7 +927,12 @@ fn export_pdf(this: &mut WorkspaceView, cx: &mut Context<WorkspaceView>, args: &
         Err(error) => return Outcome::Done(err(error)),
     };
     // Export must reflect the current preview entry even when live preview
-    // is paused -- the same contract the dialog path follows.
+    // is paused -- the same contract the dialog path follows. Markdown
+    // never reaches the engine, so the request is refused like the dialog
+    // path refuses it.
+    if this.entry_kind() == DocumentKind::Markdown {
+        return Outcome::Done(err("Markdown 文档暂不支持导出 PDF".to_owned()));
+    }
     this.submit_entry(cx);
     let timeout = args
         .get("timeout")
@@ -981,6 +986,10 @@ fn status(this: &WorkspaceView) -> Value {
             json!({
                 "id": doc.id,
                 "label": tab_label(doc),
+                "kind": match doc.kind {
+                    DocumentKind::Typst => "typst",
+                    DocumentKind::Markdown => "markdown",
+                },
                 "dirty": doc.dirty,
                 "path": doc.file_path,
                 "stats": {
@@ -993,15 +1002,19 @@ fn status(this: &WorkspaceView) -> Value {
         })
         .collect::<Vec<_>>();
     let focus = this.focus_doc();
-    let compile = match &focus.compile_status {
-        CompileStatus::Compiling => json!({ "state": "compiling" }),
-        CompileStatus::Ok(version) => json!({
-            "state": "ok",
-            "version": version,
-            "pages": focus.pages.len(),
-            "compile_ms": focus.last_output.as_ref().map(|output| output.compile_ms),
-        }),
-        CompileStatus::Failed(error) => json!({ "state": "failed", "error": error }),
+    let compile = if this.entry_kind() == DocumentKind::Markdown {
+        json!({ "state": "n/a", "format": "markdown" })
+    } else {
+        match &focus.compile_status {
+            CompileStatus::Compiling => json!({ "state": "compiling" }),
+            CompileStatus::Ok(version) => json!({
+                "state": "ok",
+                "version": version,
+                "pages": focus.pages.len(),
+                "compile_ms": focus.last_output.as_ref().map(|output| output.compile_ms),
+            }),
+            CompileStatus::Failed(error) => json!({ "state": "failed", "error": error }),
+        }
     };
     json!({
         "documents": documents,

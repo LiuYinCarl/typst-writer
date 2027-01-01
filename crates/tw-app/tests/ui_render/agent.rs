@@ -316,6 +316,75 @@ fn agent_file_ops_manage_the_tree(cx: &mut TestAppContext) {
     );
 }
 
+/// status reports each document's kind, and a Markdown entry's compile is
+/// reported as out of scope instead of a compile state that never happens.
+/// The headless `compile` refuses a `.md` input for the same reason.
+#[gpui::test]
+fn agent_reports_markdown_kind_and_refuses_headless_md_compile(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let md = dir.path().join("notes.md");
+    std::fs::write(&md, "# 笔记\n正文\n").unwrap();
+    let typ = dir.path().join("doc.typ");
+    std::fs::write(&typ, "= 一级\n正文\n").unwrap();
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    let _ = crate::draw(vcx);
+
+    let reply = run_command(
+        &view,
+        vcx,
+        "open",
+        json!({ "path": md.display().to_string() }),
+    );
+    assert_eq!(reply["ok"], true, "open md: {reply}");
+    let reply = run_command(
+        &view,
+        vcx,
+        "open",
+        json!({ "path": typ.display().to_string() }),
+    );
+    assert_eq!(reply["ok"], true, "open typ: {reply}");
+
+    let reply = run_command(&view, vcx, "status", json!({}));
+    let documents = reply["result"]["documents"].as_array().expect("documents");
+    let kinds: Vec<&str> = documents
+        .iter()
+        .filter_map(|doc| doc["kind"].as_str())
+        .collect();
+    assert!(
+        kinds.contains(&"markdown") && kinds.contains(&"typst"),
+        "each document reports its kind: {documents:?}"
+    );
+    // The focused document is the Typst one, so the compile state is real.
+    assert_eq!(reply["result"]["compile"]["state"], "compiling");
+
+    // On the Markdown tab the compile block says n/a with the format named.
+    let labels = vcx.update(|_, cx| view.read_with(cx, |view, _| view.tab_labels_for_testing()));
+    let md_ix = labels
+        .iter()
+        .position(|l| l.contains("notes"))
+        .expect("md tab");
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.switch_to_tab_for_testing(md_ix, window, cx)
+        })
+    });
+    vcx.run_until_parked();
+    let reply = run_command(&view, vcx, "status", json!({}));
+    assert_eq!(reply["result"]["compile"]["state"], "n/a");
+    assert_eq!(reply["result"]["compile"]["format"], "markdown");
+
+    // The headless compile refuses a Markdown input before touching the
+    // engine, with the reason in the reply.
+    let exit = tw_app::agent::run_headless_compile_for_testing(&[
+        md.display().to_string(),
+        "--out".to_owned(),
+        dir.path().join("out.pdf").display().to_string(),
+    ]);
+    assert_eq!(exit, 1, "the headless compile refuses Markdown");
+    assert!(!dir.path().join("out.pdf").exists());
+}
+
 /// The transport: endpoint file + loopback framing + token, with a stub
 /// consumer answering instead of the UI pump. `run_remote` (the real
 /// client path) must round-trip through it.

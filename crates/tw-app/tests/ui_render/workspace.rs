@@ -94,7 +94,7 @@ fn zoom_settings_are_debounced_and_persisted(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     cx.update(|cx| {
         gpui_component::init(cx);
-        tw_app::register_typst_language(cx);
+        tw_app::register_editor_languages(cx);
         cx.bind_keys(tw_app::key_bindings());
         cx.set_reduce_motion(true);
     });

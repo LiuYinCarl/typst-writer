@@ -196,7 +196,7 @@ fn setup_animated(
     cx.executor().allow_parking();
     cx.update(|cx| {
         gpui_component::init(cx);
-        tw_app::register_typst_language(cx);
+        tw_app::register_editor_languages(cx);
         cx.bind_keys(tw_app::key_bindings());
     });
     let (settings, usage) = NO_STORAGE;

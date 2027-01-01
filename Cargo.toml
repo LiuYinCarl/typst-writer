@@ -27,8 +27,11 @@ tw-symbols = { path = "crates/tw-symbols" }
 # UI framework (Zed's GPUI) -- gpui/gpui_platform must be upgraded in lockstep
 gpui = "=0.3.0"
 gpui_platform = "=0.3.0"
-gpui-component = { version = "1.0.0", features = ["tree-sitter"] }
+# tree-sitter-markdown: the markdown editor grammar (tree-sitter-md) with its
+# block/inline split, for .md documents.
+gpui-component = { version = "1.0.0", features = ["tree-sitter", "tree-sitter-markdown"] }
 tree-sitter-typst = "0.1.3"
+tree-sitter-md = "0.5.4"
 lsp-types = "0.97"
 gpui-base = "1.0.0"
 url = "2"

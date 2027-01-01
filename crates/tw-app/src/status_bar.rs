@@ -10,7 +10,7 @@ use gpui_component::spinner::Spinner;
 use gpui_component::{ActiveTheme, Sizable, Theme, h_flex};
 
 use crate::controls::{SMALL_TEXT, STATUS_BAR_HEIGHT, status_dot};
-use crate::workspace::{CompileStatus, NoticeKind, WorkspaceView};
+use crate::workspace::{CompileStatus, DocumentKind, NoticeKind, WorkspaceView};
 
 impl WorkspaceView {
     pub(crate) fn render_status_bar(&self, cx: &Context<Self>) -> impl IntoElement {
@@ -18,9 +18,21 @@ impl WorkspaceView {
         // Compile state reports the preview entry: with a pin it describes
         // the pinned document, not necessarily the tab on screen.
         let entry_status = self.entry_status();
-        let (compile_text, compile_detail) = status_text(entry_status);
-        let compile_color = status_color(entry_status, &theme);
-        let compile_failed = matches!(entry_status, CompileStatus::Failed(_));
+        // A Markdown entry never reaches the compiler: its chip reports the
+        // format instead of a compile state that would be fiction (the Ok
+        // variant only carries the generation for the version queries).
+        let is_markdown = self.entry_kind() == DocumentKind::Markdown;
+        let (compile_text, compile_detail) = if is_markdown {
+            ("Markdown", None)
+        } else {
+            status_text(entry_status)
+        };
+        let compile_color = if is_markdown {
+            theme.muted_foreground
+        } else {
+            status_color(entry_status, &theme)
+        };
+        let compile_failed = !is_markdown && matches!(entry_status, CompileStatus::Failed(_));
         // Three states the user can tell apart: starting up (with the retry
         // count once reconnects are involved), connected, and out for good
         // with the reason. Readiness for requests is `LspLink::is_ready`;
@@ -76,12 +88,13 @@ impl WorkspaceView {
                     .debug_selector(|| "compile-status".into())
                     .items_center()
                     .gap_1p5()
-                    .child(match entry_status {
-                        CompileStatus::Compiling => Spinner::new()
+                    .child(match (is_markdown, entry_status) {
+                        (true, _) => status_dot(compile_color, 7.0),
+                        (false, CompileStatus::Compiling) => Spinner::new()
                             .xsmall()
                             .color(compile_color)
                             .into_any_element(),
-                        _ => status_dot(compile_color, 7.0),
+                        (false, _) => status_dot(compile_color, 7.0),
                     })
                     .child(
                         div()

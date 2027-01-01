@@ -260,6 +260,7 @@ fn summary(errors: usize, warnings: usize, theme: &gpui_component::Theme) -> Any
 
 fn empty_state(theme: &gpui_component::Theme) -> AnyElement {
     v_flex()
+        .debug_selector(|| "diagnostics-empty".into())
         .size_full()
         .items_center()
         .justify_center()
