@@ -44,7 +44,8 @@ make gate                          # 完整门禁链（fmt-check + clippy + test
 make deps-dup                      # 盘点依赖图多版本 crate + 关键锁定不变量
 make deps-deny                     # cargo-deny 依赖政策（许可证/公告/来源，见 deny.toml）
 make deps-update                   # cargo update 后自动复跑 deps-dup + gate
-make bench                         # 性能基准：编辑路径组件 + 引擎落地（scripts/bench.sh）
+make bench                         # 性能测试套件（release，预算门禁；ARGS 可传 --full/--json/--baseline）
+make perf-full                     # 性能测试套件全量（含 1MB 大文档压力场景）
 make smoke SECONDS=10              # 构建 + 冒烟启动（scripts/smoke.sh）
 scripts/coverage.sh 90             # 临时提高覆盖率阈值
 ```
@@ -149,4 +150,3 @@ scripts/coverage.sh 90             # 临时提高覆盖率阈值
 证据入 docs/bugs/（布局见该目录 README.md）；gh issue 立案；
 
 修复后评论根因与验证结果再关闭。
-
