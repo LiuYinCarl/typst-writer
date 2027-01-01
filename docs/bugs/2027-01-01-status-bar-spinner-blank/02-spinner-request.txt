@@ -1,0 +1,21 @@
+## crates/tw-app/src/status_bar.rs:78-84 (Spinner::new() while compiling)
+                    .gap_1p5()
+                    .child(match entry_status {
+                        CompileStatus::Compiling => Spinner::new()
+                            .xsmall()
+                            .color(compile_color)
+                            .into_any_element(),
+                        _ => status_dot(compile_color, 7.0),
+
+## gpui-component-1.0.0/src/spinner.rs:22-28 (default icon: IconName::Loader -> icons/loader.svg)
+            size: Size::Medium,
+            speed: Duration::from_secs_f64(0.8),
+            easing: Box::new(ease_in_out),
+            icon: Icon::new(IconName::Loader),
+            color: None,
+        }
+    }
+
+## the app bundles loader-circle.svg (added in bb7d4a1), which nothing requests
+(no IconName::LoaderCircle reference in gpui-component 1.0.0 src)
+(no LoaderCircle use in the app outside the table: grep -rn LoaderCircle crates/tw-app/src -> only assets.rs:81)

@@ -1,0 +1,148 @@
+## app asset table: crates/tw-app/src/assets.rs (module doc + every table entry)
+//! Icons bundled with the application and served through GPUI's asset source.
+//!
+//! The set is a hand-picked slice of Lucide (see `assets/icons/LICENSE-LUCIDE`):
+//! the icons the shell draws itself plus the ones gpui-component's input
+//! widgets request by path. Enabling the `bundled` feature of gpui-kit-assets
+//! would embed the whole catalog, but it also drags an HTTP client into a
+//! desktop app that never talks to the network, so the files live here instead.
+...
+69:    Asterisk => "asterisk.svg",
+70:    CaseSensitive => "case-sensitive.svg",
+71:    Check => "check.svg",
+72:    CircleAlert => "circle-alert.svg",
+73:    CircleCheck => "circle-check.svg",
+74:    CircleX => "circle-x.svg",
+75:    Clock => "clock.svg",
+76:    FileDown => "file-down.svg",
+77:    FileText => "file-text.svg",
+78:    Folder => "folder.svg",
+79:    FolderTree => "folder-tree.svg",
+80:    Info => "info.svg",
+81:    LoaderCircle => "loader-circle.svg",
+82:    Minus => "minus.svg",
+83:    PanelLeftClose => "panel-left-close.svg",
+84:    PanelLeftOpen => "panel-left-open.svg",
+85:    PanelRightClose => "panel-right-close.svg",
+86:    PanelRightOpen => "panel-right-open.svg",
+87:    Pin => "pin.svg",
+88:    PinOff => "pin-off.svg",
+89:    Plus => "plus.svg",
+90:    RefreshCw => "refresh-cw.svg",
+91:    Search => "search.svg",
+92:    Sigma => "sigma.svg",
+93:    SquareRadical => "square-radical.svg",
+94:    Star => "star.svg",
+95:    StarFill => "star-fill.svg",
+96:    TriangleAlert => "triangle-alert.svg",
+97:    X => "x.svg",
+100:    ChevronDown => "chevron-down.svg",
+101:    ChevronLeft => "chevron-left.svg",
+102:    ChevronRight => "chevron-right.svg",
+103:    Close => "close.svg",
+104:    Copy => "copy.svg",
+105:    Eye => "eye.svg",
+106:    EyeOff => "eye-off.svg",
+107:    File => "file.svg",
+108:    Replace => "replace.svg",
+109:    WholeWord => "whole-word.svg",
+111:    AlignCenter => "align-center.svg",
+112:    AlignLeft => "align-left.svg",
+113:    AlignRight => "align-right.svg",
+114:    Bold => "bold.svg",
+115:    BookOpen => "book-open.svg",
+116:    CodeXml => "code-xml.svg",
+117:    Eraser => "eraser.svg",
+118:    FunctionSquare => "function-square.svg",
+119:    Heading1 => "heading-1.svg",
+120:    Heading2 => "heading-2.svg",
+121:    Image => "image.svg",
+122:    Italic => "italic.svg",
+123:    Link => "link.svg",
+124:    List => "list.svg",
+125:    ListOrdered => "list-ordered.svg",
+126:    Palette => "palette.svg",
+127:    Strikethrough => "strikethrough.svg",
+128:    Table => "table.svg",
+129:    TextQuote => "text-quote.svg",
+130:    Underline => "underline.svg",
+
+## window / loader entries in the table
+81:    LoaderCircle => "loader-circle.svg",
+
+## gpui-kit-assets-1.0.0 build.rs:48 (variant -> path rule)
+            icons.insert(variant, format!("icons/{stem}.svg")).is_none(),
+
+## gpui-component-1.0.0/src/title_bar.rs:213-219 (icons the controls request)
+    fn icon(&self) -> IconName {
+        match self {
+            Self::Minimize => IconName::WindowMinimize,
+            Self::Restore => IconName::WindowRestore,
+            Self::Maximize => IconName::WindowMaximize,
+            Self::Close { .. } => IconName::WindowClose,
+        }
+
+## title_bar.rs:365-369 (macOS draws nothing; Windows/Linux draw the controls)
+impl RenderOnce for WindowControls {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        if cfg!(target_os = "macos") || cfg!(target_family = "wasm") {
+            return div().id(self.id).test_support();
+        }
+
+## title_bar.rs:273-310 (control button: window_control_area on Windows + Icon child)
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let is_linux = cfg!(target_os = "linux");
+        let is_windows = cfg!(target_os = "windows");
+        let icon = self.icon;
+        let hover_fg = icon.hover_fg(cx);
+        let hover_bg = icon.hover_bg(cx);
+        let active_bg = icon.active_bg(cx);
+        let clicked = icon.clone();
+        let on_close_window = match &icon {
+            ControlIcon::Close { on_close_window } => on_close_window.clone(),
+            _ => None,
+        };
+
+        div()
+            .id(icon.id())
+            .test_support()
+            .role(Role::Button)
+            .aria_label(icon.label())
+            .flex()
+            .w(TITLE_BAR_HEIGHT)
+            .h_full()
+            .flex_shrink_0()
+            .justify_center()
+            .content_center()
+            .items_center()
+            .rounded_tl(self.corner_radii.top_left)
+            .rounded_tr(self.corner_radii.top_right)
+            .hover(|style| style.bg(hover_bg).text_color(hover_fg))
+            .active(|style| style.bg(active_bg).text_color(hover_fg))
+            .when(is_windows, |this| {
+                this.window_control_area(icon.window_control_area())
+            })
+            .when(is_linux, |this| {
+                this.on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                })
+                .on_click(move |_, window, cx| {
+
+## gpui_platform_windows-0.3.0/src/events.rs:984-999 (hit test: registered areas -> HT* codes, so clicks work without painting)
+        let drag_area = if let Some(mut callback) = callback {
+            let area = callback();
+            self.state
+                .callbacks
+                .hit_test_window_control
+                .set(Some(callback));
+            area.and_then(|area| match area {
+                WindowControlArea::Drag if self.is_movable => Some(HTCAPTION as _),
+                WindowControlArea::Drag => None,
+                WindowControlArea::Close => Some(HTCLOSE as _),
+                WindowControlArea::Max if self.is_resizable => Some(HTMAXBUTTON as _),
+                WindowControlArea::Max if self.is_movable => Some(HTCAPTION as _),
+                WindowControlArea::Max => Some(HTNOWHERE as _),
+                WindowControlArea::Min if self.is_minimizable => Some(HTMINBUTTON as _),
+                WindowControlArea::Min if self.is_movable => Some(HTCAPTION as _),
+                WindowControlArea::Min => Some(HTNOWHERE as _),

@@ -1,0 +1,15 @@
+gpui-0.3.0/src/elements/svg.rs:191-199 (gpui 0.3.0): a missing asset paints nothing
+
+                } else if let Some((path, color)) =
+                    self.external_path.as_ref().zip(style.text.color)
+                {
+                    let Some(bytes) = window
+                        .use_asset::<SvgAsset>(path, cx)
+                        .and_then(|asset| asset.log_err())
+                    else {
+                        return;
+                    };
+
+The icon color is `style.text.color` (line 191-192): the controls inherit the title
+bar's foreground, so the warm theme is not what hides them; the glyph is simply never
+painted because the asset lookup fails.
