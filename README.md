@@ -51,6 +51,14 @@ macOS 优先的原生 Typst 编辑器：GPUI（Zed 同款 UI 框架）驱动的�
 | 重新编译 | ⌥⌘R |
 | 放大 / 缩小 / 实际大小 | ⌘= / ⌘− / ⌘0（作用于聚焦侧；⌘滚轮与捏合同效） |
 
+## Agent CLI
+
+AI agent 原生：人能通过菜单、快捷键和对话框做的每一件事，都能用命令行做——
+`typst-writer agent status`、`agent toggle-split`、`agent insert-table --rows 2 --cols 3`、
+`agent diagnostics`……命令与 GUI 走同一条分发路径，完整参考见
+[docs/agent-commands.md](docs/agent-commands.md)；无头导出用
+`agent compile 文档.typ --out out.pdf`。
+
 ## 架构
 
 | crate | 职责 |

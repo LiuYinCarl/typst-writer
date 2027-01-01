@@ -38,6 +38,9 @@ coverage: ## 覆盖率门禁（library crates 阈值 85，详见 scripts/coverag
 bench: ## 性能基准：编辑路径组件 + 引擎编译落地（详见 scripts/bench.sh）
 	scripts/bench.sh
 
+agent-docs: ## 重新生成 docs/agent-commands.md（agent 命令快照的基准）
+	TW_AGENT_DOCS_WRITE=1 cargo test -p tw-app --test ui_render agent_docs
+
 gate: ## 完整门禁链（fmt-check + clippy + test + coverage，与 CI 一致）
 	cargo fmt --all -- --check
 	cargo clippy --workspace --all-targets -- -D warnings

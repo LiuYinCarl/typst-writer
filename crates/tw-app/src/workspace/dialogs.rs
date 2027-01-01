@@ -9,7 +9,12 @@ use super::*;
 impl WorkspaceView {
     /// Jump to a 0-based line (clamped into the document), the confirm path
     /// of the goto dialog.
-    fn goto_line(&mut self, line_0based: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn goto_line(
+        &mut self,
+        line_0based: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let text = self.editor_text(cx);
         let starts = tw_text::line_starts(&text);
         // `line_starts` is never empty, so the clamp always lands in range.
@@ -106,7 +111,7 @@ impl WorkspaceView {
     /// Apply a confirmed link: a non-empty live selection becomes the
     /// display text of a wrapped `#link("url")[...]` call, otherwise the
     /// snippet inserts at the caret as one undoable step.
-    fn insert_link(
+    pub(crate) fn insert_link(
         &mut self,
         url: String,
         text: String,

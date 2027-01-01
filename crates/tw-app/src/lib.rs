@@ -1,6 +1,7 @@
 //! typst-writer application library: exposes the UI modules and app setup
 //! so integration tests (and the binary) share one implementation.
 
+pub mod agent;
 pub mod assets;
 pub mod bridge;
 pub mod color_palette;
@@ -28,8 +29,8 @@ pub mod workspace;
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    App, AppContext as _, Bounds, KeyBinding, Menu, MenuItem, Pixels, TaskExt as _,
-    TitlebarOptions, WindowBounds, WindowOptions, actions, point, px, size,
+    App, AppContext as _, Bounds, KeyBinding, Menu, MenuItem, Pixels, TitlebarOptions,
+    WindowBounds, WindowOptions, actions, point, px, size,
 };
 use gpui_component::highlighter::{LanguageConfig, LanguageRegistry};
 use gpui_component::input::set_language_config;
@@ -615,13 +616,37 @@ pub fn run(on_started: impl FnOnce(&mut App) + 'static) {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..window_options()
             };
-            cx.open_window(options, move |window, cx| {
+            let workspace_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let slot = std::sync::Arc::clone(&workspace_slot);
+            let window_task = cx.open_window(options, move |window, cx| {
                 let workspace =
                     cx.new(|cx| workspace::WorkspaceView::new(window, cx, initial_file.clone()));
                 workspace.update(cx, |view, cx| view.focus_editor(window, cx));
+                // The agent server needs the workspace entity; the window's
+                // root is the component `Root` wrapper, so hand the entity
+                // out through the slot as the window builds.
+                *slot.lock().expect("agent workspace slot") = Some(workspace.clone());
                 cx.new(|cx| gpui_component::Root::new(workspace.clone(), window, cx))
+            });
+            cx.spawn(async move |cx| {
+                // The task ends with the window handle; agent server setup
+                // rides on it so the endpoint only exists once the window
+                // does. A failed window build logs here instead of the
+                // detached-log path this spawn replaces.
+                let window = match window_task.await {
+                    Ok(window) => window,
+                    Err(error) => {
+                        log::warn!("tw-app: 主窗口创建失败：{error}");
+                        return;
+                    }
+                };
+                let Some(workspace) = workspace_slot.lock().expect("agent workspace slot").clone()
+                else {
+                    return;
+                };
+                agent::server::spawn(workspace, window, cx);
             })
-            .detach_and_log_err(cx);
+            .detach();
         });
 }
 
