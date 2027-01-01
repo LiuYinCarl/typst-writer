@@ -235,6 +235,12 @@ pub(super) fn run_remote(command: &str, raw: &[String]) -> Result<Value, String>
 
 /// The headless compile: engine in, PDF or per-page PNG out, no GUI, no
 /// running instance. Compilation diagnostics surface as the reply JSON.
+/// The headless compile as the tests drive it, without a process.
+#[doc(hidden)]
+pub fn run_headless_compile_for_testing(args: &[String]) -> i32 {
+    run_headless_compile(args)
+}
+
 fn run_headless_compile(args: &[String]) -> i32 {
     #[allow(clippy::print_stdout)]
     fn print_line(text: &str) {
@@ -281,6 +287,16 @@ fn run_headless_compile(args: &[String]) -> i32 {
         print_line(&error_json("compile 需要一个输入 .typ 文件"));
         return 1;
     };
+    // The headless compiler is the Typst engine; a Markdown source has no
+    // meaning here (the GUI renders Markdown directly instead).
+    if crate::workspace::DocumentKind::of(Some(&input)) == crate::workspace::DocumentKind::Markdown
+    {
+        print_line(&error_json(&format!(
+            "{} 是 Markdown 文档；agent compile 只编译 Typst 源",
+            input.display()
+        )));
+        return 1;
+    }
     if out.is_none() && png_dir.is_none() {
         print_line(&error_json(
             "compile 需要 --out <pdf> 或 --png-dir <目录> 至少其一",
