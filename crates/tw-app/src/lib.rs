@@ -164,20 +164,48 @@ pub struct OpenRecent {
     pub path: PathBuf,
 }
 
-/// Register the Typst tree-sitter grammar and its queries so the editor
-/// highlights `.typ` sources.
-pub fn register_typst_language(cx: &mut App) {
-    let language = tree_sitter_typst::LANGUAGE.into();
-    let grammar = LanguageConfig::new(
+/// Register the tree-sitter grammars and their queries so the editor
+/// highlights both kinds of source: `.typ` (Typst) and `.md` (Markdown).
+///
+/// The Markdown queries are vendored from gpui-component
+/// (Apache-2.0, which itself takes them from nvim-treesitter) because the
+/// crate keeps them behind `include_str!` and exports no constants. The
+/// injection query routes fenced code blocks to the language named in
+/// their info string, so a ```typst fence is highlighted by the Typst
+/// grammar registered here; the `html` / `yaml` / `toml` injections the
+/// upstream query also names simply stay plain, their grammars being
+/// absent from this build.
+pub fn register_editor_languages(cx: &mut App) {
+    let typst = LanguageConfig::new(
         "typst",
-        language,
+        tree_sitter_typst::LANGUAGE.into(),
         vec![],
         tree_sitter_typst::HIGHLIGHTS_QUERY,
         tree_sitter_typst::INJECTIONS_QUERY,
         tree_sitter_typst::LOCALS_QUERY,
     );
-    LanguageRegistry::singleton().register("typst", &grammar);
+    LanguageRegistry::singleton().register("typst", &typst);
     set_language_config("typst", Default::default(), cx);
+
+    let markdown = LanguageConfig::new(
+        "markdown",
+        tree_sitter_md::LANGUAGE.into(),
+        vec!["markdown_inline".into()],
+        include_str!("../assets/queries/markdown/highlights.scm"),
+        include_str!("../assets/queries/markdown/injections.scm"),
+        "",
+    );
+    LanguageRegistry::singleton().register("markdown", &markdown);
+    let markdown_inline = LanguageConfig::new(
+        "markdown_inline",
+        tree_sitter_md::INLINE_LANGUAGE.into(),
+        vec![],
+        include_str!("../assets/queries/markdown_inline/highlights.scm"),
+        "",
+        "",
+    );
+    LanguageRegistry::singleton().register("markdown_inline", &markdown_inline);
+    set_language_config("markdown", Default::default(), cx);
 }
 
 /// Build the binding table from `"keystroke" => Action` pairs.
@@ -593,7 +621,7 @@ pub fn run(on_started: impl FnOnce(&mut App) + 'static) {
                 .unwrap_or_default();
             let env_theme = std::env::var("TW_THEME").ok();
             theme::init(env_theme.as_deref(), saved, cx);
-            register_typst_language(cx);
+            register_editor_languages(cx);
 
             cx.bind_keys(key_bindings());
             // The workspace rebuilds this from the persisted settings (recent

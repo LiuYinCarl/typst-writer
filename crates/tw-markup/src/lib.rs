@@ -19,6 +19,7 @@
 
 pub mod format;
 pub mod insert;
+pub mod markdown_outline;
 pub mod outline;
 
 pub use format::EditPlan;

@@ -12,6 +12,7 @@ mod completions;
 mod files;
 mod formatting;
 mod lsp;
+mod markdown;
 mod pane_flip;
 mod pane_visibility;
 mod panels;
@@ -46,7 +47,7 @@ fn setup(cx: &mut TestAppContext) -> (gpui::Entity<WorkspaceView>, &mut gpui::Vi
         // The bundled warm pair goes on top of the component defaults, the
         // order `run` brings the theme layer up in.
         tw_app::theme::install(cx);
-        tw_app::register_typst_language(cx);
+        tw_app::register_editor_languages(cx);
         // The real app registers these in `run`; the tests need them for the
         // shortcut assertions.
         cx.bind_keys(tw_app::key_bindings());
@@ -72,7 +73,7 @@ fn setup_with_root(
     cx.update(|cx| {
         gpui_component::init(cx);
         tw_app::theme::install(cx);
-        tw_app::register_typst_language(cx);
+        tw_app::register_editor_languages(cx);
         cx.bind_keys(tw_app::key_bindings());
         cx.set_reduce_motion(true);
     });

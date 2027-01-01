@@ -2292,6 +2292,7 @@ dependencies = [
  "tracing",
  "tree-sitter",
  "tree-sitter-json",
+ "tree-sitter-md",
  "unicode-bidi",
  "unicode-segmentation",
  "unicode-width",
@@ -6904,6 +6905,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0af592be68c579aa78a16846bd19422978c3c52e438523d45ff5d1bff1f9d4a"
 
 [[package]]
+name = "tree-sitter-md"
+version = "0.5.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8ed661bfe3c264961425f77cd89ad2998bf5d629e71ce8bab1e5d7e940d6246e"
+dependencies = [
+ "cc",
+ "tree-sitter-language",
+]
+
+[[package]]
 name = "tree-sitter-typst"
 version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6951,6 +6962,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "trash",
+ "tree-sitter-md",
  "tree-sitter-typst",
  "tw-lsp",
  "tw-markup",

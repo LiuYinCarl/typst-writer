@@ -80,7 +80,7 @@ fn startup_prunes_missing_recent_files_and_persists(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     cx.update(|cx| {
         gpui_component::init(cx);
-        tw_app::register_typst_language(cx);
+        tw_app::register_editor_languages(cx);
         cx.set_reduce_motion(true);
     });
     let (view, vcx) = cx.add_window_view(|window, cx| {
@@ -125,7 +125,7 @@ fn startup_restores_the_remembered_folder_and_forgets_a_vanished_one(cx: &mut Te
         cx.executor().allow_parking();
         cx.update(|cx| {
             gpui_component::init(cx);
-            tw_app::register_typst_language(cx);
+            tw_app::register_editor_languages(cx);
             cx.set_reduce_motion(true);
         });
         let (view, vcx) = cx.add_window_view(|window, cx| {

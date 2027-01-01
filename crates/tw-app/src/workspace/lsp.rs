@@ -307,6 +307,12 @@ impl WorkspaceView {
     /// changed. `didOpen`/`didClose` stay balanced per document: switching
     /// tabs never closes an entry, so cross-file imports keep resolving.
     pub(crate) fn lsp_sync_document_uri(&mut self, ix: usize, text: &str, cx: &mut Context<Self>) {
+        // tinymist only serves Typst: a Markdown document keeps no language
+        // server entry at all, so nothing is opened, closed or updated for
+        // it.
+        if self.documents[ix].kind == DocumentKind::Markdown {
+            return;
+        }
         let uri = match self.documents[ix].file_path.as_deref() {
             Some(path) => document_uri(Some(path)),
             None => self.documents[ix].lsp_uri.clone(),
