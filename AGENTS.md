@@ -74,6 +74,22 @@ scripts/coverage.sh 90             # 临时提高覆盖率阈值
 - tinymist 通过 release.yml 的 `TINYMIST_VERSION` 锁定随包版本（当前 `v0.15.14`，
   与 typst 0.15 同代）；升级时核对该锁与 typst 版本的配套关系并跑全量测试。
 
+## Agent CLI（AI 原生命令行）
+
+- 形态：`typst-writer agent <命令> [参数]` 驱动运行中的实例（loopback TCP + 随机
+  token，端点文件在 `app_data_dir/agent-endpoint.json`，由 `TW_APP_DATA_DIR` 隔离）；
+  `agent compile <in.typ> [--out out.pdf] [--png-dir dir]` 无头执行；`agent help` 与
+  `docs/agent-commands.md` 是命令参考（后者由 `make agent-docs` 从注册表生成）。
+- 三层命令与 GUI 同一条分发路径：通用动作经 gpui 动作注册表按名分发（与按键/菜单
+  点击相同）；参数化命令调用对话框确认后走的同一批下游方法；读取命令（status /
+  diagnostics / outline / …）返回 JSON。`OpenRecent`（no_json）等对话框开启器一律由
+  参数化命令替代，通用分发会拒绝并提示替代命令。
+- **一致性纪律（机器门禁）**：`tests/ui_render/agent.rs` 两条 gate——(1) parity：人类
+  可达动作必须可按名构造或有替代命令，替代指向已删除动作也红；(2) 文档快照：注册表
+  变化后 `docs/agent-commands.md` 不同步即红。新增菜单动作后跑 `make agent-docs`；
+  新增「打开 OS 对话框」类动作必须同时在 `agent::COMMANDS` 登记参数化命令与
+  `replaces`，否则该对话框无法被 AI 驱动（评审项）。
+
 ## 领域约束
 
 - tinymist 以外部子进程（`tinymist lsp`，stdio JSON-RPC）接入，位置编码硬编码 UTF-16；

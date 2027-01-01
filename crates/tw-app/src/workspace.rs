@@ -74,7 +74,7 @@ mod dialogs;
 mod documents;
 mod export;
 mod external_change;
-mod image_assets;
+pub(crate) mod image_assets;
 mod lsp;
 mod pane_flip;
 mod pane_visibility;
@@ -1252,7 +1252,7 @@ impl WorkspaceView {
     /// engine's disk root as well: it must describe the entry's directory so
     /// the entry's own imports resolve, which matters as soon as a pin
     /// points the entry away from the active tab.
-    fn submit_entry(&mut self, cx: &Context<Self>) -> u64 {
+    pub(crate) fn submit_entry(&mut self, cx: &Context<Self>) -> u64 {
         let (text, buffers, root) = self.entry_compile_inputs(cx);
         self.engine.set_root_dir(root);
         let submission = self.engine.submit_with_buffers(text, buffers);
@@ -1886,7 +1886,7 @@ impl WorkspaceView {
         self.show_command_notice("文档已切换，已取消插入图像", NoticeKind::Error, cx);
     }
 
-    fn finish_image_insert(
+    pub(crate) fn finish_image_insert(
         &mut self,
         destination: PathBuf,
         window: &mut Window,
@@ -2444,7 +2444,7 @@ impl WorkspaceView {
 
     /// Apply a text transform (from `tw_markup::format`) to the editor's primary
     /// selection as one undoable step, then keep the returned range selected.
-    fn apply_format(
+    pub(crate) fn apply_format(
         &mut self,
         transform: impl FnOnce(&str, std::ops::Range<usize>) -> tw_markup::format::EditPlan,
         window: &mut Window,

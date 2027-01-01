@@ -7,6 +7,7 @@
 //! editor (via its input state) and explicit controls do appear, which is
 //! what these assertions target.
 
+mod agent;
 mod completions;
 mod files;
 mod formatting;

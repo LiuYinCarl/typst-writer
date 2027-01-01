@@ -38,6 +38,74 @@ impl WorkspaceView {
     /// Export every compiled page as a PNG file into a user-chosen folder.
     /// Compiles the editor snapshot first, so exports always reflect the
     /// current source even when live preview is paused.
+    /// The agent CLI's PNG export: no dialog, no prompt. Refuses (as the
+    /// JSON reply) when a target name exists and `overwrite` is false;
+    /// writes directly otherwise. The reply is sent when the background
+    /// write finishes.
+    pub(crate) fn export_png_to_directory_for_agent(
+        &mut self,
+        dir: PathBuf,
+        overwrite: bool,
+        cx: &mut Context<Self>,
+    ) -> futures::channel::oneshot::Receiver<serde_json::Value> {
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        let document = self.focus_doc().file_path.clone();
+        let engine = Arc::clone(&self.engine);
+        // Like the PDF path, PNG export follows the preview entry so the
+        // exported pages match what the preview shows.
+        self.submit_entry(cx);
+        let task = cx.background_spawn(async move {
+            let output = engine
+                .compile_blocking(Duration::from_secs(30))
+                .map_err(|error| format!("编译失败：{error}"))?;
+            if output
+                .diagnostics
+                .iter()
+                .any(|d| d.severity == Severity::Error)
+            {
+                return Err("存在编译错误，无法导出 PNG".to_owned());
+            }
+            let total = output.pages.len();
+            let mut pages = Vec::with_capacity(total);
+            for (index, page) in output.pages.iter().enumerate() {
+                let path = dir.join(export::png_file_stem(document.as_deref(), index, total));
+                let bytes = export::png_bytes(page)?;
+                pages.push((path, bytes));
+            }
+            let taken: Vec<String> = pages
+                .iter()
+                .filter(|(path, _)| path.exists())
+                .map(|(path, _)| {
+                    path.file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+                })
+                .collect();
+            if !overwrite && !taken.is_empty() {
+                return Err(format!(
+                    "目标目录已有同名 PNG（{}）；加 --overwrite 覆盖",
+                    taken.join("、")
+                ));
+            }
+            let mut written = 0usize;
+            for (path, bytes) in &pages {
+                std::fs::write(path, bytes)
+                    .map_err(|error| format!("{}：{error}", path.display()))?;
+                written += 1;
+            }
+            Ok(serde_json::json!({ "written": written, "dir": dir }))
+        });
+        cx.spawn(async move |_, _| {
+            let value = match task.await {
+                Ok(value) => serde_json::json!({ "ok": true, "result": value }),
+                Err(error) => serde_json::json!({ "ok": false, "error": error }),
+            };
+            let _ = sender.send(value);
+        })
+        .detach();
+        receiver
+    }
+
     pub fn handle_export_png(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.modal_open() {
             return;
