@@ -1,10 +1,24 @@
 //! Icons bundled with the application and served through GPUI's asset source.
 //!
-//! The set is a hand-picked slice of Lucide (see `assets/icons/LICENSE-LUCIDE`):
-//! the icons the shell draws itself plus the ones gpui-component's input
-//! widgets request by path. Enabling the `bundled` feature of gpui-kit-assets
+//! The set is a hand-picked slice of Lucide (see `assets/icons/LICENSE-LUCIDE`
+//! and `LICENSE-GPUI-KIT`): the icons the shell draws itself ([`Lucide`]),
+//! plus every icon gpui-component's own code may request by path
+//! (`COMPONENT_TABLE`). Enabling the `bundled` feature of gpui-kit-assets
 //! would embed the whole catalog, but it also drags an HTTP client into a
 //! desktop app that never talks to the network, so the files live here instead.
+//!
+//! A widget that asks for an icon the bundle lacks paints nothing and says
+//! nothing: the window controls were blank on Windows and the status bar's
+//! spinner everywhere, for as long as nobody looked. Two guards keep the
+//! table honest:
+//!
+//! - a test reads the compiled gpui-component sources and checks that every
+//!   icon they name is bundled, so a rename or a new widget upstream fails
+//!   the gate rather than blanking a widget;
+//! - in debug builds an unbundled `icons/` request panics right here instead
+//!   of painting nothing. (Headless UI tests never reach it: GPUI's test
+//!   app has its own empty asset source, which is why the scan above exists.)
+//!   Release builds keep reporting a plain miss.
 
 use std::borrow::Cow;
 
@@ -64,6 +78,55 @@ macro_rules! lucide_icons {
     };
 }
 
+/// Icons no shell code names: gpui-component's own widgets request them by
+/// path, so they ride along without a [`Lucide`] variant -- every icon the
+/// library names, whether or not the shell draws that widget today, so that
+/// adopting one later cannot blank it. The `every_icon_the_component_library
+/// _requests_is_bundled` test holds this list to the library's sources.
+macro_rules! component_icons {
+    ($($file:literal),* $(,)?) => {
+        const COMPONENT_TABLE: &[(&str, &[u8])] = &[
+            $((concat!("icons/", $file), include_bytes!(concat!("../assets/icons/", $file)) as &'static [u8])),*
+        ];
+    };
+}
+
+component_icons! {
+    "arrow-down.svg",
+    "arrow-up.svg",
+    "ban.svg",
+    "calendar.svg",
+    "chevron-up.svg",
+    "chevrons-up-down.svg",
+    "delete.svg",
+    "ellipsis.svg",
+    "external-link.svg",
+    "github.svg",
+    "inbox.svg",
+    "inspector.svg",
+    "loader.svg",
+    "maximize.svg",
+    "mic.svg",
+    "minimize.svg",
+    "panel-bottom-open.svg",
+    "panel-bottom.svg",
+    "panel-left.svg",
+    "panel-right.svg",
+    "sort-ascending.svg",
+    "sort-descending.svg",
+    "square.svg",
+    "user.svg",
+    "window-close.svg",
+    "window-maximize.svg",
+    "window-minimize.svg",
+    "window-restore.svg",
+}
+
+/// Every bundled asset, by path.
+fn all_assets() -> impl Iterator<Item = &'static (&'static str, &'static [u8])> {
+    TABLE.iter().chain(COMPONENT_TABLE)
+}
+
 lucide_icons! {
     // Drawn by the shell.
     Asterisk => "asterisk.svg",
@@ -78,7 +141,6 @@ lucide_icons! {
     Folder => "folder.svg",
     FolderTree => "folder-tree.svg",
     Info => "info.svg",
-    LoaderCircle => "loader-circle.svg",
     Minus => "minus.svg",
     PanelLeftClose => "panel-left-close.svg",
     PanelLeftOpen => "panel-left-open.svg",
@@ -136,15 +198,21 @@ pub struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        Ok(TABLE
-            .iter()
+        let found = all_assets()
             .find(|(asset, _)| *asset == path)
-            .map(|(_, bytes)| Cow::Borrowed(*bytes)))
+            .map(|(_, bytes)| Cow::Borrowed(*bytes));
+        //
+        // Not reached by the headless UI tests (see the module docs); it is
+        // what a debug run of the app sees instead of a blank widget.
+        debug_assert!(
+            found.is_some() || !path.starts_with("icons/"),
+            "icon asset not bundled: {path} (add it to crates/tw-app/src/assets.rs)"
+        );
+        Ok(found)
     }
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
-        Ok(TABLE
-            .iter()
+        Ok(all_assets()
             .filter(|(asset, _)| asset.starts_with(path))
             .map(|(asset, _)| SharedString::new(*asset))
             .collect())
@@ -154,6 +222,9 @@ impl AssetSource for Assets {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
+    use std::path::Path;
+    use std::process::Command;
 
     #[test]
     fn every_icon_lists_a_distinct_embedded_asset() {
@@ -172,14 +243,143 @@ mod tests {
 
     #[test]
     fn unknown_paths_are_reported_as_missing() {
-        assert!(Assets.load("icons/does-not-exist.svg").unwrap().is_none());
+        assert!(Assets.load("does-not-exist.bin").unwrap().is_none());
         assert!(Assets.load("").unwrap().is_none());
+    }
+
+    /// Icons gpui-component names but does not ship in its own default
+    /// bundle either: its settings page asks for `Undo2`, a file the crate
+    /// has never carried. Nothing to copy, so the scan lets it pass.
+    const KNOWN_UPSTREAM_GAPS: &[&str] = &["icons/undo2.svg"];
+
+    /// Every icon gpui-component's own code may request, read off its
+    /// sources at test time, so the bundle follows a rename or a new widget
+    /// without anyone remembering to update a list here. The library only
+    /// names icons as `IconName::Variant` constants, each resolving to
+    /// `icons/<kebab-case variant>.svg`.
+    #[test]
+    fn every_icon_the_component_library_requests_is_bundled() {
+        let requested = component_icon_requests();
+        assert!(
+            requested.len() > 40,
+            "the scan must find the library's requests, got {requested:?}"
+        );
+        for path in &requested {
+            if KNOWN_UPSTREAM_GAPS.contains(&path.as_str()) {
+                continue;
+            }
+            assert!(
+                Assets.load(path).unwrap().is_some(),
+                "{path} is requested by gpui-component but not bundled; copy it \
+                 from gpui-kit-assets into crates/tw-app/assets/icons and list it \
+                 in COMPONENT_TABLE"
+            );
+        }
+        // The probe is not vacuous: a name the library uses and the bundle
+        // had been missing (the window controls, the spinner) is in the scan.
+        for path in [
+            "icons/window-minimize.svg",
+            "icons/window-close.svg",
+            "icons/loader.svg",
+        ] {
+            assert!(requested.contains(path), "{path} must be in the scan");
+        }
+    }
+
+    /// Paths of every icon named as `IconName::Variant` anywhere in the
+    /// compiled gpui-component sources, located through `cargo metadata` so
+    /// registry, path and git dependencies all resolve.
+    fn component_icon_requests() -> BTreeSet<String> {
+        let output = Command::new(env!("CARGO"))
+            .args([
+                "metadata",
+                "--format-version",
+                "1",
+                "--offline",
+                "--manifest-path",
+            ])
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
+            .output()
+            .expect("cargo metadata runs");
+        assert!(
+            output.status.success(),
+            "cargo metadata failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let metadata: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("cargo metadata prints JSON");
+        let manifest_path = metadata["packages"]
+            .as_array()
+            .expect("packages array")
+            .iter()
+            .find(|package| package["name"] == "gpui-component")
+            .expect("gpui-component is a dependency")["manifest_path"]
+            .as_str()
+            .expect("manifest path");
+        let sources = Path::new(manifest_path)
+            .parent()
+            .expect("manifest directory")
+            .join("src");
+        let mut requests = BTreeSet::new();
+        collect_icon_requests(&sources, &mut requests);
+        requests
+    }
+
+    fn collect_icon_requests(dir: &Path, requests: &mut BTreeSet<String>) {
+        for entry in std::fs::read_dir(dir).expect("readable source directory") {
+            let path = entry.expect("readable directory entry").path();
+            if path.is_dir() {
+                collect_icon_requests(&path, requests);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                let source = std::fs::read_to_string(&path).expect("readable source file");
+                for after in source.split("IconName::").skip(1) {
+                    let variant: String = after
+                        .chars()
+                        .take_while(char::is_ascii_alphanumeric)
+                        .collect();
+                    // Associated items and trait paths start lowercase
+                    // (`IconName::path`); constants are PascalCase.
+                    if variant.starts_with(|first: char| first.is_ascii_uppercase()) {
+                        requests.insert(format!("icons/{}.svg", kebab_case(&variant)));
+                    }
+                }
+            }
+        }
+    }
+
+    /// The variant-to-file rule of gpui-kit-assets' build script: each
+    /// uppercase letter starts a new dash-separated word.
+    fn kebab_case(variant: &str) -> String {
+        let mut kebab = String::with_capacity(variant.len() + 4);
+        for (index, ch) in variant.chars().enumerate() {
+            if index > 0 && ch.is_ascii_uppercase() {
+                kebab.push('-');
+            }
+            kebab.push(ch.to_ascii_lowercase());
+        }
+        kebab
+    }
+
+    /// The guard that turns a silent blank into a failing test: a debug
+    /// build refuses to serve nothing for an icon.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "icon asset not bundled: icons/does-not-exist.svg")]
+    fn an_unbundled_icon_request_fails_loudly_in_debug() {
+        let _ = Assets.load("icons/does-not-exist.svg");
+    }
+
+    /// Release builds keep the plain miss report; the guard is debug-only.
+    #[cfg(not(debug_assertions))]
+    #[test]
+    fn an_unbundled_icon_is_a_plain_miss_in_release() {
+        assert!(Assets.load("icons/does-not-exist.svg").unwrap().is_none());
     }
 
     #[test]
     fn list_filters_by_prefix() {
         let icons = Assets.list("icons/").unwrap();
-        assert_eq!(icons.len(), Lucide::ALL.len());
+        assert_eq!(icons.len(), Lucide::ALL.len() + COMPONENT_TABLE.len());
         assert!(Assets.list("fonts/").unwrap().is_empty());
         let circles = Assets.list("icons/circle-").unwrap();
         assert_eq!(circles.len(), 3);

@@ -1,0 +1,20 @@
+The files window-minimize.svg, window-maximize.svg, window-restore.svg,
+window-close.svg and github.svg in this directory are copied verbatim from
+gpui-kit-assets 1.0.0 (https://github.com/longbridge/gpui-kit, crate
+gpui-kit-assets, directory assets/icons/), the icon bundle of GPUI Kit /
+gpui-component. The window glyphs are the ones gpui-component's TitleBar
+draws for the window controls on Windows and Linux.
+
+The crate declares the Apache License, Version 2.0 in its metadata. A copy
+of the license is in the repository root (LICENSE, "Apache License,
+Version 2.0"). You may obtain another copy at
+https://www.apache.org/licenses/LICENSE-2.0.
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+License for the specific language governing permissions and limitations under
+the License.
+
+Every other .svg file in this directory is Lucide and covered by
+LICENSE-LUCIDE.

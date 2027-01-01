@@ -104,6 +104,12 @@ scripts/coverage.sh 90             # 临时提高覆盖率阈值
   同一 World 实例并发编译。
 - 预览渲染管线：typst compile -> typst-render(Pixmap RGBA) -> GPUI RenderImage，页级缓存。
 - 数学符号插入优先直接插入 Unicode 字符（typst 数学模式原生支持），名称形式作为备选。
+- 图标资源：应用不启用 gpui-kit-assets 的 `bundled` 特性（会拖入 HTTP 客户端），
+  `crates/tw-app/src/assets.rs` 自带图标表，缺了只会静默空白（窗口按钮、spinner 都出过
+  这种事）。门禁是 `every_icon_the_component_library_requests_is_bundled`：测试运行时用
+  `cargo metadata` 定位已编译的 gpui-component 源码，扫出其请求的全部 `IconName`，逐个
+  断言已打包——升级 gpui-component 后若它改了图标名或新增控件，门禁自动变红。注意 GPUI
+  的测试 App 用自己的空资源源，UI 测试不经过应用的 `Assets`，别指望靠渲染测试发现缺图标。
 
 ## 发布纪律（重要）
 
