@@ -318,9 +318,21 @@ fn self_contained_project_compiles_without_any_packages() {
     let point = output
         .jump_from_cursor(marker)
         .expect("entry heading maps to a page position");
+    // `jump_from_cursor` reports the glyph's baseline-left corner. Click a
+    // little inside the glyph instead of exactly on the frame boundary: a
+    // group transform inverted for the hit test can move an exact boundary
+    // point by a floating-point ulp on some platforms (macOS/arm64), which
+    // would turn a real in-text click into an apparent miss.
+    let click_x = point.x_px + 1.0;
+    let click_y = point.y_px - 1.0;
     let range = output
-        .jump_from_click(point.page, point.x_px, point.y_px)
-        .expect("heading maps back to the entry source");
+        .jump_from_click(point.page, click_x, click_y)
+        .unwrap_or_else(|| {
+            panic!(
+                "heading maps back to the entry source (point {:?}, click {click_x}, {click_y})",
+                point
+            )
+        });
     assert!(
         range.start <= marker && marker <= range.end,
         "round trip returned {range:?} for the marker at {marker}"
