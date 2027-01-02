@@ -37,7 +37,7 @@ use gpui_component::highlighter::{LanguageConfig, LanguageRegistry};
 use gpui_component::input::set_language_config;
 use gpui_platform::application;
 
-use crate::settings::Settings;
+use crate::settings::{Settings, ThemeModeSetting};
 pub use workspace::WorkspaceView;
 
 /// Smallest window that keeps both panes usable.
@@ -233,13 +233,17 @@ macro_rules! bindings {
 /// workspace because they are window commands: each one must work whether
 /// the editor, a toolbar control or nothing at all has focus.
 pub fn key_bindings() -> Vec<KeyBinding> {
-    // Note on precedence: in the gpui keymap an unscoped binding outranks
-    // every context-scoped one, so global entries here shadow editor-only
-    // keys. The editing commands below reuse the very action types the
+    // Note on precedence: the gpui keymap ranks a binding by the deepest
+    // context it matches, and among equal depths the binding registered
+    // later wins. An unscoped binding is treated as matching at the deepest
+    // active context, so it does not outrank editor-scoped bindings; because
+    // these entries are registered after the framework's built-in editor
+    // bindings, an unscoped app binding can still shadow an editor key. The
+    // editing commands below therefore reuse the very action types the
     // editor binds (gpui-base input), so shadowing them changes nothing;
     // keys the editor binds to other actions (cmd-f search, ctrl-k
-    // kill-to-line-end) are scoped to the workspace instead -- see the
-    // scoped entries at the end.
+    // kill-to-line-end) are scoped to "Workspace" and added at the end, so
+    // the editor's deeper context wins while an input has focus.
     let mut keys = bindings!(
         "n" => New,
         "shift-n" => NewFromTemplate,
@@ -490,18 +494,22 @@ pub fn app_menus(
                     ],
                 }),
                 MenuItem::separator(),
-                MenuItem::action("符号面板", ToggleSymbols),
+                MenuItem::action("符号面板", ToggleSymbols).checked(settings.symbols_visible),
                 MenuItem::action("目录树", ToggleTree).checked(settings.tree_visible),
-                MenuItem::action("诊断面板", ToggleDiagnostics),
+                MenuItem::action("诊断面板", ToggleDiagnostics)
+                    .checked(settings.diagnostics_visible),
                 MenuItem::action("重新编译", RefreshPreview),
                 MenuItem::separator(),
                 MenuItem::submenu(Menu {
                     name: "外观".into(),
                     disabled: false,
                     items: vec![
-                        MenuItem::action("跟随系统", SetThemeSystem),
-                        MenuItem::action("浅色", SetThemeLight),
-                        MenuItem::action("深色", SetThemeDark),
+                        MenuItem::action("跟随系统", SetThemeSystem)
+                            .checked(settings.theme_mode == ThemeModeSetting::System),
+                        MenuItem::action("浅色", SetThemeLight)
+                            .checked(settings.theme_mode == ThemeModeSetting::Light),
+                        MenuItem::action("深色", SetThemeDark)
+                            .checked(settings.theme_mode == ThemeModeSetting::Dark),
                     ],
                 }),
                 MenuItem::separator(),
@@ -742,6 +750,27 @@ mod tests {
         labels
     }
 
+    /// The checked state of the first action with `label`, submenus included.
+    fn menu_item_checked(menus: &[Menu], label: &str) -> Option<bool> {
+        fn walk<'a>(items: impl IntoIterator<Item = &'a MenuItem>, label: &str) -> Option<bool> {
+            for item in items {
+                match item {
+                    MenuItem::Action { name, checked, .. } if name.as_ref() == label => {
+                        return Some(*checked);
+                    }
+                    MenuItem::Submenu(menu) => {
+                        if let Some(checked) = walk(&menu.items, label) {
+                            return Some(checked);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        walk(menus.iter().flat_map(|menu| &menu.items), label)
+    }
+
     #[test]
     fn every_action_has_a_menu_entry_and_a_shortcut() {
         let shortcuts = bindings();
@@ -884,6 +913,41 @@ mod tests {
         ] {
             assert!(labels.iter().any(|label| label == expected), "{expected}");
         }
+    }
+
+    #[test]
+    fn view_and_appearance_menus_report_the_current_state() {
+        let settings = Settings {
+            symbols_visible: true,
+            diagnostics_visible: true,
+            tree_visible: false,
+            theme_mode: ThemeModeSetting::Dark,
+            ..Default::default()
+        };
+        let menus = app_menus(&settings, ViewSwitches::default(), false, false);
+        assert_eq!(menu_item_checked(&menus, "符号面板"), Some(true));
+        assert_eq!(menu_item_checked(&menus, "诊断面板"), Some(true));
+        assert_eq!(menu_item_checked(&menus, "目录树"), Some(false));
+        assert_eq!(menu_item_checked(&menus, "跟随系统"), Some(false));
+        assert_eq!(menu_item_checked(&menus, "浅色"), Some(false));
+        assert_eq!(menu_item_checked(&menus, "深色"), Some(true));
+
+        let settings = Settings {
+            theme_mode: ThemeModeSetting::Light,
+            ..Default::default()
+        };
+        let menus = app_menus(&settings, ViewSwitches::default(), false, false);
+        assert_eq!(menu_item_checked(&menus, "符号面板"), Some(false));
+        assert_eq!(menu_item_checked(&menus, "诊断面板"), Some(false));
+        assert_eq!(menu_item_checked(&menus, "跟随系统"), Some(false));
+        assert_eq!(menu_item_checked(&menus, "浅色"), Some(true));
+        assert_eq!(menu_item_checked(&menus, "深色"), Some(false));
+
+        let settings = Settings::default();
+        let menus = app_menus(&settings, ViewSwitches::default(), false, false);
+        assert_eq!(menu_item_checked(&menus, "跟随系统"), Some(true));
+        assert_eq!(menu_item_checked(&menus, "浅色"), Some(false));
+        assert_eq!(menu_item_checked(&menus, "深色"), Some(false));
     }
 
     #[test]

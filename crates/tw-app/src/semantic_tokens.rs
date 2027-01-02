@@ -242,8 +242,11 @@ impl SemanticTokenMap {
     /// Mapped modifier bits are folded into the token type index here
     /// ([`Self::legend_index_for`]); the editor's decoder ignores modifiers, so
     /// the outgoing bitset is always zero. Tokens whose server type index is
-    /// outside the advertised legend are skipped while keeping delta cursors
-    /// accurate for subsequent tokens.
+    /// outside the advertised legend are skipped; the delta cursor only
+    /// advances for tokens that are actually emitted. `delta_start` is
+    /// relative to the previous emitted token's start (`delta_line == 0`),
+    /// or the token's absolute start column on a new line, per the LSP
+    /// semantic-token encoding.
     pub fn encode_relative(&self, tokens: &[SemanticToken]) -> Vec<LspSemanticToken> {
         let mut sorted = tokens.to_vec();
         sorted.sort_by_key(|token| (token.line, token.start_char));
@@ -252,6 +255,10 @@ impl SemanticTokenMap {
         sorted
             .iter()
             .filter_map(|token| {
+                // Validate before touching the cursor: a skipped token was
+                // never emitted, so it must not become the base for the next
+                // token's deltas.
+                let token_type = self.legend_index_for(token)?;
                 let delta_line = token.line.saturating_sub(line);
                 let delta_start = if delta_line > 0 {
                     token.start_char
@@ -260,7 +267,6 @@ impl SemanticTokenMap {
                 };
                 line = token.line;
                 character = token.start_char;
-                let token_type = self.legend_index_for(token)?;
                 Some(LspSemanticToken {
                     delta_line,
                     delta_start,
@@ -762,7 +768,7 @@ mod tests {
         assert_eq!(encoded[2].delta_line, 0, "same line keeps the line cursor");
         assert_eq!(
             encoded[2].delta_start, 6,
-            "same line deltas from the last end"
+            "same line deltas are relative to the previous emitted token's start"
         );
     }
 
@@ -902,8 +908,8 @@ mod tests {
             ""
         );
 
-        // Out-of-range type indexes are skipped while preserving accurate
-        // deltas for subsequent valid tokens.
+        // Out-of-range type indexes are skipped. The cursor stays at the last
+        // emitted token (here the initial origin), not at the skipped start.
         let drifted = SemanticToken {
             line: 0,
             start_char: 1,
@@ -922,12 +928,43 @@ mod tests {
         assert_eq!(encoded_mixed.len(), 1);
         assert_eq!(encoded_mixed[0].delta_line, 0);
         assert_eq!(
-            encoded_mixed[0].delta_start, 4,
-            "delta stays relative to the skipped token's start column (5 - 1)"
+            encoded_mixed[0].delta_start, 5,
+            "delta is relative to the previous emitted token, not the skipped one"
         );
         assert_eq!(
             map.editor_legend().token_types[encoded_mixed[0].token_type as usize].as_str(),
             "function"
+        );
+    }
+
+    #[test]
+    fn encode_relative_only_advances_for_emitted_tokens_across_same_and_new_lines() {
+        let map = SemanticTokenMap::from_server_legend(&standard_server_legend()).unwrap();
+        let token = |line: u32, start_char: u32, token_type: u32| SemanticToken {
+            line,
+            start_char,
+            length: 2,
+            token_type,
+            token_modifiers: 0,
+        };
+        let tokens = [
+            token(0, 2, 2),  // keyword, emitted; cursor 0:2
+            token(0, 4, 99), // unknown type, skipped
+            token(0, 7, 1),  // function, emitted: 7 - 2 = 5 on the same line
+            token(1, 3, 0),  // text, emitted: new line, absolute column 3
+            token(2, 6, 99), // unknown type, skipped on a new line
+            token(3, 2, 1),  // function, emitted: delta line 2 (3 - 1), column 2
+            token(3, 8, 0),  // text, emitted: same line 8 - 2 = 6
+        ];
+        let encoded = map.encode_relative(&tokens);
+        let deltas: Vec<(u32, u32)> = encoded
+            .iter()
+            .map(|token| (token.delta_line, token.delta_start))
+            .collect();
+        assert_eq!(
+            deltas,
+            vec![(0, 2), (0, 5), (1, 3), (2, 2), (0, 6)],
+            "deltas are computed only from emitted tokens and span line changes"
         );
     }
 

@@ -1,6 +1,13 @@
 //! Saving: the save/Save-As commands, the shared write-back path behind
 //! closing and quitting, and auto-save (idle debounce plus the conflict
 //! suppression while an external change is pending).
+//!
+//! Every write of a document goes through [`WorkspaceView::reserve_write`]
+//! and [`write_if_latest`]: the newest claimed sequence wins, so an older
+//! auto-save that finishes late cannot overwrite a newer save, Save As or
+//! rename. The explicit save commands write on a background task for the
+//! same reason; the blocking helper remains for callers that must know the
+//! result before continuing (close/quit, the agent command).
 
 use std::future::Future;
 
@@ -9,6 +16,26 @@ use tw_text::paths::ensure_extension;
 
 /// The name a Save As dialog suggests for a document that has none.
 const UNTITLED_SAVE_NAME: &str = "未命名.typ";
+
+/// Why a document write was scheduled; decides how a failure is reported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SavePurpose {
+    AutoSave,
+    Explicit,
+}
+
+/// Move the preview pin from `old_path` to `new_path` when the pin still
+/// names the saved document. An untitled first save has no old path, so it
+/// must never claim the pin (even though `None == None` would compare equal).
+fn follow_pin_after_save(pinned: &mut Option<PathBuf>, old_path: Option<&Path>, new_path: &Path) {
+    if let Some(old) = old_path
+        && pinned
+            .as_deref()
+            .is_some_and(|current| paths_equal(current, old))
+    {
+        *pinned = Some(new_path.to_path_buf());
+    }
+}
 
 impl WorkspaceView {
     /// Start the Save As dialog for the focused document: it opens in the
@@ -38,15 +65,17 @@ impl WorkspaceView {
         }
     }
 
-    /// Auto-save timer fired: write the document back to its file when it
+    /// Auto-save timer fired: write document `id` back to its file when it
     /// still carries unsaved changes and auto-save is enabled. Untitled
-    /// documents have no destination and are never written. The write is
-    /// deliberately silent: the input path already keeps the engine and the
-    /// language server current, so no document reset or recompile follows.
-    pub(crate) fn auto_save_if_due(&mut self, ix: usize, version: u64, cx: &mut Context<Self>) {
-        let Some(doc) = self.documents.get(ix) else {
+    /// documents have no destination and are never written. The document is
+    /// named by its stable id, so a tab closed or reordered while the timer
+    /// waited cannot redirect the write; a replacement supersedes the write
+    /// sequence and the late completion settles nothing.
+    pub(crate) fn auto_save_if_due(&mut self, id: u64, version: u64, cx: &mut Context<Self>) {
+        let Some(ix) = self.document_index(id) else {
             return;
         };
+        let doc = &self.documents[ix];
         if doc.changed_version != version || !doc.dirty || !self.settings.auto_save {
             return;
         }
@@ -61,42 +90,118 @@ impl WorkspaceView {
             return;
         };
         let text = doc.editor_text(cx);
-        let write_text = text.clone();
-        let write_path = path.clone();
-        let generation = self.document_generation;
-        let task =
-            cx.background_spawn(async move { write_document_atomic(&write_path, &write_text) });
+        self.spawn_document_save(id, path, text, SavePurpose::AutoSave, cx);
+    }
+
+    /// Schedule a background write of `text` to `path` for document `id` and
+    /// settle its result on the UI thread. The write carries a fresh
+    /// sequence number, so every older in-flight write of the document is
+    /// superseded and the completion only settles while it is still newest.
+    pub(crate) fn spawn_document_save(
+        &mut self,
+        id: u64,
+        path: PathBuf,
+        text: String,
+        purpose: SavePurpose,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ix) = self.document_index(id) else {
+            return;
+        };
+        let seq = self.reserve_write(id);
+        self.documents[ix].write_seq = seq;
+        let gate = self.write_gate.clone();
+        let task_path = path.clone();
+        let task_text = text.clone();
+        let task = cx
+            .background_spawn(async move { write_if_latest(&gate, id, seq, task_path, task_text) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
-                // A newer edit, document switch or Save As owns the state now.
-                let unchanged = this.documents.get(ix).is_some_and(|doc| {
-                    doc.changed_version == version
-                        && doc.file_path.as_deref() == Some(path.as_path())
-                });
-                if !unchanged || this.document_generation != generation {
-                    return;
-                }
-                match result {
-                    Ok(()) => {
-                        let doc = &mut this.documents[ix];
-                        doc.saved_digest = Some(digest(&text));
-                        doc.dirty = false;
-                        doc.disk_snapshot = DiskSnapshot::stat(&path);
-                        this.flash_auto_saved(cx);
-                    }
-                    Err(error) => {
-                        this.show_command_notice(
-                            format!("自动保存失败：{error}"),
-                            NoticeKind::Error,
-                            cx,
-                        );
-                    }
-                }
+                this.finish_document_save(id, seq, &path, &text, result, purpose, cx)
             })
             .ok();
         })
         .detach();
+    }
+
+    /// Completion of a background write: settle the document only when `seq`
+    /// is still its newest write and the document is still open.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_document_save(
+        &mut self,
+        id: u64,
+        seq: u64,
+        path: &Path,
+        text: &str,
+        result: Result<bool, String>,
+        purpose: SavePurpose,
+        cx: &mut Context<Self>,
+    ) {
+        self.write_gate.finish(id);
+        let Some(ix) = self.document_index(id) else {
+            return;
+        };
+        if self.documents[ix].write_seq != seq {
+            return;
+        }
+        match result {
+            Ok(true) => {
+                self.settle_saved_document(id, path, text, cx);
+                if purpose == SavePurpose::AutoSave {
+                    self.flash_auto_saved(cx);
+                }
+            }
+            Ok(false) => {}
+            Err(error) => {
+                let message = match purpose {
+                    SavePurpose::AutoSave => format!("自动保存失败：{error}"),
+                    SavePurpose::Explicit => format!("保存失败：{error}"),
+                };
+                self.show_command_notice(message, NoticeKind::Error, cx);
+            }
+        }
+    }
+
+    /// Settle document `id` after `text` was written to `path`: the saved
+    /// digest, dirty mark against the live buffer (an edit during the write
+    /// stays dirty), the disk baseline and clearing the external-change flag
+    /// this write just resolved. A path change then follows the same path
+    /// change routine as a tree rename: kind, outline, highlighter, compile,
+    /// language server and tree all move with it.
+    pub(crate) fn settle_saved_document(
+        &mut self,
+        id: u64,
+        path: &Path,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ix) = self.document_index(id) else {
+            return;
+        };
+        let old_path = self.documents[ix].file_path.clone();
+        let current_text = self.documents[ix].editor_text(cx);
+        {
+            let doc = &mut self.documents[ix];
+            doc.file_path = Some(path.to_path_buf());
+            doc.saved_digest = Some(digest(text));
+            doc.dirty = doc.saved_digest != Some(digest(&current_text));
+            doc.disk_snapshot = DiskSnapshot::stat(path);
+            doc.external_changed = false;
+        }
+        self.cache_file_text(path, text);
+        let path_changed = old_path
+            .as_deref()
+            .is_none_or(|old| !paths_equal(old, path));
+        if !path_changed {
+            return;
+        }
+        // A pinned entry follows its document through Save As: the pin
+        // names the document, not one particular path. An untitled document
+        // was never pinned, so only a real old path can own the pin.
+        follow_pin_after_save(&mut self.pinned_entry, old_path.as_deref(), path);
+        self.record_recent_file(path, cx);
+        self.apply_document_path_change(id, old_path.as_deref(), path, cx);
     }
 
     /// Show the「已自动保存」note in the status bar, then clear it once it
@@ -154,10 +259,12 @@ impl WorkspaceView {
         .detach();
     }
 
-    /// Write document `ix` to `path` and update its save state. A path
-    /// change (Save As, or the first save of an untitled document) moves the
-    /// engine root and the language-server entry for that document; the
-    /// compile pipeline is only re-kicked while the document is on screen.
+    /// Write document `ix` to `path` and settle its save state. This blocking
+    /// form is for callers that need the result before continuing (closing,
+    /// quitting, the agent command); the explicit save commands use
+    /// [`Self::spawn_document_save`] instead. It still claims a sequence
+    /// number and takes the document's write lock, so an auto-save that is
+    /// already running finishes first and a queued older one skips.
     pub(crate) fn save_document_to(
         &mut self,
         ix: usize,
@@ -165,55 +272,23 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) -> bool {
         let path = absolute_path(path);
-        let text = self.documents[ix].editor_text(cx);
-        let old_path = self.documents[ix].file_path.clone();
-        let path_changed = old_path.as_deref() != Some(path.as_path());
-        match write_document_atomic(&path, &text) {
-            Ok(()) => {
-                {
-                    let doc = &mut self.documents[ix];
-                    doc.file_path = Some(path.clone());
-                    doc.saved_digest = Some(digest(&text));
-                    doc.disk_snapshot = DiskSnapshot::stat(&path);
-                    doc.dirty = false;
-                    doc.external_changed = false;
-                }
-                // A pinned entry follows its document through Save As: the
-                // pin names the document, not one particular path.
-                if self.pinned_entry.as_deref() == old_path.as_deref() {
-                    self.pinned_entry = Some(path.clone());
-                }
-                self.record_recent_file(&path, cx);
-                if path_changed {
-                    // A Save As can move the document between the two
-                    // formats (an extension edit is all it takes): the
-                    // kind, the editor's grammar and the outline all
-                    // follow the new path, and the pipelines settle from
-                    // submit_entry below.
-                    self.documents[ix].kind = DocumentKind::of(Some(path.as_path()));
-                    let kind = self.documents[ix].kind;
-                    self.documents[ix].outline_entries = outline_for(kind, &text);
-                    self.documents[ix].editor.update(cx, |ed, cx| {
-                        ed.set_highlighter(kind.language(), cx);
-                    });
-                    self.documents[ix].compile_status = CompileStatus::Compiling;
-                    if ix == self.focus_doc_index() {
-                        self.submit_entry(cx);
-                        self.apply_doc_diagnostics(ix, &text, cx);
-                    }
-                    self.lsp_sync_document_uri(ix, &text, cx);
-                    // The saved file is new on disk (a first save, or a Save
-                    // As to another name or folder): re-read the tree now so
-                    // it lists the file, following the root to the
-                    // document's new folder when the tree had none of its
-                    // own.
-                    self.sync_tree(cx);
-                    self.refresh_tree(cx);
-                }
+        let Some(doc) = self.documents.get(ix) else {
+            return false;
+        };
+        let id = doc.id;
+        let text = doc.editor_text(cx);
+        let seq = self.reserve_write(id);
+        self.documents[ix].write_seq = seq;
+        let result = write_if_latest(&self.write_gate, id, seq, path.clone(), text.clone());
+        self.write_gate.finish(id);
+        match result {
+            Ok(true) => {
+                self.settle_saved_document(id, &path, &text, cx);
                 true
             }
-            Err(e) => {
-                self.show_command_notice(format!("保存失败：{e}"), NoticeKind::Error, cx);
+            Ok(false) => false,
+            Err(error) => {
+                self.show_command_notice(format!("保存失败：{error}"), NoticeKind::Error, cx);
                 false
             }
         }
@@ -233,30 +308,69 @@ impl WorkspaceView {
         if self.modal_open() {
             return;
         }
-        match self.focus_doc().file_path.clone() {
-            Some(path) => {
-                let _ = self.write_active_document_to(path, cx);
-                cx.notify();
-            }
-            None => self.handle_save_as(window, cx),
-        }
+        let id = self.focus_doc().id;
+        let Some(path) = self.focus_doc().file_path.clone() else {
+            self.handle_save_as(window, cx);
+            return;
+        };
+        let text = self.focus_doc().editor_text(cx);
+        self.spawn_document_save(id, absolute_path(path), text, SavePurpose::Explicit, cx);
+        cx.notify();
     }
 
     pub fn handle_save_as(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if self.modal_open() {
             return;
         }
+        // The destination belongs to the document that was focused when the
+        // dialog opened, not whatever happens to be focused when its answer
+        // drains on a later frame.
+        let id = self.focus_doc().id;
         let task = self.prompt_save_as(cx);
         cx.spawn(async move |this, cx| {
             let Some(path) = task.await else {
                 return;
             };
             this.update(cx, |this, cx| {
-                this.pending_save_as = Some(path);
+                this.pending_save_as = Some((id, absolute_path(path)));
                 cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_untitled_first_save_does_not_claim_the_pin() {
+        let mut pinned: Option<PathBuf> = None;
+        follow_pin_after_save(&mut pinned, None, Path::new("/tmp/first.typ"));
+        assert_eq!(pinned, None, "no old path can own the pin");
+    }
+
+    #[test]
+    fn a_pinned_document_follows_its_save_as() {
+        let mut pinned = Some(PathBuf::from("/tmp/chapter.typ"));
+        follow_pin_after_save(
+            &mut pinned,
+            Some(Path::new("/tmp/chapter.typ")),
+            Path::new("/tmp/chapter-v2.typ"),
+        );
+        assert_eq!(pinned, Some(PathBuf::from("/tmp/chapter-v2.typ")));
+    }
+
+    #[test]
+    fn a_pin_on_another_document_stays_put() {
+        let mut pinned = Some(PathBuf::from("/tmp/other.typ"));
+        follow_pin_after_save(
+            &mut pinned,
+            Some(Path::new("/tmp/chapter.typ")),
+            Path::new("/tmp/chapter-v2.typ"),
+        );
+        assert_eq!(pinned, Some(PathBuf::from("/tmp/other.typ")));
     }
 }

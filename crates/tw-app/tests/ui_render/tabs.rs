@@ -263,7 +263,7 @@ fn two_tabs_keep_buffers_undo_and_dirty_marks_independent(cx: &mut TestAppContex
 
     // Undo in beta: its own history reverts it, alpha still untouched.
     vcx.update(|window, cx| view.update(cx, |view, cx| view.focus_editor(window, cx)));
-    vcx.simulate_keystrokes("cmd-z");
+    vcx.simulate_keystrokes(&primary_shortcut("z"));
     vcx.run_until_parked();
     assert_eq!(
         document_text(&view, vcx, 2),
@@ -550,5 +550,69 @@ fn close_command_closes_the_active_tab(cx: &mut TestAppContext) {
         vcx.update(|_, cx| view.read_with(cx, |view, _| view.document_count_for_testing())),
         1,
         "the command closed the active tab"
+    );
+}
+
+/// The editor subscriptions and change handlers must follow the document a
+/// tab holds, not the index it had when the tab was subscribed. Closing a
+/// tab before another one shifts every later document down an index; the
+/// surviving document must still accept edits without touching a neighbour
+/// or panicking on an out-of-range index.
+#[gpui::test]
+fn closing_an_earlier_tab_keeps_the_surviving_tab_editable(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let alpha = dir.path().join("alpha.typ");
+    let beta = dir.path().join("beta.typ");
+    std::fs::write(&alpha, "= alpha\n").unwrap();
+    std::fs::write(&beta, "= beta\n").unwrap();
+
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    open_recent(vcx, alpha.clone());
+    open_recent(vcx, beta.clone());
+    assert_eq!(document_text(&view, vcx, 2), "= beta\n");
+
+    // Close alpha (tab 1) while beta (tab 2) keeps its editor and its
+    // subscription. Beta shifts to index 1.
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| view.switch_to_tab_for_testing(1, window, cx));
+    });
+    vcx.run_until_parked();
+    vcx.dispatch_action(tw_app::Close);
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.document_count_for_testing())),
+        2,
+        "the alpha tab closed and the demo tab plus beta remain"
+    );
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.active_tab_for_testing())),
+        1,
+        "beta moved down to the closed tab's index"
+    );
+    assert_eq!(document_text(&view, vcx, 1), "= beta\n");
+
+    // Editing beta must land in beta, mark beta dirty and leave the demo
+    // tab alone -- not index the old subscription captured, and not panic.
+    vcx.update(|window, cx| {
+        view.update(cx, |view, cx| {
+            view.editor_entity()
+                .update(cx, |editor, cx| editor.insert("X".to_string(), window, cx));
+        });
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        document_text(&view, vcx, 1),
+        "X= beta\n",
+        "the edit reached the surviving document"
+    );
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.document_dirty_for_testing(1))),
+        Some(true),
+        "beta owns the dirty mark"
+    );
+    assert!(
+        !document_text(&view, vcx, 0).starts_with('X'),
+        "the demo tab's buffer is untouched"
     );
 }

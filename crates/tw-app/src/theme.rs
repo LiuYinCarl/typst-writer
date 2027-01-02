@@ -48,8 +48,9 @@ pub fn install(cx: &mut App) {
 
 /// The appearance to start in. `TW_THEME=dark|light` overrides everything
 /// (for screenshots and theme debugging); any other value is no override
-/// and follows the system appearance; unset restores `saved`, the
-/// preference the user picked in the view menu.
+/// and restores `saved`; unset restores `saved` as well, the preference the
+/// user picked in the view menu. An invalid override must not silently
+/// replace a saved Light/Dark choice with `System`.
 pub(crate) fn startup_preference(
     env_theme: Option<&str>,
     saved: ThemeModeSetting,
@@ -57,7 +58,7 @@ pub(crate) fn startup_preference(
     match env_theme {
         Some("dark") => ThemeModeSetting::Dark,
         Some("light") => ThemeModeSetting::Light,
-        Some(_) => ThemeModeSetting::System,
+        Some(_) => saved,
         None => saved,
     }
 }
@@ -213,8 +214,13 @@ mod tests {
         );
         assert_eq!(
             startup_preference(Some("sepia"), saved),
-            ThemeModeSetting::System,
-            "an unrecognized value is no override"
+            saved,
+            "an unrecognized value is no override: the saved choice stays"
+        );
+        assert_eq!(
+            startup_preference(Some(""), ThemeModeSetting::Light),
+            ThemeModeSetting::Light,
+            "an empty value is not a valid override either"
         );
         assert_eq!(startup_preference(None, saved), saved);
     }

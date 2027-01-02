@@ -7,7 +7,7 @@
 //! touching any buffer.
 
 use super::*;
-use tw_text::paths::{invalid_name_reason, replace_prefix, unique_child_path};
+use tw_text::paths::{invalid_name_reason, unique_child_path};
 
 /// Default name of a freshly created file; a taken name is numbered.
 pub(crate) const NEW_FILE_NAME: &str = "未命名.typ";
@@ -72,7 +72,7 @@ fn file_name(path: &Path) -> String {
 /// Whether `path` is `root` itself or lives somewhere below it, compared
 /// component by component.
 fn lives_under(path: &Path, root: &Path) -> bool {
-    path == root || path.starts_with(root)
+    path_is_within(path, root)
 }
 
 /// What confirming `typed` as the new name of `path` means: `Ok(None)`
@@ -87,7 +87,11 @@ fn naming_target(path: &Path, typed: &str) -> Result<Option<PathBuf>, String> {
         return Err(reason.to_string());
     }
     let target = path.with_file_name(typed);
-    if target.exists() {
+    // A name that differs only in case is a real rename on the
+    // case-insensitive platforms (Windows, macOS) even though `exists()`
+    // already reports the old entry; allow it. A different entry at the
+    // target still refuses.
+    if target.exists() && !paths_equal(path, &target) {
         return Err("已有同名的文件或文件夹".to_string());
     }
     Ok(Some(target))
@@ -319,9 +323,58 @@ impl WorkspaceView {
         to: PathBuf,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        std::fs::rename(&from, &to).map_err(|error| format!("无法重命名：{error}"))?;
+        // Any auto-save still pending for a document under the renamed
+        // path is superseded first, and an auto-save already writing holds
+        // the document's write lock until it finishes, so the rename never
+        // races a write of the old name.
+        self.supersede_writes_under(&from);
+        let locks = self.write_locks_under(&from);
+        let rename = {
+            let _guards: Vec<_> = locks
+                .iter()
+                .map(|lock| {
+                    lock.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                })
+                .collect();
+            std::fs::rename(&from, &to)
+        };
+        rename.map_err(|error| format!("无法重命名：{error}"))?;
         self.path_moved_on_disk(&from, &to, cx);
         Ok(())
+    }
+
+    /// Invalidate pending writes of every document whose file is `path`
+    /// itself or lives below it.
+    fn supersede_writes_under(&mut self, path: &Path) {
+        let ids: Vec<u64> = self
+            .documents
+            .iter()
+            .filter(|doc| {
+                doc.file_path
+                    .as_deref()
+                    .is_some_and(|file| lives_under(file, path))
+            })
+            .map(|doc| doc.id)
+            .collect();
+        for id in ids {
+            self.supersede_writes(id);
+        }
+    }
+
+    /// The write locks of the documents under `path`, for a caller that is
+    /// about to move or remove that path and must wait out an in-flight
+    /// write of any of them.
+    fn write_locks_under(&self, path: &Path) -> Vec<Arc<Mutex<()>>> {
+        self.documents
+            .iter()
+            .filter(|doc| {
+                doc.file_path
+                    .as_deref()
+                    .is_some_and(|file| lives_under(file, path))
+            })
+            .map(|doc| self.write_gate.lock_for(doc.id))
+            .collect()
     }
 
     /// Keep the box up and show `reason` under the list.
@@ -429,10 +482,25 @@ impl WorkspaceView {
             })
             .map(|doc| doc.id)
             .collect();
+        // Move the entry to the trash first: a failed deletion must leave
+        // every open tab exactly where it was, and a successful one must not
+        // be reported while a write of the old path is still in flight.
+        self.supersede_writes_under(&path);
+        let locks = self.write_locks_under(&path);
+        let trashed = {
+            let _guards: Vec<_> = locks
+                .iter()
+                .map(|lock| {
+                    lock.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                })
+                .collect();
+            (self.trash_delete)(&path)
+        };
+        trashed.map_err(|error| format!("无法删除：{error}"))?;
         for id in open {
             self.close_confirmed(id, window, cx);
         }
-        (self.trash_delete)(&path).map_err(|error| format!("无法删除：{error}"))?;
         let remembered_root = self
             .pinned_tree_root
             .as_deref()
@@ -465,18 +533,20 @@ impl WorkspaceView {
     /// language server told, exactly as after a Save As -- buffers are not
     /// touched.
     fn path_moved_on_disk(&mut self, from: &Path, to: &Path, cx: &mut Context<Self>) {
-        let moved = |path: &Path| replace_prefix(path, from, to);
-        let mut touched = Vec::new();
-        for ix in 0..self.documents.len() {
-            let Some(new_path) = self.documents[ix].file_path.as_deref().and_then(moved) else {
-                continue;
-            };
-            self.documents[ix].file_path = Some(new_path.clone());
-            self.documents[ix].disk_snapshot = DiskSnapshot::stat(&new_path);
-            touched.push(ix);
-        }
+        let moved = |path: &Path| replace_path_prefix(path, from, to);
+        let touched: Vec<(u64, PathBuf, PathBuf)> = self
+            .documents
+            .iter()
+            .filter_map(|doc| {
+                let old = doc.file_path.as_deref()?;
+                let new_path = moved(old)?;
+                Some((doc.id, old.to_path_buf(), new_path))
+            })
+            .collect();
+        let mut pinned_moved = false;
         if let Some(entry) = self.pinned_entry.as_deref().and_then(moved) {
             self.pinned_entry = Some(entry);
+            pinned_moved = true;
         }
         let mut settings_changed = false;
         if let Some(root) = self.pinned_tree_root.as_deref().and_then(moved) {
@@ -494,15 +564,108 @@ impl WorkspaceView {
             self.save_settings();
             self.refresh_app_menus(cx);
         }
-        for ix in touched {
-            let text = self.documents[ix].editor_text(cx);
-            self.documents[ix].compile_status = CompileStatus::Compiling;
-            if ix == self.focus_doc_index() {
-                self.submit_entry(cx);
-                self.apply_doc_diagnostics(ix, &text, cx);
-            }
-            self.lsp_sync_document_uri(ix, &text, cx);
+        for (id, old_path, new_path) in touched {
+            // The same helper Save As uses: kind, outline, highlighter,
+            // language-server entry, compile of the entry (also when the
+            // renamed document is a pinned one that is not focused) and the
+            // tree refresh all follow the new path together.
+            self.apply_document_path_change(id, Some(old_path.as_path()), &new_path, cx);
         }
+        if pinned_moved && self.pinned_doc_index().is_none() {
+            // A detached pin whose file was renamed has no tab to carry the
+            // path change: its artifacts are stale, so drop them and compile
+            // the new path (or settle it as Markdown) right away.
+            self.clear_pinned_slots();
+            self.reset_preview_follow();
+            self.submit_entry(cx);
+            self.sync_tree(cx);
+            self.refresh_tree(cx);
+            cx.notify();
+        }
+        // The renamed row itself moved even when no open tab or pinned entry
+        // followed it, so the tree is re-read in every case (the agent
+        // rename command relies on this too).
+        self.sync_tree(cx);
+        self.refresh_tree(cx);
+    }
+
+    /// Make document `id` live at `new_path`: recompute its kind from the
+    /// extension, move the editor grammar, outline, compile pipeline and
+    /// language-server entry along, and refresh the tree. Shared by Save As
+    /// and a tree rename, so both move a `.typ` <-> `.md` change through the
+    /// exact same sequence.
+    ///
+    /// A document leaving Typst has its old language-server entry closed and
+    /// its providers cleared before the kind switches; the Markdown sync then
+    /// finds nothing left to leak. A renamed pinned document recompiles even
+    /// while another tab holds the focus.
+    pub(crate) fn apply_document_path_change(
+        &mut self,
+        id: u64,
+        old_path: Option<&Path>,
+        new_path: &Path,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ix) = self.document_index(id) else {
+            return;
+        };
+        // The document moved to another path/kind: entry identity, outline,
+        // diagnostics and text caches may all change.
+        self.invalidate_diagnostics_cache();
+        let text = self.documents[ix].editor_text(cx);
+        let old_kind = old_path
+            .map(|path| DocumentKind::of(Some(path)))
+            .unwrap_or(self.documents[ix].kind);
+        let new_kind = DocumentKind::of(Some(new_path));
+        if old_kind == DocumentKind::Typst && new_kind == DocumentKind::Markdown {
+            self.lsp_close_document(ix);
+            self.clear_lsp_providers_for(ix, cx);
+            self.documents[ix].lsp_diagnostics.clear();
+        }
+        {
+            let doc = &mut self.documents[ix];
+            doc.file_path = Some(new_path.to_path_buf());
+            doc.kind = new_kind;
+            doc.disk_snapshot = DiskSnapshot::stat(new_path);
+            doc.outline_entries = outline_for(new_kind, &text);
+            doc.compile_status = CompileStatus::Compiling;
+            if old_kind != new_kind {
+                // Artifacts of the old format do not describe the new one.
+                doc.pages.clear();
+                doc.page_sizes.clear();
+                doc.last_output = None;
+                doc.engine_diagnostics.clear();
+                doc.lsp_diagnostics.clear();
+                doc.compiled_version = 0;
+            }
+        }
+        let language = new_kind.language();
+        self.documents[ix].editor.update(cx, |ed, cx| {
+            ed.set_highlighter(language, cx);
+        });
+        self.cache_file_text(new_path, &text);
+        if let Some(old_path) = old_path {
+            self.forget_file_text(old_path);
+        }
+        // The language server learns the new URI (closing the old entry and
+        // opening the new one), or forgets the document entirely when the
+        // new kind is Markdown.
+        self.lsp_sync_document_uri(ix, &text, cx);
+        // Compile the preview entry when this document is it: the focused
+        // document without a pin, or the pinned document -- even while its
+        // tab is not focused -- while a pin holds.
+        let is_entry = self.pinned_doc_index() == Some(ix)
+            || (self.pinned_entry.is_none() && self.focus_doc_index() == ix);
+        if is_entry {
+            self.submit_entry(cx);
+        }
+        self.apply_doc_diagnostics(ix, &text, cx);
+        // The saved/renamed file is new on disk (a first save, a Save As to
+        // another name or folder, or a renamed tree row): re-read the tree
+        // now so it lists the file, following the root to the document's new
+        // folder when the tree had none of its own.
+        self.sync_tree(cx);
+        self.refresh_tree(cx);
     }
 
     /// The agent `new-file` command: create an empty file at `path`. The
@@ -561,8 +724,7 @@ impl WorkspaceView {
         }
         match naming_target(&from, to)? {
             Some(target) => {
-                std::fs::rename(&from, &target).map_err(|error| format!("无法重命名：{error}"))?;
-                self.path_moved_on_disk(&from, &target, cx);
+                self.rename_entry(from, target.clone(), cx)?;
                 Ok(target)
             }
             None => Ok(from),
@@ -608,6 +770,20 @@ mod tests {
         assert_eq!(
             naming_target(&path, "taken.typ"),
             Err("已有同名的文件或文件夹".to_string())
+        );
+    }
+
+    #[test]
+    fn a_case_only_rename_is_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.typ");
+        std::fs::write(&path, "").unwrap();
+        // On case-insensitive file systems `target.exists()` is already true
+        // for the old entry; the rename is still a real case-only change and
+        // must not be refused as a name collision.
+        assert_eq!(
+            naming_target(&path, "Notes.typ"),
+            Ok(Some(dir.path().join("Notes.typ")))
         );
     }
 }

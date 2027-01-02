@@ -2,11 +2,20 @@
 //!
 //! Spawns `tinymist lsp` as an external process and speaks JSON-RPC over
 //! stdio with `Content-Length` framing. The public surface is deliberately
-//! small: a non-blocking [`ClientHandle`] for notifications and requests, and
-//! a crossbeam channel of [`LspEvent`]s carrying server pushes (diagnostics,
-//! everything unrecognized, and exit).
+//! small: a [`ClientHandle`] whose notification methods queue bytes and
+//! return without waiting for the server, and a crossbeam channel of
+//! [`LspEvent`]s carrying server pushes (diagnostics, everything
+//! unrecognized, and exit).
 //!
 //! Design notes:
+//! - Request methods (`completion`, `hover`, `definition`, `formatting`,
+//!   `semantic_tokens_full`, `initialize`) are synchronous: they block the
+//!   calling thread until the server replies or `request_timeout` elapses.
+//!   A timeout sends `$/cancelRequest` and returns [`LspError::Timeout`];
+//!   callers that need UI responsiveness run requests off the UI thread.
+//! - Transport teardown is bounded. [`ClientHandle::shutdown_exit`] and the
+//!   last-handle drop close the writer, wait a short grace period, and let the
+//!   transport kill and reap a server that refuses to exit.
 //! - Positions are UTF-16 code units, matching tinymist's hard-coded LSP
 //!   position encoding. Conversion to/from editor byte offsets belongs to
 //!   tw-text (bridged by tw-app); this crate only transports typed data.
@@ -18,6 +27,14 @@
 //!   unknown requests get MethodNotFound.
 //! - Diagnostics arrive typed as [`LspEvent::PublishDiagnostics`]; everything
 //!   else the server sends is forwarded verbatim as [`LspEvent::ServerMessage`].
+//! - A framing or JSON protocol error is fatal for the connection: every
+//!   message decoded alongside the error is dispatched first, then pending
+//!   requests fail and [`LspEvent::Exited`] reports the error. A malformed JSON
+//!   frame body is skipped by the decoder at its declared boundary, so later
+//!   valid frames in the same chunk are not lost.
+//! - Snippet completions are flattened by [`expand_snippet`], which supports
+//!   tabstops, placeholders, choices and escapes; editor variables are not
+//!   resolved and expand to nothing.
 
 mod client;
 mod error;

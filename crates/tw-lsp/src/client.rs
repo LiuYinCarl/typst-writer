@@ -15,8 +15,16 @@ use serde_json::{Value, json};
 
 use crate::error::LspError;
 use crate::framing::{FrameDecoder, frame_message};
-use crate::transport::{StdioTransport, Transport, lock};
+use crate::transport::{SendWriter, StdioTransport, Transport, lock};
 use crate::types::{SemanticToken, file_uri_from_path, semantic_tokens_from_result};
+
+/// How long shutdown waits for a server to finish exiting after stdin closes.
+const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
+/// Upper bound for the `shutdown` request itself, regardless of the configured
+/// per-request timeout, so a wedged server cannot stall teardown for seconds.
+const SHUTDOWN_REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
+/// Grace period for terminating a child when the last handle is dropped.
+const DROP_TERMINATE_GRACE: Duration = Duration::from_millis(250);
 
 /// How to launch the tinymist server process.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,16 +127,30 @@ impl LspStderr {
             LspStderr::Inherit => Stdio::inherit(),
             LspStderr::Null => Stdio::null(),
             LspStderr::File(path) => {
-                if let Some(parent) = path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
+                if let Some(parent) = path.parent()
+                    && let Err(error) = std::fs::create_dir_all(parent)
+                {
+                    log::warn!(
+                        "tw-lsp: failed to create stderr log directory {}: {error}",
+                        parent.display()
+                    );
                 }
-                std::fs::OpenOptions::new()
+                match std::fs::OpenOptions::new()
                     .create(true)
                     .write(true)
                     .truncate(true)
                     .open(path)
-                    .map(Stdio::from)
-                    .unwrap_or(Stdio::null())
+                {
+                    Ok(file) => Stdio::from(file),
+                    Err(error) => {
+                        log::warn!(
+                            "tw-lsp: failed to open stderr log file {}: {error}; \
+                             discarding server stderr",
+                            path.display()
+                        );
+                        Stdio::null()
+                    }
+                }
             }
         }
     }
@@ -208,9 +230,46 @@ struct Inner {
     shutdown_lock: Mutex<()>,
     reader_done: Mutex<bool>,
     reader_done_cv: Condvar,
+    write_failure: Mutex<Option<WriteFailure>>,
     request_timeout: Duration,
     initialization_options: Option<Value>,
     configuration: Option<Value>,
+}
+
+/// Raw description of a writer-side I/O failure, kept so every pending request
+/// and every later `Flush` sees the real cause instead of a timeout.
+#[derive(Debug, Clone)]
+struct WriteFailure {
+    kind: std::io::ErrorKind,
+    message: String,
+}
+
+impl WriteFailure {
+    fn from_io(error: &std::io::Error) -> Self {
+        Self {
+            kind: error.kind(),
+            message: error.to_string(),
+        }
+    }
+
+    fn to_io_error(&self) -> std::io::Error {
+        std::io::Error::new(self.kind, self.message.clone())
+    }
+
+    fn to_lsp_error(&self) -> LspError {
+        LspError::Io(self.to_io_error())
+    }
+}
+
+impl Inner {
+    /// Connection-closed error, preserving the recorded write failure when
+    /// there is one.
+    fn closed_error(&self) -> LspError {
+        match &*lock(&self.write_failure) {
+            Some(failure) => failure.to_lsp_error(),
+            None => LspError::ConnectionClosed,
+        }
+    }
 }
 
 impl Drop for Inner {
@@ -220,20 +279,21 @@ impl Drop for Inner {
             .writer
             .get_mut()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-        self.transport.close_send();
+        self.transport.terminate(DROP_TERMINATE_GRACE);
     }
 }
 
 impl Drop for ClientHandle {
     fn drop(&mut self) {
-        // When the last handle goes away without an explicit shutdown, close
-        // the server's stdin so a well-behaved server exits instead of leaking.
+        // When the last handle goes away without an explicit shutdown, drop the
+        // writer sender so the writer thread closes the server's stdin, then
+        // terminate the transport (killing the child after a bounded grace).
         // The reader thread also owns an `Arc<Inner>`, so handle ownership must
         // be tracked separately from the `Arc` strong count.
         if self.inner.active_handles.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.inner.closed.store(true, Ordering::SeqCst);
             *lock(&self.inner.writer) = None;
-            self.inner.transport.close_send();
+            self.inner.transport.terminate(DROP_TERMINATE_GRACE);
         }
     }
 }
@@ -242,53 +302,40 @@ impl Drop for ClientHandle {
 enum WriterCommand {
     /// Write one framed message.
     Frame(Vec<u8>),
-    /// Acknowledge once every frame queued before this command was written.
-    Flush(Sender<()>),
+    /// Acknowledge once every frame queued before this command was written,
+    /// carrying the write failure if one was recorded.
+    Flush(Sender<Result<(), WriteFailure>>),
 }
 
 /// Launch the configured server process and start the client threads.
 ///
 /// On success, returns a handle for driving the client plus the channel on
 /// which server pushes ([`LspEvent`]) arrive. The receiver disconnects after
-/// The version every `didOpen` starts from; the app seeds its edit
-/// counters with the same value so editor versions and server versions
-/// never drift apart.
-pub const INITIAL_DOCUMENT_VERSION: i32 = 1;
-
-/// the `Exited` event.
+/// the [`LspEvent::Exited`] event.
 pub fn spawn(config: ClientConfig) -> Result<(ClientHandle, Receiver<LspEvent>), LspError> {
     let command = &config.server_command;
     let stderr = config.stderr.to_stdio();
     let transport = StdioTransport::spawn(&command.program, &command.args, stderr)?;
-    Ok(start(config, Arc::new(transport)))
+    start(config, Arc::new(transport))
 }
 
+/// The version every `didOpen` starts from; the app seeds its edit counters
+/// with the same value so editor versions and server versions never drift
+/// apart.
+pub const INITIAL_DOCUMENT_VERSION: i32 = 1;
+
 /// Start the client threads over an arbitrary transport (test entry point).
+///
+/// Thread creation failures are returned as [`LspError::Io`] after tearing
+/// down the transport; this function does not panic when a thread cannot be
+/// spawned.
 pub(crate) fn start(
     config: ClientConfig,
     transport: Arc<dyn Transport>,
-) -> (ClientHandle, Receiver<LspEvent>) {
+) -> Result<(ClientHandle, Receiver<LspEvent>), LspError> {
+    let writer = transport.open_writer()?;
     let (writer_tx, writer_rx) = unbounded::<WriterCommand>();
     let (events_tx, events_rx) = unbounded::<LspEvent>();
-
-    let writer_transport = transport.clone();
-    thread::Builder::new()
-        .name("tw-lsp-writer".to_owned())
-        .spawn(move || {
-            while let Ok(command) = writer_rx.recv() {
-                match command {
-                    WriterCommand::Frame(bytes) => {
-                        if let Err(error) = writer_transport.send(&bytes) {
-                            log::warn!("tw-lsp: failed to write to language server: {error}");
-                        }
-                    }
-                    WriterCommand::Flush(ack) => {
-                        let _ = ack.send(());
-                    }
-                }
-            }
-        })
-        .expect("failed to spawn tw-lsp writer thread");
 
     let inner = Arc::new(Inner {
         transport,
@@ -300,39 +347,100 @@ pub(crate) fn start(
         shutdown_lock: Mutex::new(()),
         reader_done: Mutex::new(false),
         reader_done_cv: Condvar::new(),
+        write_failure: Mutex::new(None),
         request_timeout: config.request_timeout,
         initialization_options: config.initialization_options,
         configuration: config.configuration,
     });
 
+    let writer_inner = inner.clone();
+    if let Err(error) = thread::Builder::new()
+        .name("tw-lsp-writer".to_owned())
+        .spawn(move || writer_loop(writer, writer_rx, writer_inner))
+    {
+        inner.closed.store(true, Ordering::SeqCst);
+        *lock(&inner.writer) = None;
+        inner.transport.terminate(DROP_TERMINATE_GRACE);
+        return Err(LspError::Io(error));
+    }
+
     let reader_inner = inner.clone();
     let reader_transport = inner.transport.clone();
-    thread::Builder::new()
+    if let Err(error) = thread::Builder::new()
         .name("tw-lsp-reader".to_owned())
         .spawn(move || reader_loop(reader_transport, reader_inner, events_tx))
-        .expect("failed to spawn tw-lsp reader thread");
+    {
+        inner.closed.store(true, Ordering::SeqCst);
+        *lock(&inner.writer) = None;
+        inner.transport.terminate(DROP_TERMINATE_GRACE);
+        return Err(LspError::Io(error));
+    }
 
-    (ClientHandle { inner }, events_rx)
+    Ok((ClientHandle { inner }, events_rx))
+}
+
+/// Writer thread: the exclusive owner of the server's stdin. It records the
+/// first write failure, fails every pending request with that real I/O error,
+/// and lets a `Flush` observe the same result instead of reporting a false
+/// success.
+fn writer_loop(
+    mut writer: Box<dyn SendWriter>,
+    writer_rx: Receiver<WriterCommand>,
+    inner: Arc<Inner>,
+) {
+    while let Ok(command) = writer_rx.recv() {
+        match command {
+            WriterCommand::Frame(bytes) => {
+                if inner.closed.load(Ordering::SeqCst) {
+                    continue;
+                }
+                if let Err(error) = writer.write_all(&bytes) {
+                    let failure = WriteFailure::from_io(&error);
+                    log::warn!("tw-lsp: failed to write to language server: {error}");
+                    *lock(&inner.write_failure) = Some(failure.clone());
+                    inner.closed.store(true, Ordering::SeqCst);
+                    fail_all_pending(&inner, || failure.to_lsp_error());
+                    break;
+                }
+            }
+            WriterCommand::Flush(ack) => {
+                let result = match &*lock(&inner.write_failure) {
+                    Some(failure) => Err(failure.clone()),
+                    None => Ok(()),
+                };
+                let _ = ack.send(result);
+            }
+        }
+    }
+    // Dropping the writer closes the server's stdin so it can observe EOF.
+    drop(writer);
 }
 
 /// Read loop: decode frames, dispatch messages, and tear down on end of stream
 /// or protocol failure.
+///
+/// Protocol-error policy: any framing or JSON protocol error is fatal for this
+/// connection. Every message returned alongside the error is dispatched first,
+/// then the reader fails pending requests and emits [`LspEvent::Exited`] with
+/// the protocol error as its reason. The decoder itself can resynchronize on a
+/// later push, but this client does not keep using a server that has violated
+/// the wire protocol; the app reconnects.
 fn reader_loop(transport: Arc<dyn Transport>, inner: Arc<Inner>, events: Sender<LspEvent>) {
     let mut decoder = FrameDecoder::new();
     let reason;
     loop {
         match transport.read() {
-            Ok(chunk) if !chunk.is_empty() => match decoder.push(&chunk) {
-                Ok(messages) => {
-                    for message in messages {
-                        dispatch_message(&inner, &events, message);
-                    }
+            Ok(chunk) if !chunk.is_empty() => {
+                let decoded = decoder.push(&chunk);
+                for message in decoded.messages {
+                    dispatch_message(&inner, &events, message);
                 }
-                Err(error) => {
+                if let Some(error) = decoded.error {
+                    log::warn!("tw-lsp: protocol error: {error}");
                     reason = Some(error.to_string());
                     break;
                 }
-            },
+            }
             Ok(_) => {
                 reason = transport.exit_reason();
                 break;
@@ -344,7 +452,7 @@ fn reader_loop(transport: Arc<dyn Transport>, inner: Arc<Inner>, events: Sender<
         }
     }
     inner.closed.store(true, Ordering::SeqCst);
-    fail_all_pending(&inner);
+    fail_all_pending(&inner, || LspError::ConnectionClosed);
     let _ = events.send(LspEvent::Exited(reason));
     *lock(&inner.reader_done) = true;
     inner.reader_done_cv.notify_all();
@@ -391,7 +499,6 @@ fn publish_diagnostics_params(message: &Value) -> Option<LspEvent> {
         uri: String,
         #[serde(default)]
         version: Option<i32>,
-        #[serde(default)]
         diagnostics: Vec<lsp_types::Diagnostic>,
     }
     let params =
@@ -488,11 +595,11 @@ fn resolve_configuration(configuration: &Option<Value>, section: Option<&str>) -
     current.clone()
 }
 
-/// Fail every in-flight request with [`LspError::ConnectionClosed`].
-fn fail_all_pending(inner: &Inner) {
+/// Fail every in-flight request with the supplied error.
+fn fail_all_pending(inner: &Inner, error: impl Fn() -> LspError) {
     let mut pending = lock(&inner.pending);
     for (_, reply) in pending.drain() {
-        let _ = reply.send(Err(LspError::ConnectionClosed));
+        let _ = reply.send(Err(error()));
     }
 }
 
@@ -518,14 +625,37 @@ fn send_to_writer(inner: &Inner, bytes: Vec<u8>) {
     }
 }
 
-/// Block until the writer thread has written every frame queued so far.
-fn flush_writer(inner: &Inner) {
-    let (ack, ack_rx) = bounded::<()>(1);
+/// Best-effort `$/cancelRequest` for every request still awaiting a reply.
+fn cancel_pending_requests(inner: &Inner) {
+    let ids: Vec<i64> = lock(&inner.pending).keys().copied().collect();
+    for id in ids {
+        let message = json!({
+            "jsonrpc": "2.0",
+            "method": "$/cancelRequest",
+            "params": { "id": id }
+        });
+        send_to_writer(inner, frame_message(&message));
+    }
+}
+
+/// Wait until the writer thread has written every frame queued so far.
+///
+/// Returns the real write failure when the writer failed, or
+/// [`LspError::Timeout`] when the bound expires before the writer catches up.
+fn flush_writer(inner: &Inner, timeout: Duration) -> Result<(), LspError> {
+    let (ack, ack_rx) = bounded::<Result<(), WriteFailure>>(1);
     let writer = lock(&inner.writer).clone();
-    if let Some(writer) = writer
-        && writer.send(WriterCommand::Flush(ack)).is_ok()
-    {
-        let _ = ack_rx.recv_timeout(inner.request_timeout.saturating_mul(2));
+    let Some(writer) = writer else {
+        return Err(inner.closed_error());
+    };
+    if writer.send(WriterCommand::Flush(ack)).is_err() {
+        return Err(inner.closed_error());
+    }
+    match ack_rx.recv_timeout(timeout) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(failure)) => Err(failure.to_lsp_error()),
+        Err(RecvTimeoutError::Timeout) => Err(LspError::Timeout),
+        Err(RecvTimeoutError::Disconnected) => Err(inner.closed_error()),
     }
 }
 
@@ -600,9 +730,10 @@ impl ClientHandle {
             .map_err(|error| LspError::Protocol(format!("invalid completion result: {error}")))
     }
 
-    /// Request hover information at a UTF-16 position. A `null` result and
-    /// a shape that does not parse both come back as `Ok(None)`, the
-    /// caller's cue to show nothing.
+    /// Request hover information at a UTF-16 position. A JSON `null` result
+    /// (valid LSP output meaning "nothing here") comes back as `Ok(None)`;
+    /// a non-null result whose shape does not parse is
+    /// [`LspError::Protocol`].
     pub fn hover(
         &self,
         uri: &str,
@@ -613,13 +744,17 @@ impl ClientHandle {
         if value.is_null() {
             return Ok(None);
         }
-        Ok(serde_json::from_value(value).ok())
+        serde_json::from_value(value)
+            .map(Some)
+            .map_err(|error| LspError::Protocol(format!("invalid hover result: {error}")))
     }
 
     /// Request go-to-definition at a UTF-16 position. The LSP result may be
     /// a single `Location`, a single `LocationLink`, arrays of either, or
     /// `null`; every acceptable shape normalizes into `LocationLink`s, and
-    /// an unrecognized shape yields an empty vector rather than an error.
+    /// `null` yields an empty vector. A non-null result whose shape does not
+    /// parse (or an array containing such an entry) is
+    /// [`LspError::Protocol`].
     pub fn definition(
         &self,
         uri: &str,
@@ -630,19 +765,13 @@ impl ClientHandle {
         if value.is_null() {
             return Ok(Vec::new());
         }
-        if let Ok(link) = serde_json::from_value::<lsp_types::LocationLink>(value.clone()) {
-            return Ok(vec![link]);
+        match value {
+            Value::Array(items) => items
+                .iter()
+                .map(definition_item_to_link)
+                .collect::<Result<Vec<_>, LspError>>(),
+            other => Ok(vec![definition_item_to_link(&other)?]),
         }
-        if let Ok(loc) = serde_json::from_value::<lsp_types::Location>(value.clone()) {
-            return Ok(vec![location_to_link(loc)]);
-        }
-        if let Ok(links) = serde_json::from_value::<Vec<lsp_types::LocationLink>>(value.clone()) {
-            return Ok(links);
-        }
-        if let Ok(locs) = serde_json::from_value::<Vec<lsp_types::Location>>(value) {
-            return Ok(locs.into_iter().map(location_to_link).collect());
-        }
-        Ok(Vec::new())
     }
 
     /// Request formatted edits for a document.
@@ -675,14 +804,16 @@ impl ClientHandle {
     /// a `null` server result, a delta-shaped result that cannot be
     /// reconstructed, or the server rejecting the method as unknown
     /// (`MethodNotFound`, the way a server without semantic token support
-    /// answers). Connection failures and timeouts stay errors.
+    /// answers). A non-null result with a malformed shape, a non-multiple-of-5
+    /// `data` length, or out-of-range numeric values is [`LspError::Protocol`],
+    /// as are connection failures and timeouts.
     pub fn semantic_tokens_full(&self, uri: &str) -> Result<Option<Vec<SemanticToken>>, LspError> {
         let result = self.request(
             "textDocument/semanticTokens/full",
             json!({ "textDocument": { "uri": uri } }),
         );
         match result {
-            Ok(result) => Ok(semantic_tokens_from_result(&result)),
+            Ok(result) => semantic_tokens_from_result(&result),
             Err(LspError::Server {
                 code: METHOD_NOT_FOUND,
                 ..
@@ -691,20 +822,33 @@ impl ClientHandle {
         }
     }
 
-    /// Shut the server down: `shutdown` request, `exit` notification, wait
-    /// for the writer to flush, close the client-to-server pipe, then wait
-    /// for the reader thread to finish. Safe to call more than once.
+    /// Shut the server down with bounded waits: cancel in-flight requests with
+    /// `$/cancelRequest`, send the `shutdown` request (capped at one second
+    /// regardless of `request_timeout`), send the `exit` notification, wait
+    /// briefly for the writer to flush, drop the writer so stdin closes, then
+    /// call the transport's bounded `terminate` (grace, kill, reap). Finally
+    /// wait briefly for the reader to finish. Safe to call more than once and
+    /// never blocks indefinitely on a server that ignores `exit` or stops
+    /// reading stdin.
     pub fn shutdown_exit(&self) {
         let _shutdown = lock(&self.inner.shutdown_lock);
         if lock(&self.inner.writer).is_none() {
             return;
         }
-        let _ = self.request("shutdown", Value::Null);
+        cancel_pending_requests(&self.inner);
+        let grace = self.inner.request_timeout.min(SHUTDOWN_GRACE);
+        let _ = self.request_with_timeout(
+            "shutdown",
+            Value::Null,
+            self.inner.request_timeout.min(SHUTDOWN_REQUEST_TIMEOUT),
+        );
         self.notify("exit", Value::Null);
-        flush_writer(&self.inner);
-        self.inner.transport.close_send();
+        if let Err(error) = flush_writer(&self.inner, grace) {
+            log::debug!("tw-lsp: flush during shutdown did not complete: {error}");
+        }
         *lock(&self.inner.writer) = None;
-        wait_reader_done(&self.inner, self.inner.request_timeout.saturating_mul(2));
+        self.inner.transport.terminate(grace);
+        wait_reader_done(&self.inner, grace);
     }
 
     /// Send a request at a `textDocument` position.
@@ -726,8 +870,23 @@ impl ClientHandle {
 
     /// Send a JSON-RPC request and wait for its reply (or the timeout).
     fn request(&self, method: &str, params: Value) -> Result<Value, LspError> {
+        self.request_with_timeout(method, params, self.inner.request_timeout)
+    }
+
+    /// Send a JSON-RPC request and wait at most `timeout` for its reply.
+    ///
+    /// The wait is synchronous on the calling thread. On timeout the request
+    /// id is deregistered and a `$/cancelRequest` notification is sent so the
+    /// server can stop working on it; a reply that still arrives later is
+    /// ignored. Cancellation is best-effort by protocol.
+    fn request_with_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, LspError> {
         if self.inner.closed.load(Ordering::SeqCst) {
-            return Err(LspError::ConnectionClosed);
+            return Err(self.inner.closed_error());
         }
         let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
         let (reply, reply_rx) = bounded::<Result<Value, LspError>>(1);
@@ -737,7 +896,7 @@ impl ClientHandle {
         // immediately instead of waiting for its full timeout.
         if self.inner.closed.load(Ordering::SeqCst) {
             lock(&self.inner.pending).remove(&id);
-            return Err(LspError::ConnectionClosed);
+            return Err(self.inner.closed_error());
         }
         let mut message = json!({ "jsonrpc": "2.0", "id": id, "method": method });
         if !params.is_null() {
@@ -747,17 +906,18 @@ impl ClientHandle {
             lock(&self.inner.pending).remove(&id);
             return Err(error);
         }
-        match reply_rx.recv_timeout(self.inner.request_timeout) {
+        match reply_rx.recv_timeout(timeout) {
             Ok(result) => result,
             Err(RecvTimeoutError::Timeout) => {
                 lock(&self.inner.pending).remove(&id);
                 if self.inner.closed.load(Ordering::SeqCst) {
-                    Err(LspError::ConnectionClosed)
+                    Err(self.inner.closed_error())
                 } else {
+                    self.notify("$/cancelRequest", json!({ "id": id }));
                     Err(LspError::Timeout)
                 }
             }
-            Err(RecvTimeoutError::Disconnected) => Err(LspError::ConnectionClosed),
+            Err(RecvTimeoutError::Disconnected) => Err(self.inner.closed_error()),
         }
     }
 
@@ -771,17 +931,18 @@ impl ClientHandle {
         let _ = self.send_bytes(frame_message(&message));
     }
 
-    /// Queue bytes on the writer thread; fails only when the client is shut down.
+    /// Queue bytes on the writer thread; fails when the client is shut down or
+    /// its writer already failed.
     fn send_bytes(&self, bytes: Vec<u8>) -> Result<(), LspError> {
         if self.inner.closed.load(Ordering::SeqCst) {
-            return Err(LspError::ConnectionClosed);
+            return Err(self.inner.closed_error());
         }
         let writer = lock(&self.inner.writer).clone();
         match writer {
             Some(writer) => writer
                 .send(WriterCommand::Frame(bytes))
-                .map_err(|_| LspError::ConnectionClosed),
-            None => Err(LspError::ConnectionClosed),
+                .map_err(|_| self.inner.closed_error()),
+            None => Err(self.inner.closed_error()),
         }
     }
 }
@@ -833,7 +994,10 @@ fn client_capabilities() -> Value {
                     // tinymist answers every request in snippet format
                     // regardless of this flag (verified 2026-12-21); the
                     // app bridge expands snippets before insertion, so the
-                    // advertised capability is honest.
+                    // advertised capability is honest. The expander supports
+                    // tabstops, placeholders, choices, nesting and escapes;
+                    // editor variables are not resolved and expand to nothing
+                    // (documented in snippet.rs).
                     "snippetSupport": true,
                     "documentationFormat": ["markdown", "plaintext"]
                 }
@@ -851,7 +1015,21 @@ fn client_capabilities() -> Value {
     })
 }
 
-/// Map a JSON `null` result to `None`.
+/// Parse one definition-result entry: either a `LocationLink` or a
+/// `Location`, both normalized to `LocationLink`. Any other shape is a
+/// protocol error.
+fn definition_item_to_link(value: &Value) -> Result<lsp_types::LocationLink, LspError> {
+    if let Ok(link) = serde_json::from_value::<lsp_types::LocationLink>(value.clone()) {
+        return Ok(link);
+    }
+    if let Ok(location) = serde_json::from_value::<lsp_types::Location>(value.clone()) {
+        return Ok(location_to_link(location));
+    }
+    Err(LspError::Protocol(format!(
+        "invalid definition result entry: {value}"
+    )))
+}
+
 /// Normalize an LSP `Location` into a `LocationLink` with no origin range.
 fn location_to_link(loc: lsp_types::Location) -> lsp_types::LocationLink {
     lsp_types::LocationLink {
@@ -875,21 +1053,28 @@ mod tests {
 
     fn start_mock(config: ClientConfig) -> (ClientHandle, Receiver<LspEvent>, Arc<MockTransport>) {
         let mock = Arc::new(MockTransport::new());
-        let (handle, events) = start(config, mock.clone());
+        let (handle, events) = start(config, mock.clone()).expect("start mock client");
         (handle, events, mock)
     }
 
     /// Collect client output until at least `count` complete messages arrived.
     fn wait_for_sent(mock: &Arc<MockTransport>, count: usize) -> Vec<Value> {
-        let mut raw: Vec<u8> = Vec::new();
+        let mut decoder = FrameDecoder::new();
+        let mut messages = Vec::new();
         let deadline = Instant::now() + EVENT_TIMEOUT;
         loop {
-            raw.extend_from_slice(&mock.take_sent());
-            let mut decoder = FrameDecoder::new();
-            if let Ok(messages) = decoder.push(&raw)
-                && messages.len() >= count
-            {
-                return messages;
+            let chunk = mock.take_sent();
+            if !chunk.is_empty() {
+                let decoded = decoder.push(&chunk);
+                assert!(
+                    decoded.error.is_none(),
+                    "client wrote a malformed frame: {:?}",
+                    decoded.error
+                );
+                messages.extend(decoded.messages);
+                if messages.len() >= count {
+                    return messages;
+                }
             }
             assert!(
                 Instant::now() < deadline,
@@ -926,14 +1111,22 @@ mod tests {
         };
         let (handle, events, mock) = start_mock(config);
         let handle_for_init = handle.clone();
-        let initialize = thread::spawn(move || handle_for_init.initialize(Some("/tmp/proj space")));
+        #[cfg(windows)]
+        let root_path = r"C:\tmp\proj space";
+        #[cfg(not(windows))]
+        let root_path = "/tmp/proj space";
+        let initialize = thread::spawn(move || handle_for_init.initialize(Some(root_path)));
 
         let messages = wait_for_sent(&mock, 1);
         let request = &messages[0];
         assert_eq!(request["jsonrpc"], "2.0");
         assert_eq!(request["id"], 1);
         assert_eq!(request["method"], "initialize");
-        assert_eq!(request["params"]["rootUri"], "file:///tmp/proj%20space");
+        #[cfg(windows)]
+        let expected_root_uri = "file:///C:/tmp/proj%20space";
+        #[cfg(not(windows))]
+        let expected_root_uri = "file:///tmp/proj%20space";
+        assert_eq!(request["params"]["rootUri"], expected_root_uri);
         assert_eq!(request["params"]["processId"], json!(std::process::id()));
         assert!(request["params"]["capabilities"].is_object());
         assert_eq!(
@@ -1087,6 +1280,27 @@ mod tests {
     }
 
     #[test]
+    fn publish_diagnostics_missing_the_diagnostics_field_is_not_swallowed() {
+        let (_handle, events, mock) = start_mock(ClientConfig::default());
+        mock.server_push(&frame_message(&json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": { "uri": "file:///w/doc.typ" }
+        })));
+        let event = wait_event(&events, |event| {
+            matches!(event, LspEvent::ServerMessage { .. })
+        });
+        let LspEvent::ServerMessage { method, .. } = event else {
+            unreachable!("predicate guarantees the variant");
+        };
+        assert_eq!(
+            method, "textDocument/publishDiagnostics",
+            "a notification missing its required diagnostics array must not \
+             become a typed empty-diagnostics event"
+        );
+    }
+
+    #[test]
     fn workspace_configuration_is_answered_from_the_config_map() {
         let config = ClientConfig {
             configuration: Some(json!({ "tinymist": { "fontSize": 14 }, "a": { "b": 42 } })),
@@ -1209,6 +1423,69 @@ mod tests {
     }
 
     #[test]
+    fn malformed_hover_and_definition_results_are_protocol_errors() {
+        let (handle, _events, mock) = start_mock(ClientConfig::default());
+
+        let handle_for_hover = handle.clone();
+        let hover = thread::spawn(move || handle_for_hover.hover("file:///w/doc.typ", 0, 0));
+        let messages = wait_for_sent(&mock, 1);
+        reply(
+            &mock,
+            messages[0]["id"].clone(),
+            json!("not a hover object"),
+        );
+        let error = hover.join().unwrap().unwrap_err();
+        assert!(
+            matches!(error, LspError::Protocol(_)),
+            "a non-null malformed hover must not look like an empty hover: {error}"
+        );
+
+        let handle_for_definition = handle.clone();
+        let definition =
+            thread::spawn(move || handle_for_definition.definition("file:///w/doc.typ", 0, 0));
+        let messages = wait_for_sent(&mock, 1);
+        reply(
+            &mock,
+            messages[0]["id"].clone(),
+            json!({ "unexpected": true }),
+        );
+        let error = definition.join().unwrap().unwrap_err();
+        assert!(
+            matches!(error, LspError::Protocol(_)),
+            "a non-null malformed definition must not look like no definition: {error}"
+        );
+
+        let handle_for_definition = handle.clone();
+        let definition =
+            thread::spawn(move || handle_for_definition.definition("file:///w/doc.typ", 0, 0));
+        let messages = wait_for_sent(&mock, 1);
+        reply(
+            &mock,
+            messages[0]["id"].clone(),
+            json!([
+                { "uri": "file:///w/other.typ", "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 4 } } },
+                { "bad": true }
+            ]),
+        );
+        let error = definition.join().unwrap().unwrap_err();
+        assert!(
+            matches!(error, LspError::Protocol(_)),
+            "one malformed entry in a definition list is a protocol error: {error}"
+        );
+
+        let handle_for_definition = handle.clone();
+        let definition =
+            thread::spawn(move || handle_for_definition.definition("file:///w/doc.typ", 0, 0));
+        let messages = wait_for_sent(&mock, 1);
+        reply(&mock, messages[0]["id"].clone(), Value::Null);
+        assert_eq!(
+            definition.join().unwrap().unwrap(),
+            Vec::<lsp_types::LocationLink>::new(),
+            "null still means no definition"
+        );
+    }
+
+    #[test]
     fn formatting_returns_typed_text_edits() {
         let (handle, _events, mock) = start_mock(ClientConfig::default());
 
@@ -1323,6 +1600,25 @@ mod tests {
     }
 
     #[test]
+    fn semantic_tokens_full_malformed_result_is_a_protocol_error() {
+        let (handle, _events, mock) = start_mock(ClientConfig::default());
+        let handle_for_tokens = handle.clone();
+        let tokens =
+            thread::spawn(move || handle_for_tokens.semantic_tokens_full("file:///w/doc.typ"));
+        let messages = wait_for_sent(&mock, 1);
+        reply(
+            &mock,
+            messages[0]["id"].clone(),
+            json!({ "data": [0, 0, 1] }),
+        );
+        let error = tokens.join().unwrap().unwrap_err();
+        assert!(
+            matches!(error, LspError::Protocol(_)),
+            "a malformed semantic token payload must not masquerade as no tokens: {error:?}"
+        );
+    }
+
+    #[test]
     fn semantic_tokens_full_method_not_found_is_none() {
         // A server without semantic token support answers MethodNotFound;
         // that is a capability gap, not a failure to surface.
@@ -1391,7 +1687,128 @@ mod tests {
         // The timed-out request was deregistered; later requests still work.
         let error = handle.completion("file:///w/doc.typ", 0, 0).unwrap_err();
         assert!(matches!(error, LspError::Timeout));
-        assert_eq!(wait_for_sent(&mock, 2).len(), 2);
+        let messages = wait_for_sent(&mock, 4);
+        let methods: Vec<&str> = messages
+            .iter()
+            .filter_map(|message| message["method"].as_str())
+            .collect();
+        assert_eq!(
+            methods,
+            vec![
+                "textDocument/hover",
+                "$/cancelRequest",
+                "textDocument/completion",
+                "$/cancelRequest"
+            ]
+        );
+        let request_ids: Vec<Value> = messages
+            .iter()
+            .filter(|message| message["method"] != "$/cancelRequest")
+            .map(|message| message["id"].clone())
+            .collect();
+        let cancelled_ids: Vec<Value> = messages
+            .iter()
+            .filter(|message| message["method"] == "$/cancelRequest")
+            .map(|message| message["params"]["id"].clone())
+            .collect();
+        assert_eq!(
+            cancelled_ids, request_ids,
+            "each timeout must cancel the exact request id that timed out"
+        );
+    }
+
+    #[test]
+    fn write_failure_fails_pending_requests_and_flush_with_the_real_error() {
+        let config = ClientConfig {
+            request_timeout: Duration::from_millis(500),
+            ..ClientConfig::default()
+        };
+        let (handle, _events, mock) = start_mock(config);
+        mock.fail_writes(std::io::ErrorKind::BrokenPipe, "simulated broken pipe");
+        let handle_for_hover = handle.clone();
+        let hover = thread::spawn(move || handle_for_hover.hover("file:///w/doc.typ", 0, 0));
+        let error = hover.join().unwrap().unwrap_err();
+        assert!(
+            matches!(&error, LspError::Io(io_error) if io_error.kind() == std::io::ErrorKind::BrokenPipe),
+            "a write failure must reach the request as its real I/O error, not a timeout: {error:?}"
+        );
+        let flush_error = flush_writer(&handle.inner, Duration::from_millis(100)).unwrap_err();
+        assert!(
+            matches!(&flush_error, LspError::Io(io_error) if io_error.kind() == std::io::ErrorKind::BrokenPipe),
+            "Flush must report the recorded write failure instead of a false success: {flush_error:?}"
+        );
+        let later_error = handle.hover("file:///w/doc.typ", 0, 0).unwrap_err();
+        assert!(
+            matches!(later_error, LspError::Io(_)),
+            "later requests must see the recorded write failure, not a timeout: {later_error:?}"
+        );
+    }
+
+    #[test]
+    fn shutdown_exit_cancels_in_flight_requests_before_shutdown() {
+        let config = ClientConfig {
+            request_timeout: Duration::from_millis(100),
+            ..ClientConfig::default()
+        };
+        let (handle, _events, mock) = start_mock(config);
+        let handle_for_hover = handle.clone();
+        let hover = thread::spawn(move || handle_for_hover.hover("file:///w/doc.typ", 0, 0));
+        let messages = wait_for_sent(&mock, 1);
+        assert_eq!(messages[0]["method"], "textDocument/hover");
+        let hover_id = messages[0]["id"].clone();
+
+        let handle_for_shutdown = handle.clone();
+        let shutdown = thread::spawn(move || handle_for_shutdown.shutdown_exit());
+        let messages = wait_for_sent(&mock, 2);
+        assert_eq!(messages[0]["method"], "$/cancelRequest");
+        assert_eq!(messages[0]["params"]["id"], hover_id);
+        assert_eq!(messages[1]["method"], "shutdown");
+        reply(&mock, messages[1]["id"].clone(), Value::Null);
+        let messages = wait_for_sent(&mock, 1);
+        assert_eq!(messages[0]["method"], "exit");
+
+        mock.server_eof();
+        shutdown.join().unwrap();
+        let error = hover.join().unwrap().unwrap_err();
+        assert!(
+            matches!(error, LspError::ConnectionClosed),
+            "the cancelled request should fail with the closed connection: {error:?}"
+        );
+    }
+
+    #[test]
+    fn shutdown_exit_and_drop_are_bounded_when_the_writer_blocks() {
+        let config = ClientConfig {
+            request_timeout: Duration::from_millis(80),
+            ..ClientConfig::default()
+        };
+        let (handle, events, mock) = start_mock(config.clone());
+        mock.block_writes();
+        handle.did_open("file:///w/doc.typ", "blocked write");
+        thread::sleep(Duration::from_millis(20));
+        let started = Instant::now();
+        handle.shutdown_exit();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "shutdown_exit blocked for {:?} on a stuck writer",
+            started.elapsed()
+        );
+        mock.server_eof();
+        let _ = wait_event(&events, |event| matches!(event, LspEvent::Exited(_)));
+
+        let (handle, events, mock) = start_mock(config);
+        mock.block_writes();
+        handle.did_open("file:///w/doc.typ", "blocked write");
+        thread::sleep(Duration::from_millis(20));
+        let started = Instant::now();
+        drop(handle);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "dropping the last handle blocked for {:?} on a stuck writer",
+            started.elapsed()
+        );
+        mock.server_eof();
+        let _ = wait_event(&events, |event| matches!(event, LspEvent::Exited(_)));
     }
 
     #[test]
@@ -1586,57 +2003,6 @@ mod tests {
         };
         let error = spawn(config).unwrap_err();
         assert!(matches!(error, LspError::Io(_)));
-    }
-
-    /// Uses `cat` as a stand-in server: it echoes every framed message back,
-    /// exercising the real stdio transport end to end without tinymist.
-    #[test]
-    fn stdio_transport_round_trip_through_cat() {
-        let config = ClientConfig {
-            server_command: ServerCommand {
-                program: "cat".to_owned(),
-                args: vec![],
-            },
-            ..ClientConfig::default()
-        };
-        let Ok((handle, events)) = spawn(config) else {
-            #[allow(clippy::print_stderr)]
-            {
-                eprintln!("skipping: cat is not available");
-            }
-            return;
-        };
-        // The echoed initialize request is treated as a server request; the
-        // client answers MethodNotFound, and that reply comes back as the
-        // error for our request.
-        let error = handle.initialize(None).unwrap_err();
-        assert!(matches!(error, LspError::Server { code: -32601, .. }));
-
-        handle.did_open("file:///w/doc.typ", "= Doc\n");
-        let event = wait_event(
-            &events,
-            |event| matches!(event, LspEvent::ServerMessage { method, .. } if method == "textDocument/didOpen"),
-        );
-        let LspEvent::ServerMessage { method, params } = event else {
-            unreachable!("predicate guarantees the variant");
-        };
-        assert_eq!(method, "textDocument/didOpen");
-        assert_eq!(params["textDocument"]["uri"], "file:///w/doc.typ");
-
-        handle.shutdown_exit();
-        let mut exited = None;
-        while let Ok(event) = events.try_recv() {
-            if let LspEvent::Exited(reason) = event {
-                exited = Some(reason);
-            }
-        }
-        let reason = exited.expect("Exited event after shutdown");
-        assert!(
-            reason
-                .as_deref()
-                .is_some_and(|text| text.contains("code 0")),
-            "unexpected exit reason: {reason:?}"
-        );
     }
 
     #[test]

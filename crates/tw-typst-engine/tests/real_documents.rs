@@ -6,10 +6,16 @@
 //! `@preview` packages, project-local fonts, images, CJK text and heavy
 //! math -- wherever the local package cache holds the packages they import
 //! (tinymist populates that cache alongside the editor). Where it does not,
-//! as on CI runners, each test pins the fallback contract instead and says
-//! so: the compile returns a package error and no page. The full
-//! assertions therefore only run on a machine that has compiled the same
-//! documents in the editor first.
+//! as on CI runners, each `@preview` test explicitly reports that it skipped
+//! its full assertions and pins only the fallback contract: the compile
+//! returns, every error is a missing-package diagnostic naming the package,
+//! and no page is rendered. An unrelated compile error fails the test
+//! instead of being mistaken for a missing package.
+//!
+//! [`self_contained_project_compiles_without_any_packages`] uses no
+//! external package at all and always runs its full assertions, so CI still
+//! covers a real multi-file project with a local font, an image, CJK text,
+//! math, PDF export and source jumps.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -66,13 +72,21 @@ fn engine_under(root: PathBuf, extra_font_dirs: impl IntoIterator<Item = PathBuf
     .unwrap()
 }
 
-/// The error diagnostics that report a package as missing or unknown: the
-/// sign that a document's `@preview` imports did not resolve.
+/// The error diagnostics that report a `@preview` import as unavailable.
+/// The match is deliberately narrow: a missing file inside an existing
+/// package, a malformed manifest or an unrelated syntax error must not be
+/// mistaken for "this machine has no package cache".
 fn package_errors(output: &CompileOutput) -> Vec<&tw_typst_engine::Diagnostic> {
+    let is_missing_package = |message: &str| {
+        message.contains("@preview/")
+            && (message.contains("package not found")
+                || message.contains("failed to load package")
+                || message.contains("package found, but version"))
+    };
     output
         .diagnostics
         .iter()
-        .filter(|diag| diag.severity == Severity::Error && diag.message.contains("package"))
+        .filter(|diag| diag.severity == Severity::Error && is_missing_package(&diag.message))
         .collect()
 }
 
@@ -80,9 +94,9 @@ fn package_errors(output: &CompileOutput) -> Vec<&tw_typst_engine::Diagnostic> {
 /// the local package cache. `Some(output)` when they resolved. `None` when
 /// they did not -- CI runners have no cache -- after pinning the contract
 /// for that case: the compile returns (the unwrap here is part of the
-/// check: no hang, no panic), names a package in its error diagnostics and
-/// renders no page. The calling test's full assertions then only run where
-/// tinymist has compiled the same document before.
+/// check: no hang, no panic), every error names the missing package and
+/// nothing else, and no page is rendered. The calling test's full assertions
+/// then only run where tinymist has compiled the same document before.
 #[allow(clippy::print_stderr)]
 fn compiled_with_local_packages(engine: &Engine, label: &str) -> Option<Arc<CompileOutput>> {
     let output = engine
@@ -96,8 +110,18 @@ fn compiled_with_local_packages(engine: &Engine, label: &str) -> Option<Arc<Comp
         output.pages.is_empty(),
         "{label}: no pages when a package is missing"
     );
+    let all_errors: Vec<_> = output
+        .diagnostics
+        .iter()
+        .filter(|diag| diag.severity == Severity::Error)
+        .collect();
+    assert!(
+        all_errors.len() == missing.len(),
+        "{label}: unrelated errors must not be hidden by a missing package: {all_errors:?}"
+    );
     eprintln!(
-        "{label}: @preview packages missing from the local cache; only the fallback contract is asserted ({})",
+        "{label}: SKIPPED full assertions because @preview packages are not in the local cache; \
+         asserted the fallback contract only (missing package reported, no pages): {}",
         missing[0].message
     );
     None
@@ -185,4 +209,129 @@ fn chinese_thesis_compiles_or_reports_missing_packages() {
     assert_successful_compile(&engine, &output, "thesis");
     // A real thesis spans several pages.
     assert!(output.pages.len() >= 2, "thesis: expected multiple pages");
+}
+
+/// A complete real project that needs no package cache: an entry in a
+/// subdirectory imports helpers, includes a chapter that reaches a parent
+/// directory, uses a project-local font, a project image, CJK text and math,
+/// and then exports a PDF and answers both jump directions.
+#[test]
+fn self_contained_project_compiles_without_any_packages() {
+    let project = tempfile::tempdir().expect("project tempdir");
+    let root = project.path();
+    for dir in ["book", "chapters", "lib", "images", "fonts"] {
+        std::fs::create_dir_all(root.join(dir)).expect("project dir");
+    }
+
+    let testdata = testdata_dir();
+    std::fs::copy(
+        testdata.join("nudt-paper/font/texgyretermes-math.otf"),
+        root.join("fonts/texgyretermes-math.otf"),
+    )
+    .expect("copy local font");
+    std::fs::copy(
+        testdata.join("nudt-paper/images/sichuan-highway.jpg"),
+        root.join("images/photo.jpg"),
+    )
+    .expect("copy image");
+
+    std::fs::write(
+        root.join("lib/helpers.typ"),
+        "#let highlight(body) = text(fill: rgb(\"#1f4e79\"), body)\n\
+         #let formula = $ integral_0^infinity e^(-x^2) dif x = sqrt(pi) / 2 $\n",
+    )
+    .expect("write helpers");
+    std::fs::write(
+        root.join("chapters/chapter.typ"),
+        "#import \"../lib/helpers.typ\": highlight, formula\n\
+         = 章节\n\
+         #highlight[中文正文与 English text]\n\
+         $ sum_(n=1)^infinity 1 / n^2 = pi^2 / 6 $\n\
+         #formula\n\
+         #figure(image(\"../images/photo.jpg\", width: 30%), caption: [本地图片])\n",
+    )
+    .expect("write chapter");
+    std::fs::write(
+        root.join("book/main.typ"),
+        "#import \"../lib/helpers.typ\": highlight\n\
+         #set page(width: 16cm, height: 24cm)\n\
+         #set text(font: \"TeX Gyre Termes Math\", size: 11pt)\n\
+         = 自包含项目\n\
+         这是中文段落 with some English text.\n\
+         #highlight[高亮文本]\n\
+         #include \"../chapters/chapter.typ\"\n",
+    )
+    .expect("write entry");
+
+    let mut font_dirs = EngineConfig::default().font_dirs;
+    font_dirs.push(root.join("fonts"));
+    let engine = Engine::new(EngineConfig {
+        root_dir: Some(root.to_path_buf()),
+        entry_path: Some(PathBuf::from("book/main.typ")),
+        font_dirs,
+        // No external package is involved; do not make the test depend on
+        // whatever cache happens to exist on this machine.
+        package_cache_dirs: Vec::new(),
+        ..EngineConfig::default()
+    })
+    .expect("engine");
+    assert!(
+        engine
+            .font_families()
+            .iter()
+            .any(|family| family.eq_ignore_ascii_case("TeX Gyre Termes Math")),
+        "the project-local font must be discovered"
+    );
+
+    let entry_path = root.join("book/main.typ");
+    let text = source_of(&entry_path);
+    engine.submit(text.clone());
+    let output = engine
+        .compile_blocking(COMPILE_TIMEOUT)
+        .unwrap_or_else(|error| panic!("self-contained project compile failed: {error:?}"));
+    assert!(
+        !output.pages.is_empty(),
+        "the self-contained project must render pages"
+    );
+    // No package is available here, so every diagnostic must be absent:
+    // the project may not depend on the cache at all.
+    let errors: Vec<_> = output
+        .diagnostics
+        .iter()
+        .filter(|diag| diag.severity == Severity::Error)
+        .collect();
+    assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+    for (index, page) in output.pages.iter().enumerate() {
+        assert!(
+            page.rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| pixel != &[255, 255, 255, 255]),
+            "page {index} must contain rendered ink"
+        );
+    }
+
+    // Source jumps: the entry heading maps to the page and the page position
+    // maps back to the entry source (not to an included chapter).
+    let marker = text.find("自包含项目").expect("entry heading");
+    let point = output
+        .jump_from_cursor(marker)
+        .expect("entry heading maps to a page position");
+    let range = output
+        .jump_from_click(point.page, point.x_px, point.y_px)
+        .expect("heading maps back to the entry source");
+    assert!(
+        range.start <= marker && marker <= range.end,
+        "round trip returned {range:?} for the marker at {marker}"
+    );
+
+    let pdf = engine
+        .export_pdf(PDF_TIMEOUT)
+        .unwrap_or_else(|error| panic!("self-contained project PDF export failed: {error:?}"));
+    assert!(pdf.starts_with(b"%PDF"), "exported bytes must be a PDF");
+    assert!(
+        pdf.len() > 1024,
+        "the exported PDF must contain the rendered project"
+    );
 }

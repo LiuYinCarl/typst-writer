@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 
 use gpui::{
-    AnyElement, Context, ElementId, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
+    AnyElement, Context, ElementId, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, Role, StatefulInteractiveElement as _, Styled as _, div,
     prelude::FluentBuilder as _, px,
 };
@@ -23,6 +23,17 @@ use crate::workspace::WorkspaceView;
 
 /// Height of the diagnostics panel.
 pub const PANEL_HEIGHT: f32 = 176.0;
+/// Upper bound on diagnostics rows painted in one frame. Matches the
+/// browse/search bounds of the symbol panel: a project with hundreds of
+/// cross-file diagnostics must not pay for every row on every repaint. The
+/// footer note reports what was omitted.
+const MAX_RENDERED_ROWS: usize = 100;
+
+/// Number of diagnostic rows one frame paints: the smaller of the available
+/// entries and the per-frame budget.
+fn rendered_row_count(total: usize) -> usize {
+    total.min(MAX_RENDERED_ROWS)
+}
 
 /// One diagnostics row, normalized across the engine and tinymist sources.
 #[derive(Debug, Clone)]
@@ -78,6 +89,7 @@ impl WorkspaceView {
         let entries = self.effective_diagnostics(cx);
         let errors = entries.iter().filter(|entry| entry.is_error()).count();
         let warnings = entries.iter().filter(|entry| entry.is_warning()).count();
+        let total_entries = entries.len();
         let heading_color = if errors > 0 {
             theme.danger
         } else if warnings > 0 {
@@ -88,6 +100,7 @@ impl WorkspaceView {
 
         let rows: Vec<AnyElement> = entries
             .iter()
+            .take(rendered_row_count(total_entries))
             .enumerate()
             .map(|(index, entry)| {
                 let (icon, color) = severity_icon(entry, &theme);
@@ -112,13 +125,26 @@ impl WorkspaceView {
                     .min_h(px(24.0))
                     .cursor_pointer()
                     .hover(|style| style.bg(theme.list_hover))
-                    .on_mouse_down(MouseButton::Left, {
+                    .on_click({
                         let file = entry.file.clone();
                         cx.listener(move |this, _, window, cx| {
                             // Another file's diagnostic: open it (reusing
                             // its tab when one exists) and jump inside it.
                             if let Some(file) = &file {
                                 this.open_path(file.clone(), window, cx);
+                                // `open_path` reports failures through a
+                                // command notice and leaves the current tab
+                                // alone. Jumping in that state would land
+                                // on the wrong document with another file's
+                                // line/column, so require the target to be
+                                // the focused document before jumping.
+                                let opened =
+                                    this.focus_doc().file_path.as_deref().is_some_and(|active| {
+                                        crate::workspace::paths_equal(active, file)
+                                    });
+                                if !opened {
+                                    return;
+                                }
                                 this.set_focused_pane(PaneFocus::Primary, window, cx);
                             }
                             // The row's position as the text stands now: a
@@ -217,6 +243,19 @@ impl WorkspaceView {
                     .min_h_0()
                     .overflow_y_scroll()
                     .when(rows.is_empty(), |this| this.child(empty_state(&theme)))
+                    .when(total_entries > MAX_RENDERED_ROWS, |this| {
+                        this.child(
+                            div()
+                                .debug_selector(|| "diagnostics-truncated".into())
+                                .px_3()
+                                .py_1()
+                                .text_size(px(SMALL_TEXT))
+                                .text_color(theme.muted_foreground)
+                                .child(format!(
+                                    "仅显示前 {MAX_RENDERED_ROWS} 条（共 {total_entries} 条）"
+                                )),
+                        )
+                    })
                     .children(rows),
             )
     }
@@ -312,6 +351,17 @@ mod tests {
         assert_eq!(
             entry(Sev::ERROR, "", Some("/tmp/chapter.typ")).location(),
             "chapter.typ"
+        );
+    }
+
+    #[test]
+    fn the_painted_row_count_is_bounded() {
+        assert_eq!(rendered_row_count(0), 0);
+        assert_eq!(rendered_row_count(5), 5);
+        assert_eq!(rendered_row_count(MAX_RENDERED_ROWS), MAX_RENDERED_ROWS);
+        assert_eq!(
+            rendered_row_count(MAX_RENDERED_ROWS + 25),
+            MAX_RENDERED_ROWS
         );
     }
 }

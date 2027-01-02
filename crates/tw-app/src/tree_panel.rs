@@ -152,6 +152,19 @@ pub struct TreeModel {
     items: Vec<TreeItem>,
     /// Directories whose children are currently loaded in [`Self::items`].
     loaded: HashSet<PathBuf>,
+    /// The workspace inputs the current root was resolved from. Reusing the
+    /// cached root while these are unchanged keeps the per-frame sync from
+    /// statting the pinned folder and file on every paint.
+    root_key: Option<TreeRootKey>,
+}
+
+/// The cheap, path-only inputs of [`WorkspaceView::tree_root_dir`]. Existence
+/// checks happen only when this key changes or a refresh asks for them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TreeRootKey {
+    pinned_root: Option<PathBuf>,
+    pinned_entry: Option<PathBuf>,
+    active_file: Option<PathBuf>,
 }
 
 impl TreeModel {
@@ -177,6 +190,33 @@ impl TreeModel {
     /// The root-level items, to mirror into the shared tree state.
     pub fn items(&self) -> &[TreeItem] {
         &self.items
+    }
+
+    /// The cached root for `key`, when the root was already resolved from
+    /// exactly these inputs. `None` means the paths need resolving (an input
+    /// changed or a refresh invalidated the cache).
+    fn root_for_key(&self, key: &TreeRootKey) -> Option<Option<PathBuf>> {
+        (self.root_key.as_ref() == Some(key)).then(|| self.root.clone())
+    }
+
+    /// Remember which inputs produced the current root.
+    fn remember_root_key(&mut self, key: TreeRootKey) {
+        self.root_key = Some(key);
+    }
+
+    /// Force the next root resolution to re-check existence, used by an
+    /// explicit refresh.
+    fn forget_root_key(&mut self) {
+        self.root_key = None;
+    }
+
+    /// Whether the root is known but its top level still has to be read (the
+    /// previous scan failed). A failed scan is never cached as an empty,
+    /// loaded directory, so the next sync retries it.
+    fn root_scan_pending(&self) -> bool {
+        self.root
+            .as_ref()
+            .is_some_and(|root| !self.loaded.contains(root))
     }
 
     /// Look up an item anywhere in the model by its path id.
@@ -228,10 +268,16 @@ impl TreeModel {
         if !self.needs_children(dir) {
             return false;
         }
-        let entries = scan_directory(dir).unwrap_or_default();
-        if let Some(item) = self.find_item_mut(dir) {
-            item.children = entries_to_tree_items(&entries);
-        }
+        // A failing scan must leave the folder unloaded. Caching an empty
+        // child list would hide the folder's real contents until an unrelated
+        // refresh, and the next expansion should retry instead.
+        let Ok(entries) = scan_directory(dir) else {
+            return false;
+        };
+        let Some(item) = self.find_item_mut(dir) else {
+            return false;
+        };
+        item.children = entries_to_tree_items(&entries);
         self.loaded.insert(dir.to_path_buf());
         true
     }
@@ -428,15 +474,42 @@ impl WorkspaceView {
         }
     }
 
+    /// The path-only inputs that select the tree root. No filesystem call is
+    /// made here; the cached root is reused while these stay the same.
+    fn tree_root_key(&self) -> TreeRootKey {
+        TreeRootKey {
+            pinned_root: self.pinned_tree_root.clone(),
+            pinned_entry: self.pinned_entry.clone(),
+            active_file: self.active_doc().file_path.clone(),
+        }
+    }
+
+    /// Resolve the tree root, reusing the cached one when the selecting
+    /// inputs did not change. `tree_root_dir` stats the pinned paths, so
+    /// calling it only on input changes keeps a repaint from touching the
+    /// filesystem.
+    fn resolve_tree_root(&mut self) -> Option<PathBuf> {
+        let key = self.tree_root_key();
+        if let Some(cached) = self.tree_model.root_for_key(&key) {
+            return cached;
+        }
+        let root = self.tree_root_dir();
+        self.tree_model.remember_root_key(key);
+        root
+    }
+
     /// Keep the model and its mirror in the shared tree state in step with
     /// the tree root (the opened folder when there is one, else the pinned
     /// entry's folder, else the active document's): a new folder becomes
     /// the root, a tab switch moves the highlight (loading whatever the path
     /// needs).
     pub(crate) fn sync_tree(&mut self, cx: &mut Context<Self>) {
-        let root = self.tree_root_dir();
+        let root = self.resolve_tree_root();
         let mut root_moved = false;
-        if self.tree_model.root() != root.as_deref() {
+        // A root whose scan failed is retried, never cached as an empty
+        // loaded directory.
+        let retry_root = self.tree_model.root_scan_pending();
+        if self.tree_model.root() != root.as_deref() || retry_root {
             self.tree_model.set_root(root);
             self.tree_highlight = None;
             root_moved = true;
@@ -489,7 +562,15 @@ impl WorkspaceView {
     /// Re-read the root and every expanded folder, then restore the
     /// highlight.
     pub(crate) fn refresh_tree(&mut self, cx: &mut Context<Self>) {
-        self.tree_model.refresh();
+        // An explicit refresh re-checks whether the pinned paths still exist
+        // instead of trusting the cached root selection.
+        self.tree_model.forget_root_key();
+        let root = self.resolve_tree_root();
+        if self.tree_model.root() != root.as_deref() || self.tree_model.root_scan_pending() {
+            self.tree_model.set_root(root);
+        } else {
+            self.tree_model.refresh();
+        }
         self.tree_highlight = None;
         let want = self.tree_highlight_target();
         if let Some(path) = want.as_deref() {
@@ -855,7 +936,7 @@ fn tree_row(
         row = row.on_click(move |_, window, cx| {
             if let Some(workspace) = workspace.upgrade() {
                 workspace.update(cx, |this, cx| {
-                    this.open_path(path.clone(), window, cx);
+                    this.open_path_in_background(path.clone(), window, cx);
                 });
             }
         });
@@ -966,7 +1047,7 @@ fn tree_context_menu(
     ))
     .separator()
     .item(tree_menu_item(
-        "在文件管理器中显示",
+        crate::reveal_menu_label(),
         &workspace,
         move |this, _, cx| this.reveal_path(&reveal, cx),
     ))
@@ -1101,7 +1182,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         write(&root.join("main.typ"), "= x\n");
-        write(&root.join("sub/nested.typ"), "= deep\n");
+        write(&root.join("sub").join("nested.typ"), "= deep\n");
 
         let mut model = TreeModel::default();
         model.set_root(Some(root.to_path_buf()));
@@ -1109,7 +1190,9 @@ mod tests {
         let ids = model.visible_ids();
         assert_eq!(ids.len(), 2, "root level only: {ids:?}");
         assert!(
-            model.find_item(&root.join("sub/nested.typ")).is_none(),
+            model
+                .find_item(&root.join("sub").join("nested.typ"))
+                .is_none(),
             "lazy: the nested file must not be in the model yet"
         );
 
@@ -1119,7 +1202,9 @@ mod tests {
             "second load is a no-op"
         );
         assert!(
-            model.find_item(&root.join("sub/nested.typ")).is_some(),
+            model
+                .find_item(&root.join("sub").join("nested.typ"))
+                .is_some(),
             "the nested file is part of the model now"
         );
     }
@@ -1128,20 +1213,22 @@ mod tests {
     fn reveal_loads_ancestors_and_reports_missing_files() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        write(&root.join("a/b/keep.typ"), "= x\n");
+        write(&root.join("a").join("b").join("keep.typ"), "= x\n");
 
         let mut model = TreeModel::default();
         model.set_root(Some(root.to_path_buf()));
         assert!(
-            model.reveal(&root.join("a/b/keep.typ")),
+            model.reveal(&root.join("a").join("b").join("keep.typ")),
             "a real file reveals"
         );
         assert!(
-            model.find_item(&root.join("a/b/keep.typ")).is_some(),
+            model
+                .find_item(&root.join("a").join("b").join("keep.typ"))
+                .is_some(),
             "the whole chain is loaded"
         );
         assert!(
-            !model.reveal(&root.join("a/b/gone.typ")),
+            !model.reveal(&root.join("a").join("b").join("gone.typ")),
             "a missing file reveals to nothing"
         );
 
@@ -1156,7 +1243,7 @@ mod tests {
     fn refresh_rescans_loaded_levels_and_keeps_expansion() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        write(&root.join("sub/old.typ"), "= x\n");
+        write(&root.join("sub").join("old.typ"), "= x\n");
 
         let mut model = TreeModel::default();
         model.set_root(Some(root.to_path_buf()));
@@ -1166,29 +1253,45 @@ mod tests {
         // New files appear on disk: a fresh top-level file and one in sub,
         // while an existing one is deleted.
         write(&root.join("new.typ"), "= n\n");
-        write(&root.join("sub/added.typ"), "= a\n");
-        fs::remove_file(root.join("sub/old.typ")).unwrap();
+        write(&root.join("sub").join("added.typ"), "= a\n");
+        fs::remove_file(root.join("sub").join("old.typ")).unwrap();
         model.refresh();
 
         let ids = model.visible_ids();
         assert!(ids.contains(&root.join("new.typ").to_string_lossy().into_owned()));
         assert!(
-            ids.contains(&root.join("sub/added.typ").to_string_lossy().into_owned()),
+            ids.contains(
+                &root
+                    .join("sub")
+                    .join("added.typ")
+                    .to_string_lossy()
+                    .into_owned()
+            ),
             "the expanded folder was rescanned: {ids:?}"
         );
         assert!(
-            !ids.contains(&root.join("sub/old.typ").to_string_lossy().into_owned()),
+            !ids.contains(
+                &root
+                    .join("sub")
+                    .join("old.typ")
+                    .to_string_lossy()
+                    .into_owned()
+            ),
             "a deleted file disappears"
         );
 
         // Collapsed folders stay collapsed and unloaded.
         fs::create_dir(root.join("other")).unwrap();
-        write(&root.join("other/inner.typ"), "= i\n");
+        write(&root.join("other").join("inner.typ"), "= i\n");
         model.refresh();
         assert!(
-            !model
-                .visible_ids()
-                .contains(&root.join("other/inner.typ").to_string_lossy().into_owned())
+            !model.visible_ids().contains(
+                &root
+                    .join("other")
+                    .join("inner.typ")
+                    .to_string_lossy()
+                    .into_owned()
+            )
         );
         assert!(
             model
@@ -1208,5 +1311,81 @@ mod tests {
         model.set_root(None);
         assert!(model.root().is_none());
         assert!(model.visible_ids().is_empty());
+    }
+
+    #[test]
+    fn failed_root_scan_is_pending_not_cached_as_an_empty_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("created-later");
+        let mut model = TreeModel::default();
+        model.set_root(Some(root.clone()));
+        assert_eq!(model.root(), Some(root.as_path()));
+        assert!(
+            model.root_scan_pending(),
+            "a failed root scan must remain retryable"
+        );
+        assert!(model.visible_ids().is_empty());
+
+        // The directory appears; the retried scan loads it.
+        fs::create_dir(&root).unwrap();
+        write(&root.join("main.typ"), "= x\n");
+        model.set_root(Some(root.clone()));
+        assert!(!model.root_scan_pending());
+        assert_eq!(
+            model.visible_ids(),
+            vec![root.join("main.typ").to_string_lossy().into_owned()]
+        );
+    }
+
+    #[test]
+    fn failed_child_scan_is_not_cached_and_can_be_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("sub")).unwrap();
+        let mut model = TreeModel::default();
+        model.set_root(Some(root.to_path_buf()));
+
+        // The folder vanishes after the root was scanned, so expanding it
+        // fails. That failure must not be remembered as an empty loaded dir.
+        fs::remove_dir(root.join("sub")).unwrap();
+        assert!(!model.load_children(&root.join("sub")));
+
+        // It comes back with content; the next attempt reads it.
+        fs::create_dir(root.join("sub")).unwrap();
+        let inside = root.join("sub").join("inside.typ");
+        write(&inside, "= in\n");
+        assert!(model.load_children(&root.join("sub")));
+        assert!(
+            model.find_item(&inside).is_some(),
+            "the retried scan loaded the child"
+        );
+    }
+
+    #[test]
+    fn root_resolution_is_cached_per_input_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut model = TreeModel::default();
+        let key = TreeRootKey {
+            pinned_root: Some(dir.path().to_path_buf()),
+            pinned_entry: None,
+            active_file: None,
+        };
+        model.set_root(Some(dir.path().to_path_buf()));
+        model.remember_root_key(key.clone());
+        assert_eq!(
+            model.root_for_key(&key),
+            Some(Some(dir.path().to_path_buf()))
+        );
+        let changed = TreeRootKey {
+            active_file: Some(dir.path().join("other.typ")),
+            ..key.clone()
+        };
+        assert_eq!(
+            model.root_for_key(&changed),
+            None,
+            "changed inputs force a fresh root resolution"
+        );
+        model.forget_root_key();
+        assert_eq!(model.root_for_key(&key), None);
     }
 }

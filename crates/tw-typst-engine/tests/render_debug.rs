@@ -27,8 +27,17 @@ fn dump_first_page_png() {
 
     let page = &output.pages[0];
     let mut pixmap = tiny_skia::Pixmap::new(page.width_px, page.height_px).unwrap();
-    // The page is typst-render's pixmap data, already premultiplied RGBA8
-    // in the layout `Pixmap` stores, so it is copied as it is.
-    pixmap.data_mut().copy_from_slice(&page.rgba);
+    // `PageImage` carries straight RGBA8; tiny-skia's `Pixmap` stores
+    // premultiplied alpha and scales the colour channels on save, so
+    // premultiply here before handing the buffer to tiny-skia.
+    let (destination, _) = pixmap.data_mut().as_chunks_mut::<4>();
+    let (source, _) = page.rgba.as_chunks::<4>();
+    for (dst, src) in destination.iter_mut().zip(source) {
+        let alpha = u16::from(src[3]);
+        dst[0] = (u16::from(src[0]) * alpha / 255) as u8;
+        dst[1] = (u16::from(src[1]) * alpha / 255) as u8;
+        dst[2] = (u16::from(src[2]) * alpha / 255) as u8;
+        dst[3] = src[3];
+    }
     pixmap.save_png(&out).unwrap();
 }

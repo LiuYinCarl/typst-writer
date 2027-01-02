@@ -10,9 +10,9 @@
 
 use gpui::{
     AnyElement, App, AppContext as _, Context, ElementId, Entity, Focusable,
-    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, hsla,
-    prelude::FluentBuilder as _, px, relative,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window, div, hsla, prelude::FluentBuilder as _,
+    px, relative,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Input, InputState};
@@ -281,13 +281,11 @@ impl ColorPaletteOverlay {
             .cursor_pointer()
             .when(selected, |tile| tile.bg(theme.secondary))
             .hover(|style| style.bg(theme.secondary_hover))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, window, cx| {
-                    this.selected = index;
-                    this.apply_selected(window, cx);
-                }),
-            )
+            .active(|style| style.bg(theme.secondary_active))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.selected = index;
+                this.apply_selected(window, cx);
+            }))
             .child(swatch)
             .child(
                 div()
@@ -339,13 +337,11 @@ impl ColorPaletteOverlay {
             .border_color(theme.border)
             .cursor_pointer()
             .hover(|style| style.bg(theme.secondary_hover))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, window, cx| {
-                    let choice = ColorChoice::Hex(hex_owned.clone());
-                    (this.on_apply)(choice, window, cx);
-                }),
-            )
+            .active(|style| style.bg(theme.secondary_active))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                let choice = ColorChoice::Hex(hex_owned.clone());
+                (this.on_apply)(choice, window, cx);
+            }))
             .child(swatch)
             .child(
                 div()
@@ -483,10 +479,15 @@ impl Render for ColorPaletteOverlay {
                                     .items_center()
                                     .gap(px(8.0))
                                     .child(
-                                        Input::new(&self.hex_input)
+                                        div()
                                             .flex_1()
-                                            .h(px(28.0))
-                                            .text_size(px(12.0)),
+                                            .debug_selector(|| "color-palette-hex-input".into())
+                                            .child(
+                                                Input::new(&self.hex_input)
+                                                    .flex_1()
+                                                    .h(px(28.0))
+                                                    .text_size(px(12.0)),
+                                            ),
                                     )
                                     .child(
                                         Button::new("color-palette-apply-hex")

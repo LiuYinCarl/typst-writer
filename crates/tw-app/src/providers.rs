@@ -156,15 +156,25 @@ impl DefinitionProvider for LspBridge {
     }
 }
 
-/// Byte offset -> LSP position over the rope's text snapshot. The
-/// conversion goes through the shared tw-text helpers so UTF-16 math has a
-/// single implementation.
+/// Byte offset -> LSP position over the rope's text snapshot.
+///
+/// Only the line holding the offset is materialized; the previous
+/// implementation copied the whole rope into a `String` for every completion,
+/// hover or definition request. The rope's own line lookup finds the row and
+/// the byte column, and tw-text remains the single implementation of the
+/// byte-to-UTF-16 column conversion (applied to that one line). An invalid
+/// offset still requests the document start rather than erroring out of the
+/// request flow.
 fn rope_offset_to_position(rope: &gpui_component::Rope, offset: usize) -> lsp_types::Position {
-    let text = rope.to_string();
-    // An invalid offset requests the document start rather than erroring
-    // out of the completion flow.
-    tw_text::byte_to_utf16_pos(&text, offset)
-        .map(lsp_types::Position::from)
+    use gpui_component::input::RopeExt as _;
+
+    if offset > rope.len() || !rope.is_char_boundary(offset) {
+        return lsp_types::Position::default();
+    }
+    let point = rope.offset_to_point(offset);
+    let line = rope.slice_line(point.row).to_string();
+    tw_text::byte_to_utf16_pos(&line, point.column)
+        .map(|pos| lsp_types::Position::new(point.row as u32, pos.character))
         .unwrap_or_default()
 }
 
@@ -216,6 +226,7 @@ pub fn path_to_uri(path: &std::path::Path) -> String {
 mod tests {
     use super::*;
     use lsp_types::CompletionItem;
+    #[cfg(unix)]
     use serde_json::json;
 
     #[test]
@@ -391,5 +402,35 @@ mod tests {
                 character: 0,
             },
         }
+    }
+
+    #[test]
+    fn rope_position_matches_the_tw_text_conversion_for_valid_offsets() {
+        let text = "a\u{1f600}b\r\n中文x\nlast";
+        let rope = gpui_component::Rope::from(text);
+        for offset in 0..=text.len() {
+            if !text.is_char_boundary(offset) {
+                continue;
+            }
+            let expected = tw_text::byte_to_utf16_pos(text, offset)
+                .map(lsp_types::Position::from)
+                .unwrap_or_default();
+            assert_eq!(
+                rope_offset_to_position(&rope, offset),
+                expected,
+                "offset {offset}"
+            );
+        }
+        // Invalid offsets keep the old fallback: the document start.
+        let inside_emoji = 2;
+        assert!(!text.is_char_boundary(inside_emoji));
+        assert_eq!(
+            rope_offset_to_position(&rope, inside_emoji),
+            lsp_types::Position::default()
+        );
+        assert_eq!(
+            rope_offset_to_position(&rope, text.len() + 1),
+            lsp_types::Position::default()
+        );
     }
 }

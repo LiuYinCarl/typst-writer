@@ -80,7 +80,9 @@ fn ribbon_font_button_opens_picker_filters_and_sets_document_font(cx: &mut TestA
 
     // Enter applies the highlighted entry from the focused search field.
     open_picker(&view, vcx);
-    vcx.simulate_input("DejaVu");
+    // Query the full family name: a shorter "DejaVu" query can match
+    // "DejaVu Sans" first on a machine that has both installed.
+    vcx.simulate_input("DejaVu Sans Mono");
     vcx.run_until_parked();
     let _ = draw(vcx);
     vcx.simulate_keystrokes("enter");
@@ -137,7 +139,7 @@ fn font_picker_wraps_the_selection_and_replaces_an_existing_wrap(cx: &mut TestAp
     );
 
     open_picker(&view, vcx);
-    filter_and_pick_first(vcx, "DejaVu");
+    filter_and_pick_first(vcx, "DejaVu Sans Mono");
     let text = editor_text(&view, vcx);
     assert_eq!(text, "#text(font: \"DejaVu Sans Mono\")[hello] world");
     assert_eq!(

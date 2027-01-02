@@ -1,11 +1,10 @@
 //! Symbol panel: a search field, a row of category filters and a grid of
 //! symbol tiles, sliding over the editor pane without touching the preview.
 
-use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, Context, ElementId, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
+    AnyElement, Context, ElementId, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, Pixels, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
     Window, div, hsla, prelude::FluentBuilder as _, px,
 };
@@ -14,7 +13,7 @@ use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::Input;
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{ActiveTheme, Sizable, h_flex, v_flex};
-use tw_symbols::{Category, SymbolCatalog, UsageStore};
+use tw_symbols::{Category, SymbolCatalog, SymbolEntry, UsageStore};
 
 use crate::ToggleSymbols;
 use crate::assets::Lucide;
@@ -32,69 +31,73 @@ const TILE_GAP: f32 = 4.0;
 const RECENT_LIMIT: usize = 10;
 /// Upper bound on search results.
 const SEARCH_LIMIT: usize = 200;
+/// Upper bound on tiles rendered for one browse section. The full catalog
+/// holds more than eight hundred entries; rendering them all every frame made
+/// the panel's paint pass scale with the data set. Browsing shows the first
+/// [`BROWSE_LIMIT`] entries and says so; searching still searches the whole
+/// catalog with its own [`SEARCH_LIMIT`] result bound.
+const BROWSE_LIMIT: usize = 200;
 /// Duration of the slide in and out.
 const MOTION: Duration = Duration::from_millis(220);
 
 /// The tile rows the panel shows, split into sections.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub struct SymbolSections {
+pub struct SymbolSections<'a> {
     /// Favorited symbols, in the order they were starred.
-    pub favorites: Vec<usize>,
+    pub favorites: Vec<&'a SymbolEntry>,
     /// Recently used symbols, most recent first.
-    pub recent: Vec<usize>,
+    pub recent: Vec<&'a SymbolEntry>,
     /// Heading of the main grid: the category, "全部", or "搜索结果".
     pub main_title: String,
-    pub main: Vec<usize>,
+    /// Tiles the main grid actually renders.
+    pub main: Vec<&'a SymbolEntry>,
+    /// Entries the main grid matched before the browse cap. Equal to
+    /// `main.len()` for search, whose result already carries its own limit.
+    pub main_total: usize,
 }
 
 /// Work out what the panel lists. Favorites and recents only show while
-/// browsing; a search replaces them with its results.
-pub fn symbol_sections(
-    catalog: &SymbolCatalog,
+/// browsing; a search replaces them with its results. Path lookups reuse the
+/// catalog's own index (`SymbolCatalog::get`) instead of rebuilding a
+/// path-to-index map on every frame.
+pub fn symbol_sections<'a>(
+    catalog: &'a SymbolCatalog,
     usage: &UsageStore,
     category: Option<Category>,
     query: &str,
-) -> SymbolSections {
-    let index: HashMap<&str, usize> = catalog
-        .entries()
-        .iter()
-        .enumerate()
-        .map(|(ix, entry)| (entry.path.as_str(), ix))
-        .collect();
-    let lookup = |path: &str| index.get(path).copied();
-
+) -> SymbolSections<'a> {
     if query.trim().is_empty() {
+        let matching: Vec<&SymbolEntry> = catalog
+            .entries()
+            .iter()
+            .filter(|entry| category.is_none() || Some(entry.category) == category)
+            .collect();
+        let main_total = matching.len();
         return SymbolSections {
             favorites: usage
                 .favorites()
                 .iter()
-                .filter_map(|path| lookup(path))
+                .filter_map(|path| catalog.get(path))
                 .collect(),
             recent: usage
                 .recent(RECENT_LIMIT)
                 .iter()
-                .filter_map(|path| lookup(path))
+                .filter_map(|path| catalog.get(path))
                 .collect(),
             main_title: category.map(Category::label).unwrap_or("全部").to_string(),
-            main: catalog
-                .entries()
-                .iter()
-                .enumerate()
-                .filter(|(_, entry)| category.is_none() || Some(entry.category) == category)
-                .map(|(ix, _)| ix)
-                .collect(),
+            main: matching.into_iter().take(BROWSE_LIMIT).collect(),
+            main_total,
         };
     }
 
+    let main = catalog.search(query, SEARCH_LIMIT);
+    let main_total = main.len();
     SymbolSections {
         favorites: Vec::new(),
         recent: Vec::new(),
         main_title: "搜索结果".to_string(),
-        main: catalog
-            .search(query, SEARCH_LIMIT)
-            .iter()
-            .filter_map(|entry| lookup(&entry.path))
-            .collect(),
+        main,
+        main_total,
     }
 }
 
@@ -125,7 +128,7 @@ impl WorkspaceView {
         if !sections.recent.is_empty() {
             list.extend(self.symbol_section("最近使用", None, &sections.recent, "recent", now, cx));
         }
-        let count = sections.main.len();
+        let count = sections.main_total;
         list.extend(self.symbol_section(
             &sections.main_title,
             Some(count),
@@ -134,6 +137,13 @@ impl WorkspaceView {
             now,
             cx,
         ));
+        if sections.main_total > sections.main.len() {
+            list.push(truncation_note(
+                sections.main_total,
+                sections.main.len(),
+                cx,
+            ));
+        }
         if query.is_empty() && count == 0 {
             list.push(empty_state("这个分类下没有符号", cx));
         } else if !query.is_empty() && count == 0 {
@@ -302,14 +312,12 @@ impl WorkspaceView {
                 chip.text_color(theme.muted_foreground)
                     .hover(|style| style.bg(theme.secondary).text_color(theme.foreground))
             })
-            .on_mouse_down(MouseButton::Left, {
-                cx.listener(move |this, _, _, cx| {
-                    if this.selected_category != category {
-                        this.selected_category = category;
-                        cx.notify();
-                    }
-                })
-            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.selected_category != category {
+                    this.selected_category = category;
+                    cx.notify();
+                }
+            }))
             .child(label)
             .into_any_element()
     }
@@ -319,7 +327,7 @@ impl WorkspaceView {
         &self,
         title: &str,
         count: Option<usize>,
-        indices: &[usize],
+        entries: &[&SymbolEntry],
         key: &'static str,
         now: Instant,
         cx: &mut Context<Self>,
@@ -340,9 +348,10 @@ impl WorkspaceView {
                 )
             })
             .into_any_element();
-        let tiles: Vec<AnyElement> = indices
+        let tiles: Vec<AnyElement> = entries
             .iter()
-            .map(|&ix| self.symbol_tile(ix, key, now, cx))
+            .enumerate()
+            .map(|(ix, entry)| self.symbol_tile(entry, ix, key, now, cx))
             .collect();
         vec![
             heading,
@@ -356,15 +365,13 @@ impl WorkspaceView {
 
     fn symbol_tile(
         &self,
+        entry: &SymbolEntry,
         ix: usize,
         key: &'static str,
         now: Instant,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme().clone();
-        let Some(entry) = self.catalog.entries().get(ix) else {
-            return div().into_any_element();
-        };
         let name = entry.path.clone();
         let favorite = self.usage.is_favorite(&name);
         let inserted = self
@@ -401,7 +408,7 @@ impl WorkspaceView {
                     Tooltip::new(format!("{name}\n点击插入到光标处")).build(window, cx)
                 }
             })
-            .on_mouse_down(MouseButton::Left, {
+            .on_click({
                 let name = name.clone();
                 cx.listener(move |this, _, window, cx| {
                     if window.default_prevented() {
@@ -428,7 +435,7 @@ impl WorkspaceView {
                     .opacity(if favorite { 1.0 } else { 0.0 })
                     .group_hover(group, |style| style.opacity(1.0))
                     .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, {
+                    .on_click({
                         let name = name.clone();
                         cx.listener(move |this, _, window, cx| {
                             // The star is a control of its own: favoriting must
@@ -502,6 +509,21 @@ fn empty_state(text: &str, cx: &gpui::App) -> AnyElement {
         .into_any_element()
 }
 
+/// The note under a browse section that was capped: tells the user how many
+/// tiles are shown, how many matched, and how to reach the rest.
+fn truncation_note(total: usize, rendered: usize, cx: &gpui::App) -> AnyElement {
+    div()
+        .debug_selector(|| "symbols-truncated".into())
+        .w_full()
+        .pt(px(4.0))
+        .text_size(px(SMALL_TEXT))
+        .text_color(cx.theme().muted_foreground)
+        .child(format!(
+            "仅显示前 {rendered} 个（共 {total} 个），输入名称搜索可找到其余符号"
+        ))
+        .into_any_element()
+}
+
 /// Width of the symbol panel.
 pub fn panel_width() -> Pixels {
     px(PANEL_WIDTH)
@@ -522,10 +544,36 @@ mod tests {
         usage.record_use(second);
 
         let all = symbol_sections(&catalog, &usage, None, "");
-        assert_eq!(all.favorites, vec![0]);
-        assert_eq!(all.recent, vec![1]);
+        assert_eq!(
+            all.favorites
+                .iter()
+                .map(|entry| entry.path.as_str())
+                .collect::<Vec<_>>(),
+            vec![first.as_str()]
+        );
+        assert_eq!(
+            all.recent
+                .iter()
+                .map(|entry| entry.path.as_str())
+                .collect::<Vec<_>>(),
+            vec![second.as_str()]
+        );
         assert_eq!(all.main_title, "全部");
-        assert_eq!(all.main.len(), catalog.len());
+        // Browsing is capped for paint cost, while the total still reports
+        // what the section matched.
+        assert_eq!(all.main.len(), BROWSE_LIMIT.min(catalog.len()));
+        assert_eq!(all.main_total, catalog.len());
+        assert!(
+            catalog.len() > BROWSE_LIMIT,
+            "the built-in catalog must be large enough to exercise the cap"
+        );
+        assert!(
+            all.main
+                .iter()
+                .zip(catalog.entries().iter())
+                .all(|(shown, original)| shown.path == original.path),
+            "browsing shows a prefix of the catalog"
+        );
 
         let greek = symbol_sections(&catalog, &usage, Some(Category::Greek), "  ");
         assert_eq!(greek.main_title, Category::Greek.label());
@@ -533,7 +581,15 @@ mod tests {
             greek
                 .main
                 .iter()
-                .all(|&ix| catalog.entries()[ix].category == Category::Greek)
+                .all(|entry| entry.category == Category::Greek)
+        );
+        assert_eq!(
+            greek.main_total,
+            catalog
+                .entries()
+                .iter()
+                .filter(|entry| entry.category == Category::Greek)
+                .count()
         );
     }
 
@@ -548,12 +604,18 @@ mod tests {
         assert!(sections.recent.is_empty());
         assert_eq!(sections.main_title, "搜索结果");
         assert!(!sections.main.is_empty());
+        assert!(sections.main.len() <= SEARCH_LIMIT);
+        assert_eq!(
+            sections.main_total,
+            sections.main.len(),
+            "search already bounds its result; the browse cap does not apply"
+        );
         // Search is case-insensitive, so `Alpha` matches `alpha` too.
         assert!(
             sections
                 .main
                 .iter()
-                .all(|&ix| catalog.entries()[ix].path.to_lowercase().contains("alpha"))
+                .all(|entry| entry.path.to_lowercase().contains("alpha"))
         );
     }
 

@@ -1,7 +1,6 @@
 //! Preview pane: the rendered pages on a neutral backdrop, a footer with the
 //! page count and zoom, and click-to-source jump.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::AppContext as _;
@@ -254,41 +253,27 @@ impl WorkspaceView {
     }
 
     /// The TextViewState the preview entry renders, kept in step with the
-    /// entry's content. The state is keyed to the entry's path and rebuilt
-    /// when the entry moves (tab switches, pins); an unchanged entry only
-    /// gets its text pushed, which the view parses incrementally and with
-    /// the selection kept.
+    /// entry's content. The workspace caches the source against the entry
+    /// path and an edit-version/disk-snapshot stamp, so an unchanged entry
+    /// returns no text at all: this path neither copies the full buffer nor
+    /// touches the view. A changed source is pushed through `set_text`,
+    /// which the view parses incrementally and with the selection kept. A
+    /// new entry (tab switch, pin) builds the state against its path.
     fn sync_markdown_view(&mut self, cx: &mut gpui::Context<Self>) -> Entity<TextViewState> {
-        let source = self.entry_markdown_source();
-        let text = match &source {
-            // A pinned file whose tab is closed renders from disk, exactly
-            // like its Typst pages do.
-            Some(path) if self.pinned_doc_index().is_none() && self.pinned_entry.is_some() => {
-                std::fs::read_to_string(path).unwrap_or_default()
-            }
-            Some(_) => self.entry_doc().editor_text(cx),
-            None => String::new(),
-        };
+        let (source, text) = self.markdown_preview_source_and_text(cx);
         if self.markdown_view_source == source
             && let Some(state) = self.markdown_view.as_ref()
         {
             let state = state.clone();
-            state.update(cx, |state, cx| state.set_text(&text, cx));
+            if let Some(text) = text {
+                state.update(cx, |state, cx| state.set_text(&text, cx));
+            }
             return state;
         }
-        let state = cx.new(|cx| TextViewState::markdown(&text, cx));
+        let state = cx.new(|cx| TextViewState::markdown(text.as_deref().unwrap_or_default(), cx));
         self.markdown_view = Some(state.clone());
         self.markdown_view_source = source;
         state
-    }
-
-    /// The path the Markdown preview renders, if any: the pinned file while
-    /// a pin is set, the focused document's path otherwise (an untitled
-    /// document is always Typst, so the caller never asks for `None`).
-    fn entry_markdown_source(&self) -> Option<PathBuf> {
-        self.pinned_entry
-            .clone()
-            .or_else(|| self.focus_doc().file_path.clone())
     }
 
     fn render_pages(
@@ -513,6 +498,10 @@ impl WorkspaceView {
         if !self.settings.scroll_sync {
             return;
         }
+        // A forward follow is a programmatic scroll: whatever reverse
+        // sequence was pending describes the viewport the user had scrolled
+        // before this follow took over, so it must not fire afterwards.
+        self.reverse_scroll_baseline_y = f64::NAN;
         // While the entry is pinned to another file, caret bytes and the
         // compiled output belong to different texts: the follow would map
         // offsets across documents, so it stays off.
@@ -522,6 +511,11 @@ impl WorkspaceView {
         let Some(output) = self.entry_output() else {
             return;
         };
+        // The jump data describes the source that was submitted; an older
+        // output resolves byte offsets against a text that no longer exists.
+        if !output_is_current(output.submission, self.latest_submission) {
+            return;
+        }
         let Some(point) = output.jump_from_cursor(byte) else {
             return;
         };
@@ -559,14 +553,13 @@ impl WorkspaceView {
             return;
         }
         let byte = self.focus_doc().editor.read(cx).cursor();
-        if self.synced_cursor_byte == Some(byte) {
-            return;
-        }
         // A notification that leaves the caret in place (a semantic-token
         // refresh re-applying highlights) lands here with the byte the
         // pending follow is already waiting for; re-arming would push the
-        // user's follow another debounce into the future.
-        if self.scheduled_cursor_byte == Some(byte) {
+        // user's follow another debounce into the future. The same predicate
+        // skips a caret the last preview follow already acknowledged.
+        if !should_schedule_cursor_follow(self.synced_cursor_byte, self.scheduled_cursor_byte, byte)
+        {
             return;
         }
         self.scheduled_cursor_byte = Some(byte);
@@ -593,7 +586,25 @@ impl WorkspaceView {
         if !self.settings.scroll_sync {
             return;
         }
-        self.reverse_scroll_baseline_y = self.preview_scroll.offset().y.to_f64();
+        // The user took the viewport over: kill any pending forward follow
+        // and treat the caret as already acknowledged. A later genuine caret
+        // move changes the byte and resumes the forward direction.
+        self.scroll_sync_version.bump();
+        let cursor = self.focus_doc().editor.read(cx).cursor();
+        acknowledge_cursor_after_user_scroll(
+            &mut self.synced_cursor_byte,
+            &mut self.scheduled_cursor_byte,
+            cursor,
+        );
+        // The baseline is the first offset of this scroll gesture/sequence,
+        // not the offset before the newest event. A burst that reaches a
+        // scroll edge must still compare against where the gesture started:
+        // rewriting the baseline at the edge would hide the earlier travel
+        // and skip the reverse follow.
+        self.reverse_scroll_baseline_y = begin_reverse_scroll(
+            self.reverse_scroll_baseline_y,
+            self.preview_scroll.offset().y.to_f64(),
+        );
         let version = self.reverse_scroll_version.bump();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
@@ -628,14 +639,25 @@ impl WorkspaceView {
         if !self.settings.scroll_sync {
             return;
         }
+        // A NaN baseline means no reverse sequence is pending: the previous
+        // timer already consumed it, a forward follow superseded it, or the
+        // scroll was at a boundary and settled without moving. Consume the
+        // sequence before the scope check so a pinned entry cannot leave a
+        // stale baseline behind for a later gesture.
+        let baseline = self.reverse_scroll_baseline_y;
+        if baseline.is_nan() {
+            return;
+        }
+        // This timer consumes the sequence, whether or not it scrolls.
+        self.reverse_scroll_baseline_y = f64::NAN;
         // The pinned-entry scope rule of the forward follow applies here
         // too: without one text space there is no honest byte to scroll to.
         if !self.entry_on_active_tab() {
             return;
         }
-        // The viewport must actually have moved since the wheel burst
-        // started (see `note_preview_user_scroll`).
-        if self.preview_scroll.offset().y.to_f64() == self.reverse_scroll_baseline_y {
+        // The viewport must actually have moved since the gesture started
+        // (see `note_preview_user_scroll`).
+        if !reverse_scroll_moved(baseline, self.preview_scroll.offset().y.to_f64()) {
             return;
         }
         let Some(output) = self.entry_output() else {
@@ -644,7 +666,7 @@ impl WorkspaceView {
         // The jump data must describe the newest submitted source: an older
         // output would resolve to byte offsets of a text that no longer
         // exists.
-        if output.submission != self.latest_submission {
+        if !output_is_current(output.submission, self.latest_submission) {
             return;
         }
         let viewport = self.preview_scroll.bounds().size.height.to_f64();
@@ -709,6 +731,56 @@ const CURSOR_SYNC_DEBOUNCE: std::time::Duration = std::time::Duration::from_mill
 /// editor follows it. Matches the cursor-side debounce so both directions
 /// react on the same human timescale.
 const PREVIEW_SETTLE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Whether compiled output still describes the newest submitted source.
+///
+/// Both follow directions resolve byte offsets against the output's jump
+/// data, so an output from an older submission must not position either
+/// viewport: its offsets name a text that no longer exists.
+fn output_is_current(output_submission: u64, latest_submission: u64) -> bool {
+    output_submission == latest_submission
+}
+
+/// Arm the forward-follow debounce only when the caret is neither the byte
+/// the last preview follow acknowledged nor the byte a pending timer already
+/// waits for. Re-arming for either would either bounce the preview to a page
+/// the user scrolled away from or extend the wait after a real caret move.
+fn should_schedule_cursor_follow(
+    synced_cursor_byte: Option<usize>,
+    scheduled_cursor_byte: Option<usize>,
+    cursor_byte: usize,
+) -> bool {
+    synced_cursor_byte != Some(cursor_byte) && scheduled_cursor_byte != Some(cursor_byte)
+}
+
+/// After a user scroll the caret counts as acknowledged: the pending forward
+/// follow is cancelled (`scheduled_cursor_byte` cleared, its generation
+/// bumped by the caller) and the preview stays where the user put it until a
+/// later caret move changes the byte.
+fn acknowledge_cursor_after_user_scroll(
+    synced_cursor_byte: &mut Option<usize>,
+    scheduled_cursor_byte: &mut Option<usize>,
+    cursor_byte: usize,
+) {
+    *synced_cursor_byte = Some(cursor_byte);
+    *scheduled_cursor_byte = None;
+}
+
+/// The baseline of a reverse-scroll sequence is its first viewport offset.
+/// `NaN` marks “no sequence pending”; later events in the same sequence keep
+/// the recorded start even when the offset is clamped at a scroll edge.
+fn begin_reverse_scroll(baseline_y: f64, current_y: f64) -> f64 {
+    if baseline_y.is_nan() {
+        current_y
+    } else {
+        baseline_y
+    }
+}
+
+/// Whether the viewport travelled away from the start of its gesture.
+fn reverse_scroll_moved(baseline_y: f64, current_y: f64) -> bool {
+    !baseline_y.is_nan() && current_y != baseline_y
+}
 
 /// Top edge of each page in the scroll content's coordinates: the top
 /// padding plus the stacked display heights separated by the inter-page gap.
@@ -1151,5 +1223,85 @@ mod tests {
         assert_eq!(reverse_jump_target(&output, 99, 0.5), None);
         assert_eq!(reverse_jump_target(&output, 0, f64::NAN), None);
         assert_eq!(reverse_jump_target(&output, 0, f64::INFINITY), None);
+    }
+
+    /// Both follow directions may only consume output whose submission is
+    /// still the newest one. An older output's byte offsets belong to a
+    /// source that has since changed.
+    #[test]
+    fn follow_requires_the_newest_compiled_submission() {
+        assert!(output_is_current(7, 7));
+        assert!(!output_is_current(6, 7));
+        assert!(!output_is_current(7, 8));
+    }
+
+    /// A user scroll cancels the pending forward timer by bumping its
+    /// generation, and acknowledges the live caret so neither the debounce
+    /// nor a compile landing yanks the preview back to the caret's page until
+    /// the caret actually moves.
+    #[test]
+    fn user_scroll_cancels_pending_forward_follow_until_the_caret_moves() {
+        use crate::workspace::Generation;
+
+        let mut forward_generation = Generation::default();
+        let captured = forward_generation.bump();
+        let mut synced = None;
+        let mut scheduled = Some(42);
+        assert!(!should_schedule_cursor_follow(synced, scheduled, 42));
+
+        // `note_preview_user_scroll`: invalidate the captured timer version,
+        // clear the scheduled byte and acknowledge the caret.
+        forward_generation.bump();
+        acknowledge_cursor_after_user_scroll(&mut synced, &mut scheduled, 42);
+        assert!(
+            !forward_generation.is_current(captured),
+            "the timer armed before the scroll must not fire"
+        );
+        assert_eq!(synced, Some(42));
+        assert_eq!(scheduled, None);
+        assert!(
+            !should_schedule_cursor_follow(synced, scheduled, 42),
+            "an unchanged caret stays acknowledged after the user scroll"
+        );
+
+        // A compile landing uses the same acknowledged byte; it must not
+        // schedule the forward follow either.
+        assert_eq!(synced, Some(42));
+
+        // A genuine caret move changes the byte and schedules again.
+        assert!(should_schedule_cursor_follow(synced, scheduled, 43));
+        let next = forward_generation.bump();
+        assert!(forward_generation.is_current(next));
+        assert!(!forward_generation.is_current(captured));
+    }
+
+    /// The reverse baseline follows the whole gesture: successive events
+    /// keep the first offset, including events clamped at a scroll edge, and
+    /// a new gesture starts only after the previous timer consumed the
+    /// sequence (the marker resets to `NaN`).
+    #[test]
+    fn reverse_scroll_baseline_keeps_the_gesture_start() {
+        let mut baseline = f64::NAN;
+        // Gesture starts at the top, moves down, then hits the bottom edge
+        // (an event that does not change the offset).
+        baseline = begin_reverse_scroll(baseline, 0.0);
+        baseline = begin_reverse_scroll(baseline, -300.0);
+        baseline = begin_reverse_scroll(baseline, -700.0);
+        assert_eq!(baseline, 0.0, "the baseline stays at the gesture start");
+        assert!(
+            reverse_scroll_moved(baseline, -700.0),
+            "travel before the edge is not forgotten"
+        );
+
+        // The timer consumes the sequence and measures against the start.
+        assert!(reverse_scroll_moved(baseline, -700.0));
+        baseline = f64::NAN;
+        assert!(!reverse_scroll_moved(baseline, -700.0));
+
+        // A new gesture re-arms at its own first offset.
+        baseline = begin_reverse_scroll(baseline, -700.0);
+        assert_eq!(baseline, -700.0);
+        // A boundary-only wheel burst never moved and is skipped.
+        assert!(!reverse_scroll_moved(baseline, -700.0));
     }
 }

@@ -118,6 +118,9 @@ impl LspLink {
     /// attempt's results must carry.
     pub(crate) fn open_attempt(&mut self) -> u64 {
         let token = self.generation.bump();
+        // An exit recorded for an older attempt belongs to that attempt; the
+        // fresh one must be judged on its own server.
+        self.saw_exit = false;
         self.status = LspStatus::Connecting {
             attempt: self.reconnects_used + 1,
         };
@@ -131,6 +134,7 @@ impl LspLink {
             reason: "未找到 tinymist，补全与诊断不可用",
         };
         self.reconnects_used = LSP_RECONNECT_MAX;
+        self.saw_exit = false;
     }
 
     /// Apply a start attempt's `initialize` outcome when the attempt is
@@ -143,12 +147,18 @@ impl LspLink {
         outcome: Result<serde_json::Value, LspError>,
     ) -> AttemptOutcome {
         if !self.generation.is_current(token) {
+            // A superseded attempt's exit observation must not leak into the
+            // newest attempt.
+            self.saw_exit = false;
             return AttemptOutcome::Superseded;
         }
         let result = match outcome {
             Ok(result) => result,
             Err(error) => {
                 log::warn!("tw-app: tinymist initialize failed: {error}");
+                // The failed attempt's exit flag dies with it; the next
+                // attempt starts clean.
+                self.saw_exit = false;
                 return AttemptOutcome::Failed;
             }
         };
@@ -172,6 +182,7 @@ impl LspLink {
     /// completion reports [`AttemptOutcome::ReadyThenExited`].
     pub(crate) fn note_exit(&mut self) -> bool {
         if self.connected.take().is_some() {
+            self.saw_exit = false;
             return true;
         }
         self.saw_exit = true;
@@ -190,6 +201,10 @@ impl LspLink {
     /// budget is spent, with the server then reported unavailable.
     pub(crate) fn plan_reconnect(&mut self) -> Option<Reconnect> {
         self.disconnect();
+        // The exit that prompted this plan (or one recorded while an attempt
+        // was in flight) is consumed here: the next attempt must not inherit
+        // it and report a fresh server as already exited.
+        self.saw_exit = false;
         let token = self.generation.bump();
         let Some(delay) = next_reconnect_delay(self.reconnects_used) else {
             self.status = LspStatus::Unavailable {
@@ -358,6 +373,60 @@ mod tests {
         link.finish_attempt(token, client!(), initialize_ok());
         assert!(link.note_exit());
         assert!(!link.is_ready(), "the dead connection is not left behind");
+    }
+
+    #[test]
+    fn an_exit_from_a_superseded_attempt_does_not_poison_the_next_one() {
+        let mut link = LspLink::new();
+        let first = link.open_attempt();
+        assert!(!link.note_exit(), "the exit is recorded while starting");
+        // A fresh attempt supersedes the first one; its recorded exit belongs
+        // to the superseded attempt and must not mark the new server dead.
+        let second = link.open_attempt();
+        let outcome = link.finish_attempt(first, client!(), initialize_ok());
+        assert!(matches!(outcome, AttemptOutcome::Superseded));
+        let outcome = link.finish_attempt(second, client!(), initialize_ok());
+        assert!(
+            matches!(outcome, AttemptOutcome::Ready),
+            "the new attempt is not reported as exited"
+        );
+        assert!(link.is_ready());
+    }
+
+    #[test]
+    fn a_failed_attempt_consumes_the_exit_it_recorded() {
+        let mut link = LspLink::new();
+        let token = link.open_attempt();
+        let _ = link.note_exit();
+        let outcome = link.finish_attempt(token, client!(), initialize_failed());
+        assert!(matches!(outcome, AttemptOutcome::Failed));
+        let token = link.open_attempt();
+        let outcome = link.finish_attempt(token, client!(), initialize_ok());
+        assert!(
+            matches!(outcome, AttemptOutcome::Ready),
+            "a failed attempt's exit does not leak into the next attempt"
+        );
+    }
+
+    #[test]
+    fn a_reconnect_plan_consumes_the_exit_that_triggered_it() {
+        let mut link = LspLink::new();
+        let token = link.open_attempt();
+        let _ = link.note_exit();
+        assert!(
+            link.plan_reconnect().is_some(),
+            "a reconnect is planned from the recorded exit"
+        );
+        // The superseded attempt finishing late changes nothing, even if it
+        // would have looked like a ready-then-exited result.
+        let outcome = link.finish_attempt(token, client!(), initialize_ok());
+        assert!(matches!(outcome, AttemptOutcome::Superseded));
+        let token = link.open_attempt();
+        let outcome = link.finish_attempt(token, client!(), initialize_ok());
+        assert!(
+            matches!(outcome, AttemptOutcome::Ready),
+            "the planned attempt starts with a clean exit flag"
+        );
     }
 
     #[test]

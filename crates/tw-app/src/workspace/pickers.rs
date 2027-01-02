@@ -57,6 +57,11 @@ pub(crate) fn build_color_palette(
             move |choice, window, cx| {
                 if let Some(workspace) = ws_apply.upgrade() {
                     workspace.update(cx, |this, cx| {
+                        // Close the palette first: `apply_format` refuses to
+                        // run while a modal is mounted, so the old palette
+                        // would swallow the choice. This mirrors the font
+                        // picker, which clears its overlay before applying.
+                        this.color_palette = None;
                         let recent_hex: Option<String> = match &choice {
                             crate::color_palette::ColorChoice::Named(name) => {
                                 crate::color_palette::named_hex(name).map(str::to_string)
@@ -116,7 +121,6 @@ pub(crate) fn build_color_palette(
                             this.settings.push_recent_color(&hex);
                             this.save_settings();
                         }
-                        this.color_palette = None;
                         window.push_notification(
                             gpui_component::notification::Notification::info(label),
                             cx,

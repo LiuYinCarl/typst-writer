@@ -40,7 +40,7 @@ make test                          # 全部测试（= cargo test --workspace）
 make clippy                        # lint 门禁（-D warnings）
 make fmt-check                     # 格式门禁
 make coverage                      # 覆盖率门禁（library crates，阈值 85）
-make gate                          # 完整门禁链（fmt-check + clippy + test + coverage）
+make gate                          # 完整门禁链（fmt-check + clippy + test + coverage + deps-deny，需 cargo-deny）
 make deps-dup                      # 盘点依赖图多版本 crate + 关键锁定不变量
 make deps-deny                     # cargo-deny 依赖政策（许可证/公告/来源，见 deny.toml）
 make deps-update                   # cargo update 后自动复跑 deps-dup + gate
@@ -58,7 +58,9 @@ scripts/coverage.sh 90             # 临时提高覆盖率阈值
 - `tw-app`（GPUI UI 壳）的源码不计入报表：其代码绑定窗口/GPU 状态，无法在单元测试环境
   执行；可抽出的纯逻辑应放到对应 library crate 中接受测试（settings、导出文件名、
   bridge 换算等仍在 tw-app 的纯逻辑，随架构类重构逐步迁入库 crate）。它的测试照常
-  构建并运行，所以其对 library crate 的覆盖也计入。
+  构建并运行，所以其对 library crate 的覆盖也计入。agent CLI 的参数解析、无头编译等
+  纯逻辑由单元测试和 `tests/ui_render/agent.rs` 覆盖，但它们位于 tw-app，**不计入**
+  覆盖率百分比；过滤正则同时匹配 `/` 与 `\`（Windows 路径），不会漏掉 tw-app。
 - 门禁只对行覆盖设阈值。cargo-llvm-cov 的分支覆盖需要 nightly 编译器，
   因此门禁保持 stable；分支数据走独立观察脚本 `scripts/coverage-branches.sh`
   （`+nightly`，不设阈值、不进 CI），积累几轮数字后再决定是否加
@@ -81,6 +83,18 @@ scripts/coverage.sh 90             # 临时提高覆盖率阈值
   token，端点文件在 `app_data_dir/agent-endpoint.json`，由 `TW_APP_DATA_DIR` 隔离）；
   `agent compile <in.typ> [--out out.pdf] [--png-dir dir]` 无头执行；`agent help` 与
   `docs/agent-commands.md` 是命令参考（后者由 `make agent-docs` 从注册表生成）。
+  参数在注册表里显式标注类型：只有数字型参数解析为 `u64`（非法值直接报错），其余
+  一律保持字符串（`--text 123`、`--hex 123456`、`--to 123` 不会被“长得像数字”强转）；
+  带值参数支持 `--flag value` 与 `--flag=value`，值以 `--` 开头时必须用后者。
+- **异步与限制**：`export-pdf` / `export-png` 返回异步结果，写盘完成后才送达真实
+  `ok`/错误；命令在 modal 对话框打开时一律拒绝（只读命令除外）。插入表格的行列数
+  限制为 1..=20（与表格对话框一致）；协议单行请求上限 1 MiB，超限客户端提前报错、
+  服务端返回明确 JSON 错误。服务端每连接独立线程（上限 64 并发），回复超时 630 秒，
+  客户端读超时 660 秒（客户端 >= 服务端）。
+- **端点与 token**：端点文件原子写入；Unix 权限收紧为 0600；token 在 Unix 取
+  `/dev/urandom`、Windows 取 `BCryptGenRandom`（CSPRNG，直接 FFI，不新增 crate）。
+  关闭/删除端点时校验 token 与 pid，只删除属于本实例的文件；客户端连接失败不会盲删
+  端点文件，多实例时以最后发布的端点为准。
 - 三层命令与 GUI 同一条分发路径：通用动作经 gpui 动作注册表按名分发（与按键/菜单
   点击相同）；参数化命令调用对话框确认后走的同一批下游方法；读取命令（status /
   diagnostics / outline / …）返回 JSON。`OpenRecent`（no_json）等对话框开启器一律由
@@ -90,6 +104,8 @@ scripts/coverage.sh 90             # 临时提高覆盖率阈值
   变化后 `docs/agent-commands.md` 不同步即红。新增菜单动作后跑 `make agent-docs`；
   新增「打开 OS 对话框」类动作必须同时在 `agent::COMMANDS` 登记参数化命令与
   `replaces`，否则该对话框无法被 AI 驱动（评审项）。
+  parity 的跨命名空间动作集合由 `app_menus` + `key_bindings` 的实际引用派生（不再
+  靠手工白名单维护），另有一条测试断言派生集合等于预期的跨命名空间动作白名单。
 
 ## 领域约束
 
@@ -98,9 +114,13 @@ scripts/coverage.sh 90             # 临时提高覆盖率阈值
 - tinymist 二进制随发布产物附带：release 工作流按 `TINYMIST_VERSION` 下载并嵌入
   （macOS 在 `.app/Contents/MacOS`，Linux/Windows 与主程序同目录）；运行时经
   `tw_lsp::ServerCommand::from_environment` 优先取可执行文件同目录副本，PATH 仅作开发兜底。
-- 子进程纪律：release 版主程序是 GUI 子系统进程，Windows 上 spawn 任何控制台程序（tinymist
-  即是）都必须带 `CREATE_NO_WINDOW`（见 `tw_lsp::transport::server_command`），否则每次启动
-  与每次重连都会在桌面弹出一个终端窗口；新增 spawn 点沿用该函数或同样处理。
+- 子进程纪律：Windows release 的 `typst-writer.exe` 是 console 子系统进程，以便
+  `typst-writer agent …` 在交互 cmd/PowerShell 中可见输出、被正确等待并返回退出码；
+  非 agent 启动时会以 `TW_GUI_CHILD=1` 重新拉起一个 detached、无控制台的自身副本并
+  立即退出。这个 GUI 子进程没有控制台，Windows 上 spawn 任何控制台程序（tinymist
+  即是）都必须带 `CREATE_NO_WINDOW`（见 `tw_lsp::transport::server_command`），否则
+  每次启动与每次重连都会在桌面弹出一个终端窗口；新增 spawn 点沿用该函数或同样处理。
+  Release 构建在 Windows 上运行 `scripts/windows-agent-smoke.cmd` 验证 cmd 等待/退出码。
 - typst 编译必须运行在专用线程（comemo 记忆化是 thread-local 的），禁止在多线程间共享
   同一 World 实例并发编译。
 - 预览渲染管线：typst compile -> typst-render(Pixmap RGBA) -> GPUI RenderImage，页级缓存。
@@ -124,7 +144,8 @@ scripts/coverage.sh 90             # 临时提高覆盖率阈值
   Linux 构建需要 `pkg-config libwayland-dev libxkbcommon-dev
   libfreetype6-dev libfontconfig-dev`；Windows 直接 MSVC 构建。
 - 稳定版发布：手动 push 纯 semver tag（`v0.1.0` 形式，无 `-r` 后缀），
-  同一工作流以非 prerelease 发布。
+  同一工作流以非 prerelease 发布；只有严格匹配 `^v[0-9]+\.[0-9]+\.[0-9]+$` 的 tag
+  才关闭 prerelease，其他 `v*` tag（如 `v0.2.0-rc.1`）仍按 prerelease 发布。
 - 构建未经公证；各平台安装说明模板在 `.github/release-body.md`。
 - CI（`.github/workflows/ci.yml`）与 Release 是两条独立流水线；
   Release 自带门禁，不依赖 CI 结果。
@@ -138,7 +159,7 @@ scripts/coverage.sh 90             # 临时提高覆盖率阈值
 
 - 源码与注释不使用 emoji / 装饰性 unicode 符号；注释不引用 issue 编号。
 - 提交信息遵循 Conventional Commits（`feat:` / `fix:` / `docs:` / `chore:` ...）。
-- 合并前门禁全绿：fmt / clippy / test / coverage。
+- 合并前门禁全绿：fmt / clippy / test / coverage / cargo-deny（`make gate`）。
 - 多代理并行开发时按 crate 目录划分所有权，不跨目录改动；workspace 级文件
   （根 Cargo.toml、CI、scripts）由主会话统一维护。
 

@@ -106,16 +106,29 @@ impl SymbolCatalog {
             }
         }
 
+        Self::from_entries(entries)
+    }
+
+    /// Build the lookup structure from collected entries, sorting them and
+    /// defensively dropping duplicate paths.
+    ///
+    /// codex data currently has unique paths, but a future codex release must
+    /// not be able to break the invariant that every index entry maps back to
+    /// its own catalog row. The first row in sorted order wins; any later
+    /// duplicate path is discarded before the index is built.
+    fn from_entries(mut entries: Vec<SymbolEntry>) -> Self {
         entries.sort_by(|a, b| {
             a.category
                 .cmp(&b.category)
                 .then_with(|| a.path.cmp(&b.path))
         });
-        let index = entries
+        entries.dedup_by(|later, earlier| later.path == earlier.path);
+        let index: HashMap<String, usize> = entries
             .iter()
             .enumerate()
             .map(|(position, entry)| (entry.path.clone(), position))
             .collect();
+        debug_assert_eq!(index.len(), entries.len());
         Self { entries, index }
     }
 
@@ -278,10 +291,16 @@ fn score_entry(entry: &SymbolEntry, query: &str, single_char: Option<char>) -> O
     None
 }
 
-/// Whether `needle` is a (not necessarily contiguous) subsequence of `haystack`.
+/// Whether `needle` is a (not necessarily contiguous) subsequence of
+/// `haystack`. Separator dots on both sides are ignored, so a query such as
+/// `ar.r.l` can match `arrow.r.long` without counting the dots as characters
+/// to align. A needle made only of dots has no meaningful match.
 fn is_subsequence(needle: &str, haystack: &str) -> bool {
-    let mut chars = needle.chars();
+    let mut chars = needle.chars().filter(|c| *c != '.');
     let mut next = chars.next();
+    if next.is_none() {
+        return false;
+    }
     for candidate in haystack.chars().filter(|c| *c != '.') {
         match next {
             None => return true,
@@ -534,6 +553,68 @@ mod tests {
     fn search_miss_is_empty() {
         let catalog = catalog();
         assert!(catalog.search("zzzzqqqq", 10).is_empty());
+    }
+
+    #[test]
+    fn dotted_queries_ignore_separator_dots_on_both_sides() {
+        let catalog = catalog();
+        let exact = catalog.search("arrow.r.long", 10);
+        assert_eq!(
+            exact.first().map(|entry| entry.path.as_str()),
+            Some("arrow.r.long")
+        );
+        let fuzzy = catalog.search("ar.r.l", 1000);
+        assert!(
+            fuzzy.iter().any(|entry| entry.path == "arrow.r.long"),
+            "a dotted subsequence query reaches the dotted path"
+        );
+        let doubled = catalog.search("arrow..r.long", 1000);
+        assert!(
+            doubled.iter().any(|entry| entry.path == "arrow.r.long"),
+            "extra dots in the needle are ignored like dots in the path"
+        );
+        // A needle of only dots filters down to nothing and must not match
+        // every entry; matches may only come from the substring tiers.
+        assert!(
+            catalog
+                .search("...", 1000)
+                .iter()
+                .all(|entry| entry.path.contains("..."))
+        );
+    }
+
+    #[test]
+    fn duplicate_paths_are_defensively_dropped_at_build() {
+        let catalog = catalog();
+        let original = catalog.entries().to_vec();
+        let mut injected = original.clone();
+        let mut duplicate = original[0].clone();
+        duplicate.char = 'X';
+        injected.push(duplicate);
+        let rebuilt = SymbolCatalog::from_entries(injected);
+        assert_eq!(rebuilt.len(), original.len());
+        assert_eq!(
+            rebuilt.get(&original[0].path).map(|entry| entry.char),
+            Some(original[0].char),
+            "the first sorted row wins over a later duplicate path"
+        );
+        assert_eq!(
+            rebuilt
+                .entries()
+                .iter()
+                .filter(|entry| entry.path == original[0].path)
+                .count(),
+            1
+        );
+        // The lookup table has exactly one row per entry, so `get` and
+        // `entries` cannot disagree.
+        for (position, entry) in rebuilt.entries().iter().enumerate() {
+            assert_eq!(
+                rebuilt.get(&entry.path).map(|found| found as *const _),
+                Some(entry as *const _)
+            );
+            assert!(position < rebuilt.len());
+        }
     }
 
     #[test]

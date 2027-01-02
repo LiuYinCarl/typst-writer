@@ -24,7 +24,10 @@ pub(crate) mod server;
 
 pub use client::{run_client, run_headless_compile_for_testing};
 #[doc(hidden)]
-pub use server::start_transport_for_testing;
+pub use server::{
+    remove_endpoint_if_owned_for_testing, start_transport_for_testing,
+    start_transport_with_reply_timeout_for_testing,
+};
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -46,18 +49,25 @@ pub struct AgentRequest {
 /// Namespace of every workspace-declared action.
 pub(crate) const NAMESPACE: &str = "typst_writer";
 
-/// Third-party actions the menus and keymap reference. Together with the
-/// `typst_writer::` namespace they form the human-reachable action surface
-/// the parity check accounts for.
-pub(crate) const CROSS_NAMESPACE_ACTIONS: &[&str] = &[
-    "gpui_base::input::Undo",
-    "gpui_base::input::Redo",
-    "gpui_base::input::Cut",
-    "gpui_base::input::Copy",
-    "gpui_base::input::Paste",
-    "gpui_base::input::SelectAll",
-    "gpui_component::input::ShowCompletions",
-];
+/// The most an `export-pdf --timeout` may ask for, and the anchor the
+/// client/server reply timeouts derive from. The client waits at least as
+/// long as the server does, so a slow (but allowed) export is never reported
+/// as a dead instance while the UI is still working on it.
+pub(crate) const MAX_COMMAND_TIMEOUT_SECS: u64 = 600;
+
+/// Server-side cap on waiting for the UI thread to finish one command. The
+/// client waits longer than this, so the server's timeout reply (not a
+/// dropped connection) is what a caller sees.
+pub(crate) const SERVER_REPLY_TIMEOUT: Duration =
+    Duration::from_secs(MAX_COMMAND_TIMEOUT_SECS + 30);
+
+/// Client-side reply timeout. Must stay >= [`SERVER_REPLY_TIMEOUT`].
+pub(crate) const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(MAX_COMMAND_TIMEOUT_SECS + 60);
+
+/// One JSON request/reply line (bytes, excluding the newline) may not exceed
+/// this many bytes. Both sides enforce it: the client refuses early with a
+/// clear error, the server replies with a JSON error instead of truncating.
+pub(crate) const MAX_LINE_BYTES: usize = 1024 * 1024;
 
 /// One entry of the explicit command table: the parameterized and read
 /// layers. The generic action layer is derived from gpui's action registry
@@ -79,7 +89,34 @@ pub(crate) struct CommandDef {
 pub(crate) struct ArgDef {
     pub name: &'static str,
     pub required: bool,
-    pub takes_value: bool,
+    pub kind: ArgKind,
+}
+
+/// How the client parses an argument and how help/docs render it. Only
+/// `U64` values become JSON numbers; everything else stays a string, so
+/// free text (`--text 123`), paths (`--to 123`) and color hex (`--hex
+/// 123456`) never get "looks numeric" coerced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ArgKind {
+    String,
+    Path,
+    U64,
+    Bool,
+}
+
+impl ArgKind {
+    pub(crate) const fn takes_value(self) -> bool {
+        !matches!(self, Self::Bool)
+    }
+
+    pub(crate) const fn placeholder(self) -> &'static str {
+        match self {
+            Self::String => "<值>",
+            Self::Path => "<路径>",
+            Self::U64 => "<非负整数>",
+            Self::Bool => "",
+        }
+    }
 }
 
 const fn def(
@@ -96,12 +133,64 @@ const fn def(
     }
 }
 
-const fn arg(name: &'static str, required: bool, takes_value: bool) -> ArgDef {
+const fn arg(name: &'static str, required: bool, kind: ArgKind) -> ArgDef {
     ArgDef {
         name,
         required,
-        takes_value,
+        kind,
     }
+}
+
+const fn text_arg(name: &'static str, required: bool) -> ArgDef {
+    arg(name, required, ArgKind::String)
+}
+
+const fn path_arg(name: &'static str, required: bool) -> ArgDef {
+    arg(name, required, ArgKind::Path)
+}
+
+const fn u64_arg(name: &'static str, required: bool) -> ArgDef {
+    arg(name, required, ArgKind::U64)
+}
+
+const fn flag_arg(name: &'static str) -> ArgDef {
+    arg(name, false, ArgKind::Bool)
+}
+
+/// One headless command (no running instance). Single source for `agent
+/// help` and the generated reference, so the two cannot drift.
+pub(crate) struct HeadlessDef {
+    pub name: &'static str,
+    pub usage: &'static str,
+    pub summary: &'static str,
+}
+
+pub(crate) const HEADLESS_COMMANDS: &[HeadlessDef] = &[HeadlessDef {
+    name: "compile",
+    usage: "<输入.typ> [--out <out.pdf>] [--png-dir <目录>]",
+    summary: "无头编译 Typst 源（不需要运行中的实例）；相对 include/import/图片按输入文件所在目录解析；PDF 写 --out，每页 PNG 写 --png-dir；编译错误以 JSON 列出",
+}];
+
+/// `--arg <value>` / `--flag` rendering shared by help and docs.
+pub(crate) fn args_usage(args: &[ArgDef]) -> String {
+    if args.is_empty() {
+        return "—".to_owned();
+    }
+    args.iter()
+        .map(|a| {
+            if a.kind.takes_value() {
+                format!(
+                    "--{} {}{}",
+                    a.name,
+                    a.kind.placeholder(),
+                    if a.required { "" } else { "（可选）" }
+                )
+            } else {
+                format!("--{}", a.name)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The parameterized and read commands. Order = documentation order.
@@ -110,132 +199,132 @@ pub(crate) const COMMANDS: &[CommandDef] = &[
     def(
         "open",
         "以新标签页打开文档（替代「打开…」对话框）",
-        &[arg("path", true, true)],
+        &[path_arg("path", true)],
         Some("typst_writer::Open"),
     ),
     def(
         "open-recent",
         "以新标签页打开最近列表中的文档（OpenRecent 是参数化动作，无法按名构造）",
-        &[arg("path", true, true)],
+        &[path_arg("path", true)],
         Some("typst_writer::OpenRecent"),
     ),
     def(
         "save-as",
         "把焦点文档写到指定路径（替代「存储为…」对话框）",
-        &[arg("path", true, true)],
+        &[path_arg("path", true)],
         Some("typst_writer::SaveAs"),
     ),
     def(
         "set-text",
-        "把焦点文档的缓冲整体替换为新文本（不经磁盘；digest 与已存内容一致时不标脏；触发 LSP 同步与一次编译）",
-        &[arg("text", false, true), arg("file", false, true)],
+        "把焦点文档的缓冲整体替换为新文本（--text 与 --file 二选一，至少给一个；不经磁盘；digest 与已存内容一致时不标脏；触发 LSP 同步与一次编译）",
+        &[text_arg("text", false), path_arg("file", false)],
         None,
     ),
     def(
         "insert-text",
         "在焦点文档光标处插入文本（与链接插入同一条 apply_format 通路）",
-        &[arg("text", true, true)],
+        &[text_arg("text", true)],
         None,
     ),
     def(
         "goto-line",
         "把光标跳到指定行（1 起，替代「跳转到行…」输入框）",
-        &[arg("line", true, true)],
+        &[u64_arg("line", true)],
         Some("typst_writer::GotoLine"),
     ),
     def(
         "insert-table",
         "在焦点文档选区插入表格骨架（替代表格对话框）",
-        &[arg("rows", true, true), arg("cols", true, true)],
+        &[u64_arg("rows", true), u64_arg("cols", true)],
         Some("typst_writer::InsertTable"),
     ),
     def(
         "insert-link",
         "在焦点文档选区插入链接（替代链接对话框；空文字时显示地址）",
-        &[arg("url", true, true), arg("text", false, true)],
+        &[text_arg("url", true), text_arg("text", false)],
         Some("typst_writer::InsertLink"),
     ),
     def(
         "insert-image",
         "把图片复制到文档旁 assets/ 并插入引用；文档须已保存；同名不同内容时需 --strategy（overwrite 覆盖，rename 编号改名）",
-        &[arg("file", true, true), arg("strategy", false, true)],
+        &[path_arg("file", true), text_arg("strategy", false)],
         Some("typst_writer::InsertImage"),
     ),
     def(
         "text-color",
         "包裹/清除文字颜色（替代颜色调色板）：--named red / --hex ff5500 / --clear 三选一",
         &[
-            arg("named", false, true),
-            arg("hex", false, true),
-            arg("clear", false, false),
+            text_arg("named", false),
+            text_arg("hex", false),
+            flag_arg("clear"),
         ],
         Some("typst_writer::TextColor"),
     ),
     def(
         "font-family",
         "设置字体（替代字体选择对话框）：有选区时用 #text(font: ...) 包裹选区，无选区时写入/更新文档的 #set text(font: ...)；--name 取自 `fonts` 命令",
-        &[arg("name", true, true)],
+        &[text_arg("name", true)],
         Some("typst_writer::FontFamily"),
     ),
     def(
         "export-pdf",
-        "重新编译预览入口并把 PDF 写到指定路径（替代「导出 PDF…」对话框；异步，回复随完成送达；--timeout 秒数默认 60）",
-        &[arg("out", true, true), arg("timeout", false, true)],
+        "重新编译预览入口并把 PDF 写到指定路径（替代「导出 PDF…」对话框；异步，成功或失败的回复在写盘完成后送达；--timeout 秒数默认 60，上限 600）",
+        &[path_arg("out", true), u64_arg("timeout", false)],
         Some("typst_writer::ExportPdf"),
     ),
     def(
         "export-png",
-        "重新编译预览入口并把每页 PNG 写到目录；目标目录已有同名文件时需 --overwrite",
-        &[arg("dir", true, true), arg("overwrite", false, false)],
+        "重新编译预览入口并把每页 PNG 写到目录（异步，成功或失败的回复在写盘完成后送达）；目标目录已有同名文件时需 --overwrite",
+        &[path_arg("dir", true), flag_arg("overwrite")],
         Some("typst_writer::ExportPng"),
     ),
     def(
         "pin-tree-root",
         "打开指定目录：目录树以它为根并记住它，下次启动恢复（替代「打开目录…」的目录选择对话框）",
-        &[arg("dir", true, true)],
+        &[path_arg("dir", true)],
         Some("typst_writer::PinTreeRoot"),
     ),
     def(
         "new-file",
         "在 --path（完整路径，父目录须已存在）新建空文件并刷新目录树；名字不合法或已存在则拒绝",
-        &[arg("path", true, true)],
+        &[path_arg("path", true)],
         None,
     ),
     def(
         "new-folder",
         "在 --path（完整路径，父目录须已存在）新建文件夹并刷新目录树；名字不合法或已存在则拒绝",
-        &[arg("path", true, true)],
+        &[path_arg("path", true)],
         None,
     ),
     def(
         "rename",
         "把 --from 指向的文件/文件夹改名为 --to（新名字，不是路径）；已打开的标签页与最近列表跟随",
-        &[arg("from", true, true), arg("to", true, true)],
+        &[path_arg("from", true), text_arg("to", true)],
         None,
     ),
     def(
         "delete",
         "把 --path 移到系统回收站；有未保存修改的文件拒绝；删文件夹须加 --recursive",
-        &[arg("path", true, true), arg("recursive", false, false)],
+        &[path_arg("path", true), flag_arg("recursive")],
         None,
     ),
     def(
         "new-from-template",
         "按模板新建文档（先 `agent templates` 查 id）",
-        &[arg("id", true, true)],
+        &[text_arg("id", true)],
         Some("typst_writer::NewFromTemplate"),
     ),
     def(
         "quit",
         "退出应用；有未保存文档时默认拒绝并列出它们，--force 才真正退出",
-        &[arg("force", false, false)],
+        &[flag_arg("force")],
         Some("typst_writer::Quit"),
     ),
     // ---- read layer: what the human sees, as JSON ----
     def(
         "text",
-        "焦点文档的当前缓冲文本（--raw 由客户端原样输出，便于管道）",
-        &[arg("raw", false, false)],
+        "焦点文档的当前缓冲文本（--raw 由客户端原样输出纯文本而非 JSON，便于管道；JSON 信封在去掉 --raw 时返回）",
+        &[flag_arg("raw")],
         None,
     ),
     def(
@@ -267,7 +356,7 @@ pub(crate) const COMMANDS: &[CommandDef] = &[
     def(
         "symbol-search",
         "符号目录模糊搜索（与符号面板同一打分）",
-        &[arg("query", true, true), arg("limit", false, true)],
+        &[text_arg("query", true), u64_arg("limit", false)],
         None,
     ),
 ];
@@ -393,18 +482,74 @@ fn args_str(args: &Value, key: &str) -> Result<String, String> {
 }
 
 fn args_usize(args: &Value, key: &str) -> Result<usize, String> {
-    args.get(key)
-        .and_then(Value::as_u64)
-        .map(|value| value as usize)
-        .ok_or_else(|| format!("缺少 --{key} <正整数> 参数"))
+    let Some(value) = args.get(key) else {
+        return Err(format!("缺少 --{key} <非负整数> 参数"));
+    };
+    let Some(number) = value.as_u64() else {
+        return Err(format!("--{key} 需要一个非负整数，收到 {value}"));
+    };
+    usize::try_from(number).map_err(|_| format!("--{key} 数值过大"))
 }
 
 fn args_flag(args: &Value, key: &str) -> bool {
     args.get(key).and_then(Value::as_bool).unwrap_or(false)
 }
 
+fn collect_menu_action_ids(items: &[gpui::MenuItem], ids: &mut Vec<std::any::TypeId>) {
+    for item in items {
+        match item {
+            gpui::MenuItem::Action { action, .. } => ids.push(action.as_any().type_id()),
+            gpui::MenuItem::Submenu(menu) => collect_menu_action_ids(&menu.items, ids),
+            _ => {}
+        }
+    }
+}
+
+/// Action type ids referenced by the actual menu tree and keymap. This is
+/// the source of truth for the third-party half of the reachable surface:
+/// adding a library action to a menu or shortcut automatically pulls it into
+/// the parity gate instead of relying on a hand-maintained list.
+fn referenced_action_ids() -> Vec<std::any::TypeId> {
+    let menus = crate::app_menus(
+        &crate::settings::Settings::default(),
+        crate::ViewSwitches::default(),
+        false,
+        false,
+    );
+    let mut ids = Vec::new();
+    for menu in &menus {
+        collect_menu_action_ids(&menu.items, &mut ids);
+    }
+    for binding in crate::key_bindings() {
+        ids.push(binding.action().as_any().type_id());
+    }
+    ids.sort();
+    ids.dedup();
+    ids
+}
+
+/// Non-`typst_writer` actions the menus/keymap actually reference, resolved
+/// back to their registered full names by type id.
+fn referenced_cross_namespace_actions(cx: &App) -> Vec<&'static str> {
+    let referenced = referenced_action_ids();
+    let prefix = format!("{NAMESPACE}::");
+    let mut names: Vec<&'static str> = cx
+        .all_action_names()
+        .iter()
+        .copied()
+        .filter(|name| !name.starts_with(&prefix))
+        .filter(|name| {
+            cx.build_action(name, Some(json!({})))
+                .is_ok_and(|action| referenced.contains(&action.as_any().type_id()))
+        })
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
 /// The human-reachable action surface: every workspace-declared action plus
-/// the third-party ones the menus and keymap reference.
+/// the third-party actions the menus and keymap actually reference.
 fn reachable_actions(cx: &App) -> Vec<&'static str> {
     let prefix = format!("{NAMESPACE}::");
     let mut names: Vec<&'static str> = cx
@@ -412,9 +557,10 @@ fn reachable_actions(cx: &App) -> Vec<&'static str> {
         .iter()
         .filter(|name| name.starts_with(&prefix))
         .copied()
-        .chain(CROSS_NAMESPACE_ACTIONS.iter().copied())
+        .chain(referenced_cross_namespace_actions(cx))
         .collect();
     names.sort_unstable();
+    names.dedup();
     names
 }
 
@@ -486,25 +632,7 @@ pub(crate) fn render_docs(reachable: &[&'static str]) -> String {
     out.push_str("## 参数化与读取命令\n\n");
     out.push_str("| 命令 | 参数 | 说明 | 替代的对话框动作 |\n|---|---|---|---|\n");
     for def in COMMANDS {
-        let args = if def.args.is_empty() {
-            "—".to_string()
-        } else {
-            def.args
-                .iter()
-                .map(|a| {
-                    if a.takes_value {
-                        format!(
-                            "--{} <值>{}",
-                            a.name,
-                            if a.required { "" } else { "（可选）" }
-                        )
-                    } else {
-                        format!("--{}", a.name)
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(" ")
-        };
+        let args = args_usage(def.args);
         let replaces = def
             .replaces
             .map(|r| format!("`{r}`"))
@@ -536,8 +664,22 @@ pub(crate) fn render_docs(reachable: &[&'static str]) -> String {
 
     out.push_str("\n## 无头命令（不需要运行中的实例）\n\n");
     out.push_str("| 命令 | 参数 | 说明 |\n|---|---|---|\n");
-    out.push_str("| `compile` | `<输入.typ> [--out <out.pdf>] [--png-dir <目录>]` | 编译文档；PDF 写 `--out`，每页 PNG 写 `--png-dir`；编译错误以 JSON 列出 |\n\n");
-    out.push_str("`agent help` 打印同表。\n");
+    for def in HEADLESS_COMMANDS {
+        out.push_str(&format!(
+            "| `{}` | `{}` | {} |\n",
+            def.name, def.usage, def.summary
+        ));
+    }
+    out.push_str("\n## 说明\n\n");
+    out.push_str(
+        "- 带值参数支持 `--flag value` 与 `--flag=value` 两种写法；值以 `--` 开头时用后者（或改用 JSON 请求）。布尔 flag 不带值。\n\
+         - 参数值默认按字符串传递；只有标注为 `<非负整数>` 的参数会解析为数字，非法数字直接报错，不会静默回退。\n\
+         - `set-text` 的 `--text` 与 `--file` 二选一，至少给一个（`--file` 由客户端读取后作为文本发送）。\n\
+         - `text --raw` 是 JSON 信封的例外：客户端原样打印缓冲文本，便于管道；不带 `--raw` 时返回普通 JSON 回复。\n\
+         - `export-pdf` / `export-png` 是异步命令：回复在写盘完成（成功或失败）后送达，客户端会等待；`--timeout` 只影响 PDF 编译等待，默认 60 秒，上限 600 秒。\n\
+         - 客户端与服务端对单行请求都有 1 MiB 上限；超限返回明确错误，不截断、不静默断开。\n",
+    );
+    out.push_str("\n`agent help` 由同一份命令注册表生成，内容与本表同步。\n");
     out
 }
 
@@ -568,12 +710,40 @@ pub(crate) fn execute(
         ))),
         Resolution::Generic(full) => Outcome::Done(dispatch_generic(window, cx, &full)),
         Resolution::Parameterized(def) => {
-            if def.name == "export-pdf" {
-                return export_pdf(this, cx, args);
+            if let Some(message) = modal_guard(this, def.name) {
+                return Outcome::Done(err(message));
             }
-            Outcome::Done(run_parameterized(this, window, cx, def.name, args))
+            match def.name {
+                "export-pdf" => export_pdf(this, cx, args),
+                "export-png" => export_png(this, cx, args),
+                _ => Outcome::Done(run_parameterized(this, window, cx, def.name, args)),
+            }
         }
     }
+}
+
+/// Read-only commands only observe and may run while a dialog is open. Every
+/// other parameterized command shares the GUI's modal guard, including the
+/// async exports (which used to bypass it).
+fn is_read_only(name: &str) -> bool {
+    matches!(
+        name,
+        "status"
+            | "diagnostics"
+            | "outline"
+            | "recent-files"
+            | "templates"
+            | "fonts"
+            | "symbol-search"
+            | "text"
+    )
+}
+
+fn modal_guard(this: &WorkspaceView, name: &str) -> Option<String> {
+    if is_read_only(name) || !this.modal_open() {
+        return None;
+    }
+    Some("对话框打开中；请先由人关闭对话框（或重启实例）再执行修改类命令".to_owned())
 }
 
 /// Dispatch one unit action exactly as a keystroke or menu click would.
@@ -604,20 +774,6 @@ fn run_parameterized(
     name: &str,
     args: &Value,
 ) -> Value {
-    let mutating = !matches!(
-        name,
-        "status"
-            | "diagnostics"
-            | "outline"
-            | "recent-files"
-            | "templates"
-            | "fonts"
-            | "symbol-search"
-            | "text"
-    );
-    if mutating && this.modal_open() {
-        return err("对话框打开中；请先由人关闭对话框（或重启实例）再执行修改类命令".to_owned());
-    }
     match name {
         "open" => match args_path(args, "path") {
             Ok(path) => {
@@ -637,7 +793,14 @@ fn run_parameterized(
             Ok(path) => {
                 let saved = this.write_active_document_to(path.clone(), cx);
                 cx.notify();
-                ok(json!({ "saved": saved, "path": path }))
+                if saved {
+                    ok(json!({ "saved": true, "path": path }))
+                } else {
+                    err(format!(
+                        "保存失败：无法写入 {}（路径不可写或父目录不存在）",
+                        path.display()
+                    ))
+                }
             }
             Err(error) => err(error),
         },
@@ -688,6 +851,12 @@ fn run_parameterized(
             let result = (|| {
                 let rows = args_usize(args, "rows")?;
                 let cols = args_usize(args, "cols")?;
+                let max = crate::table_dialog::TABLE_DIMENSION_MAX;
+                if !(1..=max).contains(&rows) || !(1..=max).contains(&cols) {
+                    return Err(format!(
+                        "--rows 与 --cols 必须在 1..={max} 之间（收到 rows={rows}, cols={cols}）；更大的表格请分块插入"
+                    ));
+                }
                 Ok::<_, String>(tw_markup::insert::table_skeleton(rows, cols))
             })();
             match result {
@@ -723,7 +892,6 @@ fn run_parameterized(
         "insert-image" => insert_image(this, window, cx, args),
         "text-color" => text_color(this, window, cx, args),
         "font-family" => font_family(this, window, cx, args),
-        "export-png" => export_png(this, cx, args),
         "pin-tree-root" => match args_path(args, "dir") {
             Ok(dir) => {
                 this.pin_tree_root_to(dir.clone(), cx);
@@ -819,7 +987,15 @@ fn run_parameterized(
         "symbol-search" => {
             let result = (|| {
                 let query = args_str(args, "query")?;
-                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+                let limit = match args.get("limit") {
+                    None => 20,
+                    Some(value) => {
+                        let number = value
+                            .as_u64()
+                            .ok_or_else(|| format!("--limit 需要一个非负整数，收到 {value}"))?;
+                        usize::try_from(number).map_err(|_| "--limit 数值过大".to_owned())?
+                    }
+                };
                 Ok((query, limit))
             })();
             match result {
@@ -975,11 +1151,17 @@ fn export_pdf(this: &mut WorkspaceView, cx: &mut Context<WorkspaceView>, args: &
         return Outcome::Done(err("Markdown 文档暂不支持导出 PDF".to_owned()));
     }
     this.submit_entry(cx);
-    let timeout = args
-        .get("timeout")
-        .and_then(Value::as_u64)
-        .unwrap_or(60)
-        .min(600);
+    let timeout = match args.get("timeout") {
+        None => 60,
+        Some(value) => match value.as_u64() {
+            Some(0) | None => {
+                return Outcome::Done(err(format!(
+                    "--timeout 需要 1..={MAX_COMMAND_TIMEOUT_SECS} 秒的正整数，收到 {value}"
+                )));
+            }
+            Some(seconds) => seconds.min(MAX_COMMAND_TIMEOUT_SECS),
+        },
+    };
     let engine = std::sync::Arc::clone(&this.engine);
     let task = cx.background_spawn(async move {
         let pdf = engine
@@ -1002,7 +1184,7 @@ fn export_pdf(this: &mut WorkspaceView, cx: &mut Context<WorkspaceView>, args: &
     Outcome::Async(receiver)
 }
 
-fn export_png(this: &mut WorkspaceView, cx: &mut Context<WorkspaceView>, args: &Value) -> Value {
+fn export_png(this: &mut WorkspaceView, cx: &mut Context<WorkspaceView>, args: &Value) -> Outcome {
     let result = (|| {
         let dir = args_path(args, "dir")?;
         let overwrite = args_flag(args, "overwrite");
@@ -1010,12 +1192,18 @@ fn export_png(this: &mut WorkspaceView, cx: &mut Context<WorkspaceView>, args: &
     })();
     match result {
         Ok((dir, overwrite)) => {
-            // Fire and forget: the background task reports through the
-            // status bar notice, the same surface the human flow uses.
-            let _receiver = this.export_png_to_directory_for_agent(dir, overwrite, cx);
-            ok(json!({ "exporting": "png", "note": "完成后写状态栏通知；本命令不等待写盘" }))
+            // The GUI picks an existing folder; the CLI may name a fresh
+            // one. Create it here so the background write only deals with
+            // the actual export result.
+            if let Err(error) = std::fs::create_dir_all(&dir) {
+                return Outcome::Done(err(format!("创建导出目录 {} 失败：{error}", dir.display())));
+            }
+            // The workspace hands back the receiver its background task
+            // fulfills with the real success/error reply, exactly like the
+            // PDF path: the pump forwards it when the write lands.
+            Outcome::Async(this.export_png_to_directory_for_agent(dir, overwrite, cx))
         }
-        Err(error) => err(error),
+        Err(error) => Outcome::Done(err(error)),
     }
 }
 
@@ -1135,10 +1323,17 @@ pub fn parity_violations_for_testing(cx: &App) -> Vec<String> {
 }
 
 /// The action surface the parity check accounts for (workspace namespace
-/// plus the cross-namespace actions the menus reference).
+/// plus the cross-namespace actions the menus/keymap actually reference).
 #[doc(hidden)]
 pub fn reachable_actions_for_testing(cx: &App) -> Vec<&'static str> {
     reachable_actions(cx)
+}
+
+/// The derived third-party action set, for the test that pins it against the
+/// expected cross-namespace whitelist.
+#[doc(hidden)]
+pub fn cross_namespace_actions_for_testing(cx: &App) -> Vec<&'static str> {
+    referenced_cross_namespace_actions(cx)
 }
 
 /// The generated `docs/agent-commands.md` content for the snapshot test.
@@ -1163,4 +1358,11 @@ pub fn execute_for_testing(
 #[doc(hidden)]
 pub fn run_remote_for_testing(command: &str, raw: &[String]) -> Result<Value, String> {
     client::run_remote(command, raw)
+}
+
+/// Parse one command's raw CLI arguments exactly as the client would, for
+/// the parser tests (numeric-looking free text must stay a string).
+#[doc(hidden)]
+pub fn parse_args_for_testing(command: &str, raw: &[String]) -> Result<Value, String> {
+    client::parse_command_args_for_testing(command, raw)
 }

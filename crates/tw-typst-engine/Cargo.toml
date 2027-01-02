@@ -16,7 +16,6 @@ typst-pdf.workspace = true
 typst-render.workspace = true
 crossbeam-channel.workspace = true
 jiff.workspace = true
-thiserror.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

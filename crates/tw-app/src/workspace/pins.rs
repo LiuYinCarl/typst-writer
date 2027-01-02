@@ -9,9 +9,11 @@ impl WorkspaceView {
     /// open at all.
     pub(crate) fn pinned_doc_index(&self) -> Option<usize> {
         let pinned = self.pinned_entry.as_deref()?;
-        self.documents
-            .iter()
-            .position(|doc| doc.file_path.as_deref() == Some(pinned))
+        self.documents.iter().position(|doc| {
+            doc.file_path
+                .as_deref()
+                .is_some_and(|path| paths_equal(path, pinned))
+        })
     }
 
     /// The「设为预览入口」command: pin the active document as the preview
@@ -30,10 +32,15 @@ impl WorkspaceView {
             );
             return;
         };
-        if self.pinned_entry.as_deref() == Some(path.as_path()) {
+        if self
+            .pinned_entry
+            .as_deref()
+            .is_some_and(|pinned| paths_equal(pinned, &path))
+        {
             return;
         }
         self.pinned_entry = Some(path);
+        self.invalidate_diagnostics_cache();
         self.clear_pinned_slots();
         self.reset_preview_follow();
         self.submit_entry(cx);
@@ -49,6 +56,7 @@ impl WorkspaceView {
         if self.pinned_entry.take().is_none() {
             return;
         }
+        self.invalidate_diagnostics_cache();
         self.clear_pinned_slots();
         self.reset_preview_follow();
         self.focus_doc_mut().compile_status = CompileStatus::Compiling;

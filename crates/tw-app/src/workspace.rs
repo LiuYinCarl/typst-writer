@@ -28,6 +28,7 @@
 //! lending it to the entry accessors in the same borrowed shape an open
 //! document does.
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -188,6 +189,168 @@ pub(crate) enum DocumentKind {
     Markdown,
 }
 
+/// Cached text behind the Markdown preview, keyed to the entry path and
+/// either the open editor's edit version or the detached file's disk
+/// snapshot. The preview asks for the text only when this stamp changes.
+pub(crate) struct MarkdownPreviewCache {
+    path: PathBuf,
+    stamp: MarkdownPreviewStamp,
+    text: String,
+}
+
+/// The detached pinned file's text as last read, with the disk snapshot it
+/// was read under. Compiling the pinned entry (which happens on edits of any
+/// shadowed tab) reuses this instead of reading the file again on the UI
+/// thread until the file's stat changes.
+struct PinnedTextCache {
+    path: PathBuf,
+    snapshot: Option<DiskSnapshot>,
+    text: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MarkdownPreviewStamp {
+    Open { id: u64, changed_version: u64 },
+    Detached(Option<DiskSnapshot>),
+}
+
+/// Which slot a pending compile belongs to: an open document (by stable id)
+/// or the detached pinned entry compiling from disk. A compile result is
+/// only allowed to land in the slot it was submitted for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum EntryTarget {
+    Document(u64),
+    DetachedPin(PathBuf),
+}
+
+/// Source, shadow buffers, root and entry location of one compile request,
+/// read together so they reach the engine as one atomic submission.
+struct EntryCompileInputs {
+    text: String,
+    buffers: Vec<(String, String)>,
+    root: Option<PathBuf>,
+    entry_path: Option<PathBuf>,
+}
+
+/// Per-document write bookkeeping shared between the UI thread and the
+/// background write tasks. Every write reserves the newest sequence number
+/// for its document; a write whose sequence has been superseded either never
+/// starts (it checks before touching the disk) or has already finished while
+/// the newer write waited for the document's lock. In-flight writes are
+/// tracked so the external-change poll can skip a document whose disk state
+/// is about to change because of the app's own write.
+#[derive(Clone)]
+pub(crate) struct WriteGate {
+    inner: Arc<Mutex<WriteGateState>>,
+}
+
+#[derive(Default)]
+struct WriteGateState {
+    latest: HashMap<u64, u64>,
+    in_flight: HashMap<u64, usize>,
+    locks: HashMap<u64, Arc<Mutex<()>>>,
+}
+
+impl WriteGate {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(WriteGateState::default())),
+        }
+    }
+
+    /// The per-document write lock, created on first use and shared by every
+    /// writer of that document.
+    pub(crate) fn lock_for(&self, id: u64) -> Arc<Mutex<()>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .locks
+            .entry(id)
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    /// Claim sequence `seq` as the newest write of `id` and count it as in
+    /// flight until [`Self::finish`] is called.
+    pub(crate) fn reserve(&self, id: u64, seq: u64) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.latest.insert(id, seq);
+        *state.in_flight.entry(id).or_insert(0) += 1;
+    }
+
+    /// Invalidate every write claimed so far without counting a new one: used
+    /// when the document's path or contents change outside a save, so an old
+    /// autosave still in flight may not write the old text or path.
+    pub(crate) fn supersede(&self, id: u64, seq: u64) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .latest
+            .insert(id, seq);
+    }
+
+    /// Whether `seq` is still the newest claimed write of `id`.
+    pub(crate) fn is_latest(&self, id: u64, seq: u64) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .latest
+            .get(&id)
+            == Some(&seq)
+    }
+
+    /// A write of `id` finished (successfully, with an error, or skipped).
+    pub(crate) fn finish(&self, id: u64) {
+        let mut state = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(count) = state.in_flight.get_mut(&id) else {
+            return;
+        };
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            state.in_flight.remove(&id);
+        }
+    }
+
+    /// Whether a write of `id` is currently in flight.
+    pub(crate) fn has_in_flight(&self, id: u64) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .in_flight
+            .get(&id)
+            .is_some_and(|count| *count > 0)
+    }
+}
+
+/// Write `text` to `path` only when `seq` is still the newest claimed write
+/// of document `id`. The per-document lock serializes concurrent writes, so
+/// once a newer write has been claimed an older one either skips or finishes
+/// before the newer one starts.
+pub(crate) fn write_if_latest(
+    gate: &WriteGate,
+    id: u64,
+    seq: u64,
+    path: PathBuf,
+    text: String,
+) -> Result<bool, String> {
+    let lock = gate.lock_for(id);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !gate.is_latest(id, seq) {
+        return Ok(false);
+    }
+    write_document_atomic(&path, &text)
+        .map(|_| true)
+        .map_err(|error| error.to_string())
+}
+
 impl DocumentKind {
     /// The kind of a document at `path`: `.md` / `.markdown` (case
     /// insensitive) is Markdown, everything else Typst.
@@ -272,6 +435,18 @@ impl DiagnosticCounts {
 pub(crate) enum PaneFocus {
     Primary,
     Secondary,
+}
+
+/// Which surface is being moved onto a document, deciding which cursor label
+/// and which compile contract the shared entry path applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DocumentEntry {
+    /// The left group's tab came forward: always compile the entry once.
+    Primary,
+    /// The right group's tab came forward: compile only while no pin holds.
+    Secondary,
+    /// A pin/focus change re-entered the same document.
+    Refocus,
 }
 
 /// Which pane a zoom command applies to.
@@ -379,6 +554,10 @@ pub(crate) struct OpenDocument {
     pub outline_entries: Vec<OutlineEntry>,
     /// Where the cursor came from, for the back/forward commands.
     pub cursor_history: CursorHistory,
+    /// Sequence number of the newest write this document claimed (or that
+    /// was reserved to supersede an older one). Completion handlers only
+    /// settle a write whose sequence is still the document's newest.
+    pub write_seq: u64,
 }
 
 impl WorkspaceView {
@@ -432,6 +611,7 @@ impl OpenDocument {
             page_sizes: Vec::new(),
             outline_entries: outline_for(kind, text),
             cursor_history: CursorHistory::default(),
+            write_seq: 0,
         }
     }
 
@@ -469,6 +649,7 @@ impl OpenDocument {
         self.outline_entries = outline_for(self.kind, text);
         self.cursor_history = CursorHistory::default();
         self.compile_status = CompileStatus::Compiling;
+        self.write_seq = 0;
     }
 
     /// The document's current text snapshot.
@@ -713,11 +894,37 @@ pub struct WorkspaceView {
     /// Engine submission token the newest compile request carries; the
     /// reverse follow only consumes jump data of this newest submission.
     pub(crate) latest_submission: u64,
+    /// The entry slot `latest_submission` was submitted for. A compile
+    /// result may only land while the entry still resolves to this slot and
+    /// the entry is a Typst document; `None` while the entry is Markdown or
+    /// a detached pinned file could not be read, so no older result lands.
+    pub(crate) latest_entry_target: Option<EntryTarget>,
+    /// Serializes document writes and tracks which documents have a write
+    /// in flight, shared with background write tasks.
+    pub(crate) write_gate: WriteGate,
+    /// Next sequence number handed to a document write.
+    next_write_seq: u64,
+    /// Text of other files as last read for diagnostics conversion. Render
+    /// code reads this cache instead of touching the disk; compile landings
+    /// and file reads refresh it.
+    pub(crate) text_cache: Arc<Mutex<HashMap<String, String>>>,
+    /// Bumped whenever something the diagnostics panel derives rows from
+    /// changes; the cached rows below are only valid for this generation.
+    diagnostics_generation: Cell<u64>,
+    /// The last computed diagnostics rows for the current generation. Kept
+    /// behind interior mutability so the render path and read-only command
+    /// handlers can both use the cache without taking `&mut self`.
+    diagnostics_cache: RefCell<Option<(u64, Vec<DiagEntry>)>>,
+    /// Last Markdown preview text handed to the view, with the stamp that
+    /// produced it.
+    markdown_preview_cache: Option<MarkdownPreviewCache>,
+    /// Detached pinned entry text cache, keyed by path and disk snapshot.
+    pinned_text_cache: RefCell<Option<PinnedTextCache>>,
     /// Bumped whenever the active document changes or a document is
     /// replaced, so stale async work (image inserts, auto-save) can tell.
     document_generation: u64,
     pending_open: Option<PathBuf>,
-    pending_save_as: Option<PathBuf>,
+    pending_save_as: Option<(u64, PathBuf)>,
     pending_pdf: Option<Vec<u8>>,
 }
 
@@ -869,6 +1076,14 @@ impl WorkspaceView {
             pinned_tree_root: workspace_folder,
             pinned_artifacts: CompileArtifacts::pending(),
             latest_submission: default_submission,
+            latest_entry_target: Some(EntryTarget::Document(1)),
+            write_gate: WriteGate::new(),
+            next_write_seq: 0,
+            text_cache: Arc::new(Mutex::new(HashMap::new())),
+            diagnostics_generation: Cell::new(0),
+            diagnostics_cache: RefCell::new(None),
+            markdown_preview_cache: None,
+            pinned_text_cache: RefCell::new(None),
             document_generation: 0,
             pending_open: None,
             pending_save_as: None,
@@ -1076,8 +1291,15 @@ impl WorkspaceView {
     /// moves drive the preview follow.
     fn subscribe_document(&mut self, ix: usize, cx: &mut Context<Self>) {
         let editor = self.documents[ix].editor.clone();
+        // Capture the stable document id, never the list index: closing a
+        // tab before this one shifts indices, and a stale index would drive
+        // the wrong document (or panic past the end of the list). Every
+        // event resolves the id against the live pool.
+        let id = self.documents[ix].id;
         cx.subscribe(&editor, move |this, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
+            if matches!(event, InputEvent::Change)
+                && let Some(ix) = this.document_index(id)
+            {
                 this.on_editor_changed(ix, cx);
             }
         })
@@ -1087,7 +1309,10 @@ impl WorkspaceView {
         // observes. They drive the preview scroll follow of the focused
         // group's document.
         cx.observe(&editor, move |this, _, cx| {
-            if this.focus_doc_index() == ix {
+            if this
+                .document_index(id)
+                .is_some_and(|ix| this.focus_doc_index() == ix)
+            {
                 this.schedule_cursor_sync(cx);
             }
         })
@@ -1214,18 +1439,10 @@ impl WorkspaceView {
             let mut rx = rx;
             while let Some(event) = rx.next().await {
                 let EngineEvent::Compiled(output) = event;
-                let sizes = output
-                    .pages
-                    .iter()
-                    // Page size in typographic points; independent of
-                    // pixel_per_pt so preview math never depends on the
-                    // render resolution.
-                    .map(|p| (p.width_pt, p.height_pt))
-                    .collect::<Vec<_>>();
                 let version = output.version;
                 let submission = output.submission;
                 let diagnostics = output.diagnostics.clone();
-                let status = if output
+                let mut status = if output
                     .diagnostics
                     .iter()
                     .any(|d| d.severity == Severity::Error)
@@ -1247,42 +1464,84 @@ impl WorkspaceView {
                 // so it runs on the background executor -- like the
                 // image-file copy does -- and only the finished images come
                 // back to the UI thread.
-                let pages = cx
+                let render_output = Arc::clone(&output);
+                let (pages, page_sizes, failed_pages, first_page_error) = cx
                     .background_spawn(async move {
-                        output
-                            .pages
-                            .iter()
-                            .map(bridge::page_to_render_image)
-                            .collect::<Result<Vec<_>, _>>()
-                            .unwrap_or_default()
+                        let mut pages = Vec::new();
+                        // Page size in typographic points; independent of
+                        // pixel_per_pt so preview math never depends on the
+                        // render resolution. Only converted pages keep their
+                        // size, so the two lists stay aligned when a page
+                        // fails to convert.
+                        let mut page_sizes = Vec::new();
+                        let mut failed = 0usize;
+                        let mut first_error = None;
+                        for page in &render_output.pages {
+                            match bridge::page_to_render_image(page) {
+                                Ok(image) => {
+                                    pages.push(image);
+                                    page_sizes.push((page.width_pt, page.height_pt));
+                                }
+                                Err(error) => {
+                                    failed += 1;
+                                    if first_error.is_none() {
+                                        first_error = Some(error);
+                                    }
+                                }
+                            }
+                        }
+                        (pages, page_sizes, failed, first_error)
                     })
                     .await;
+                if failed_pages > 0 {
+                    // Keep the pages that did convert and report the failure
+                    // instead of presenting an empty, successful compile.
+                    status = CompileStatus::Failed(match first_page_error {
+                        Some(error) => format!("{failed_pages} 页渲染失败：{error}"),
+                        None => format!("{failed_pages} 页渲染失败"),
+                    });
+                }
                 this.update(cx, move |this, cx| {
-                    // An in-flight compile from a previous document or an
-                    // older edit must not overwrite the newer state.
-                    if submission < this.latest_submission {
+                    // Only the newest submission may land, and only while the
+                    // entry still resolves to the slot it was submitted for.
+                    // An entry switched to Markdown or a detached pin that
+                    // failed to read leaves no target, so its stale Typst
+                    // output is dropped instead of landing in that document.
+                    if submission != this.latest_submission {
+                        return;
+                    }
+                    let Some(expected) = this.latest_entry_target.clone() else {
+                        return;
+                    };
+                    let Some(landing) = this.current_entry_target() else {
+                        return;
+                    };
+                    if expected != landing {
                         return;
                     }
                     let page_count = pages.len();
                     let compiled = Compiled {
                         pages,
-                        page_sizes: sizes,
+                        page_sizes,
                         output: snapshot,
                         status,
-                        engine_diagnostics: diagnostics,
+                        engine_diagnostics: diagnostics.clone(),
                     };
-                    // The output belongs to the preview entry: the pinned
-                    // document's own slots while its tab is open, the
-                    // detached pin's while it compiles from disk, and the
-                    // active document's when nothing is pinned.
-                    match this.pinned_doc_index() {
-                        Some(ix) => compiled.store_in(&mut this.documents[ix], version),
-                        None if this.pinned_entry.is_some() => {
+                    // The output belongs to the slot it was submitted for,
+                    // which is exactly `landing` above.
+                    match landing {
+                        EntryTarget::Document(id) => {
+                            if let Some(ix) = this.document_index(id) {
+                                compiled.store_in(&mut this.documents[ix], version);
+                            }
+                        }
+                        EntryTarget::DetachedPin(_) => {
                             compiled.store_in_pin(&mut this.pinned_artifacts);
                         }
-                        None => compiled.store_in(this.focus_doc_mut(), version),
                     }
                     *this.page_bounds.lock().unwrap() = vec![None; page_count];
+                    // New compile artifacts (and possibly diagnostics) landed.
+                    this.invalidate_diagnostics_cache();
                     // Squiggles only when the compiled entry describes the
                     // text on screen: the pinned entry's diagnostics speak
                     // another file's byte space.
@@ -1310,6 +1569,16 @@ impl WorkspaceView {
                     // commands. Between compiles the periodic watch
                     // (`spawn_external_change_watch`) does the same pass.
                     this.refresh_external_changes(cx);
+                    // Convert other-file diagnostics off the render path:
+                    // fetch the files the diagnostics name in the background
+                    // so the panel can locate its rows from the cache.
+                    let mut files: Vec<PathBuf> = diagnostics
+                        .iter()
+                        .filter_map(|diagnostic| diagnostic.file.clone())
+                        .collect();
+                    files.sort();
+                    files.dedup();
+                    this.prefetch_file_texts(files, cx);
                     cx.notify();
                 })
                 .ok();
@@ -1327,44 +1596,113 @@ impl WorkspaceView {
     /// engine's disk root as well: it must describe the entry's directory so
     /// the entry's own imports resolve, which matters as soon as a pin
     /// points the entry away from the active tab.
-    pub(crate) fn submit_entry(&mut self, cx: &Context<Self>) -> u64 {
+    pub(crate) fn submit_entry(&mut self, cx: &mut Context<Self>) -> u64 {
+        // The entry (and its compile state) changes on every submission; the
+        // diagnostics panel derives its rows from the entry's slot.
+        self.invalidate_diagnostics_cache();
         // A Markdown document never reaches the engine: the preview renders
         // it directly and the compile pipeline has no part in it. The entry
         // state goes terminal at once (no pages, nothing to wait for), and
-        // the generation still answers the version queries.
+        // the generation still answers the version queries. No compile
+        // target is recorded, so a Typst compile already in flight for the
+        // old entry can never land in the Markdown document.
         if self.entry_kind() == DocumentKind::Markdown {
             let generation = self.document_generation;
-            self.entry_doc_mut().compile_status = CompileStatus::Ok(generation);
+            self.latest_entry_target = None;
+            match self.pinned_doc_index() {
+                Some(ix) => self.documents[ix].compile_status = CompileStatus::Ok(generation),
+                None if self.pinned_entry.is_some() => {
+                    self.pinned_artifacts.status = CompileStatus::Ok(generation);
+                }
+                None => self.focus_doc_mut().compile_status = CompileStatus::Ok(generation),
+            }
             return generation;
         }
-        let (text, buffers, root) = self.entry_compile_inputs(cx);
-        self.engine.set_root_dir(root);
-        let submission = self.engine.submit_with_buffers(text, buffers);
+        let inputs = match self.entry_compile_inputs(cx) {
+            Ok(inputs) => inputs,
+            Err(error) => {
+                // A detached pinned entry whose file cannot be read is a
+                // compile failure, not an empty document. The previous
+                // artifacts stay visible and no submission is recorded, so
+                // an older in-flight compile cannot overwrite the error.
+                self.latest_entry_target = None;
+                let message = self
+                    .pinned_entry
+                    .as_deref()
+                    .map(|pinned| format!("无法读取 {}：{error}", pinned.display()));
+                if let Some(message) = message {
+                    let changed =
+                        self.pinned_artifacts.status != CompileStatus::Failed(message.clone());
+                    if changed {
+                        self.pinned_artifacts.status = CompileStatus::Failed(message.clone());
+                        self.show_command_notice(message, NoticeKind::Error, cx);
+                    }
+                }
+                return self.document_generation;
+            }
+        };
+        let target = self.current_entry_target();
+        // Root, entry location and source travel as one submission: a
+        // coalesced compile can never pair one document's text with another
+        // entry's root or entry location.
+        let submission = match self.engine.submit_with_options(
+            inputs.text,
+            tw_typst_engine::SubmitOptions {
+                buffers: inputs.buffers,
+                root_dir: inputs.root,
+                entry_path: inputs.entry_path,
+            },
+        ) {
+            Ok(submission) => submission,
+            Err(error) => {
+                self.latest_entry_target = None;
+                let message = format!("无法提交编译：{error}");
+                match self.pinned_doc_index() {
+                    Some(ix) => {
+                        self.documents[ix].compile_status = CompileStatus::Failed(message.clone());
+                    }
+                    None if self.pinned_entry.is_some() => {
+                        self.pinned_artifacts.status = CompileStatus::Failed(message.clone());
+                    }
+                    None => {
+                        self.focus_doc_mut().compile_status =
+                            CompileStatus::Failed(message.clone());
+                    }
+                }
+                self.show_command_notice(message, NoticeKind::Error, cx);
+                return self.document_generation;
+            }
+        };
         self.latest_submission = submission;
+        self.latest_entry_target = target;
         submission
+    }
+
+    /// The slot the current preview entry would store a compile result in.
+    /// `None` for a Markdown entry, which never has a compile result to
+    /// store. A detached pin's diagnostics belong to no open document.
+    fn current_entry_target(&self) -> Option<EntryTarget> {
+        if self.entry_kind() == DocumentKind::Markdown {
+            return None;
+        }
+        match self.pinned_doc_index() {
+            Some(ix) => Some(EntryTarget::Document(self.documents[ix].id)),
+            None if self.pinned_entry.is_some() => {
+                self.pinned_entry.clone().map(EntryTarget::DetachedPin)
+            }
+            None => Some(EntryTarget::Document(self.focus_doc().id)),
+        }
     }
 
     /// Which kind of source the current preview entry holds: the pinned
     /// document's while a pin is set, the focused document's otherwise.
     pub(crate) fn entry_kind(&self) -> DocumentKind {
-        self.entry_doc().kind
-    }
-
-    /// The preview entry's document: the pinned one while it is open, the
-    /// focused one otherwise. A pin pointing at a file no tab holds has no
-    /// in-memory document; the fallback stays the focused one.
-    pub(crate) fn entry_doc(&self) -> &OpenDocument {
         match self.pinned_doc_index() {
-            Some(ix) => &self.documents[ix],
-            None => self.focus_doc(),
-        }
-    }
-
-    /// Mutable variant of [`Self::entry_doc`].
-    fn entry_doc_mut(&mut self) -> &mut OpenDocument {
-        match self.pinned_doc_index() {
-            Some(ix) => &mut self.documents[ix],
-            None => self.focus_doc_mut(),
+            Some(ix) => self.documents[ix].kind,
+            // A detached pinned entry has no tab: its kind follows the pinned
+            // file's extension, not whatever tab happens to hold the focus.
+            None if self.pinned_entry.is_some() => DocumentKind::of(self.pinned_entry.as_deref()),
+            None => self.focus_doc().kind,
         }
     }
 
@@ -1374,21 +1712,58 @@ impl WorkspaceView {
     /// the entry's directory shadow their disk copies, so an imported file
     /// being edited reflects without a save. Without a pin the entry is the
     /// active document, exactly as before the pin existed.
-    fn entry_compile_inputs(&self, cx: &App) -> (String, Vec<(String, String)>, Option<PathBuf>) {
+    fn entry_compile_inputs(&self, cx: &App) -> Result<EntryCompileInputs, String> {
         let Some(pinned) = self.pinned_entry.clone() else {
             let doc = self.focus_doc();
-            return (
-                doc.editor_text(cx),
-                Vec::new(),
-                document_root(doc.file_path.as_deref()),
-            );
+            let root = document_root(doc.file_path.as_deref());
+            let entry_path = entry_relative_path(doc.file_path.as_deref(), root.as_deref());
+            return Ok(EntryCompileInputs {
+                text: doc.editor_text(cx),
+                buffers: Vec::new(),
+                root,
+                entry_path,
+            });
         };
         let text = match self.pinned_doc_index() {
             Some(ix) => self.documents[ix].editor_text(cx),
-            None => std::fs::read_to_string(&pinned).unwrap_or_default(),
+            None => {
+                let snapshot = DiskSnapshot::stat(&pinned);
+                let cached = self
+                    .pinned_text_cache
+                    .borrow()
+                    .as_ref()
+                    .filter(|cache| paths_equal(&cache.path, &pinned) && cache.snapshot == snapshot)
+                    .map(|cache| cache.text.clone());
+                match cached {
+                    Some(text) => text,
+                    None => match std::fs::read_to_string(&pinned) {
+                        Ok(text) => {
+                            // Remember both the text the artifacts were
+                            // compiled from (for diagnostics conversion off
+                            // the render path) and the stat it was read
+                            // under (so later compiles reuse it).
+                            self.pinned_text_cache.replace(Some(PinnedTextCache {
+                                path: pinned.clone(),
+                                snapshot,
+                                text: text.clone(),
+                            }));
+                            self.cache_file_text(&pinned, &text);
+                            text
+                        }
+                        Err(error) => return Err(error.to_string()),
+                    },
+                }
+            }
         };
         let buffers = self.open_buffer_shadows(&pinned, cx);
-        (text, buffers, document_root(Some(&pinned)))
+        let root = document_root(Some(&pinned));
+        let entry_path = entry_relative_path(Some(&pinned), root.as_deref());
+        Ok(EntryCompileInputs {
+            text,
+            buffers,
+            root,
+            entry_path,
+        })
     }
 
     /// Live buffers of open tabs other than the entry itself, as
@@ -1404,7 +1779,7 @@ impl WorkspaceView {
             .iter()
             .filter_map(|doc| {
                 let path = doc.file_path.as_deref()?;
-                if path == entry {
+                if paths_equal(path, entry) {
                     // The entry itself is the submitted source, never a
                     // shadow.
                     return None;
@@ -1565,6 +1940,9 @@ impl WorkspaceView {
             doc.changed_version += 1;
         }
         let version = self.documents[ix].changed_version;
+        // The edited text changes what the diagnostics panel can locate and
+        // any engine fallback rows, so the cached rows are no longer valid.
+        self.invalidate_diagnostics_cache();
 
         // Only a document visible in either group can receive edits; guard
         // the pipelines anyway so a programmatic change to a background tab
@@ -1595,13 +1973,14 @@ impl WorkspaceView {
         // Debounced follow-up: nothing to do for tinymist (it pushes
         // diagnostics), but if it is absent we surface engine diagnostics on
         // the editor squiggles as soon as the compile lands.
+        let id = self.documents[ix].id;
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(COMPILE_DEBOUNCE).await;
             this.update(cx, |this, cx| {
-                if this
-                    .documents
-                    .get(ix)
-                    .is_some_and(|doc| doc.changed_version == version)
+                let Some(ix) = this.document_index(id) else {
+                    return;
+                };
+                if this.documents[ix].changed_version == version
                     && ix == this.focus_doc_index()
                     && !this.lsp_link.is_ready()
                 {
@@ -1617,7 +1996,7 @@ impl WorkspaceView {
         // out; the timer only acts if no newer edit superseded it.
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(AUTO_SAVE_IDLE).await;
-            this.update(cx, |this, cx| this.auto_save_if_due(ix, version, cx))
+            this.update(cx, |this, cx| this.auto_save_if_due(id, version, cx))
                 .ok();
         })
         .detach();
@@ -1626,17 +2005,17 @@ impl WorkspaceView {
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(COMPILE_DEBOUNCE).await;
             this.update(cx, |this, cx| {
-                if this
-                    .documents
-                    .get(ix)
-                    .is_some_and(|doc| doc.changed_version == version)
-                {
-                    let text = this.documents[ix].editor_text(cx);
-                    let kind = this.documents[ix].kind;
-                    this.documents[ix].outline_entries = outline_for(kind, &text);
-                    if ix == this.active && this.outline_open {
-                        cx.notify();
-                    }
+                let Some(ix) = this.document_index(id) else {
+                    return;
+                };
+                if this.documents[ix].changed_version != version {
+                    return;
+                }
+                let text = this.documents[ix].editor_text(cx);
+                let kind = this.documents[ix].kind;
+                this.documents[ix].outline_entries = outline_for(kind, &text);
+                if ix == this.active && this.outline_open {
+                    cx.notify();
                 }
             })
             .ok();
@@ -1703,6 +2082,102 @@ impl WorkspaceView {
     pub fn save_settings(&mut self) {
         if let Some(path) = self.settings_path.clone() {
             settings::save(&path, &self.settings).ok();
+        }
+    }
+
+    /// Remember `text` as the content of `path` for diagnostics conversion.
+    pub(crate) fn cache_file_text(&self, path: &Path, text: &str) {
+        self.text_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(path_key(path), text.to_string());
+        self.invalidate_diagnostics_cache();
+    }
+
+    /// The cached content of `path`, if a read or compile has supplied it.
+    pub(crate) fn cached_file_text(&self, path: &Path) -> Option<String> {
+        self.text_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&path_key(path))
+            .cloned()
+    }
+
+    /// Forget a cached file's content after it moved or was removed.
+    pub(crate) fn forget_file_text(&self, path: &Path) {
+        self.text_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&path_key(path));
+        self.invalidate_diagnostics_cache();
+    }
+
+    /// Drop the cached diagnostics rows and start a new generation. Every
+    /// place that changes a source the panel derives rows from (editor
+    /// text, LSP results, compile artifacts, the entry, text-cache fills)
+    /// calls this; the next `effective_diagnostics` recomputes once and
+    /// subsequent frames reuse the rows.
+    pub(crate) fn invalidate_diagnostics_cache(&self) {
+        self.diagnostics_generation
+            .set(self.diagnostics_generation.get().wrapping_add(1));
+        self.diagnostics_cache.replace(None);
+    }
+
+    /// Read `paths` off the UI thread and fill the text cache with what
+    /// succeeded, then repaint so diagnostics rows can locate themselves.
+    /// Missing or unreadable files are skipped: their rows stay pointers.
+    fn prefetch_file_texts(&self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        let cache = Arc::clone(&self.text_cache);
+        let task = cx.background_spawn(async move {
+            let mut fetched = Vec::with_capacity(paths.len());
+            for path in paths {
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    fetched.push((path, text));
+                }
+            }
+            fetched
+        });
+        cx.spawn(async move |this, cx| {
+            let fetched = task.await;
+            {
+                let mut cache = cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for (path, text) in fetched {
+                    cache.insert(path_key(&path), text);
+                }
+            }
+            this.update(cx, |this, cx| {
+                this.invalidate_diagnostics_cache();
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Claim the next write sequence number for document `id`, counting the
+    /// write as in flight until its completion handler calls
+    /// [`WriteGate::finish`].
+    pub(crate) fn reserve_write(&mut self, id: u64) -> u64 {
+        self.next_write_seq = self.next_write_seq.wrapping_add(1).max(1);
+        let seq = self.next_write_seq;
+        self.write_gate.reserve(id, seq);
+        seq
+    }
+
+    /// Invalidate every write claimed so far for document `id` without
+    /// scheduling a new one. Pending autosaves then skip before touching the
+    /// disk, and their completions no longer settle the document.
+    pub(crate) fn supersede_writes(&mut self, id: u64) {
+        self.next_write_seq = self.next_write_seq.wrapping_add(1).max(1);
+        let seq = self.next_write_seq;
+        self.write_gate.supersede(id, seq);
+        if let Some(doc) = self.documents.iter_mut().find(|doc| doc.id == id) {
+            doc.write_seq = seq;
         }
     }
 
@@ -1819,6 +2294,13 @@ impl WorkspaceView {
             self.show_command_notice("请先保存文档后再插入图像", NoticeKind::Error, cx);
             return;
         };
+        // Refuse before the file picker and asset copy: the Markdown editor
+        // has no image snippet to insert, so copying the asset first would
+        // leave an orphaned file and then reject the edit.
+        if self.focus_doc().kind == DocumentKind::Markdown {
+            self.show_command_notice("Markdown 文档暂不支持插入图片", NoticeKind::Info, cx);
+            return;
+        }
         let generation = self.document_generation;
         let task = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
@@ -2024,7 +2506,11 @@ impl WorkspaceView {
 
     fn document_matches(&self, generation: u64, document: &Path) -> bool {
         self.document_generation == generation
-            && self.focus_doc().file_path.as_deref() == Some(document)
+            && self
+                .focus_doc()
+                .file_path
+                .as_deref()
+                .is_some_and(|path| paths_equal(path, document))
     }
 
     fn cancel_stale_image_insert(&mut self, cx: &mut Context<Self>) {
@@ -2643,10 +3129,15 @@ impl WorkspaceView {
 
     fn drain_pending_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(path) = self.pending_open.take() {
-            self.open_path(path, window, cx);
+            self.open_path_in_background(path, window, cx);
         }
-        if let Some(path) = self.pending_save_as.take() {
-            let _ = self.write_active_document_to(path, cx);
+        if let Some((id, path)) = self.pending_save_as.take() {
+            // Resolve the document the Save As dialog was opened for; the
+            // focus may have moved to another tab while the dialog was up.
+            if let Some(ix) = self.document_index(id) {
+                let text = self.documents[ix].editor_text(cx);
+                self.spawn_document_save(id, path, text, save::SavePurpose::Explicit, cx);
+            }
             cx.notify();
         }
         if let Some(bytes) = self.pending_pdf.take() {
@@ -2657,9 +3148,15 @@ impl WorkspaceView {
                 };
                 let mut pdf_path = path;
                 pdf_path.set_extension("pdf");
-                let result = std::fs::write(&pdf_path, bytes);
+                // The bytes are already in memory; the fsync'd write runs on
+                // a background task so a slow volume cannot freeze the
+                // window (and the UI thread is not blocked on the disk).
+                let write = cx.background_spawn(async move {
+                    tw_text::atomic_write(&pdf_path, &bytes).map(|()| pdf_path)
+                });
+                let result = write.await;
                 this.update(cx, |this, cx| match result {
-                    Ok(()) => {
+                    Ok(_) => {
                         this.show_command_notice("已导出 PDF", NoticeKind::Info, cx);
                     }
                     Err(e) => {
@@ -3086,8 +3583,11 @@ impl WorkspaceView {
             let dirty = doc.dirty;
             // The pinned entry's tab carries the pin mark so the entry stays
             // identifiable while other tabs are on screen.
-            let pinned =
-                doc.file_path.is_some() && self.pinned_entry.as_deref() == doc.file_path.as_deref();
+            let pinned = doc.file_path.as_deref().is_some_and(|path| {
+                self.pinned_entry
+                    .as_deref()
+                    .is_some_and(|pinned| paths_equal(path, pinned))
+            });
             // The lifted tab of this strip dims until the drag resolves.
             let dragging = self.is_tab_drag_source(doc.id, PaneFocus::Primary);
             let tab = Tab::new()
@@ -3325,7 +3825,27 @@ impl WorkspaceView {
             .into_any_element()
     }
 
+    /// The diagnostics panel's rows for the current entry, cached per
+    /// generation. Render code calls this every frame; only the first call
+    /// after a source change recomputes, so the cross-file text lookups and
+    /// row rebuilding stay off the per-frame path.
     pub(crate) fn effective_diagnostics(&self, cx: &App) -> Vec<DiagEntry> {
+        let generation = self.diagnostics_generation.get();
+        {
+            let cache = self.diagnostics_cache.borrow();
+            if let Some((cached_generation, entries)) = cache.as_ref()
+                && *cached_generation == generation
+            {
+                return entries.clone();
+            }
+        }
+        let entries = self.compute_effective_diagnostics(cx);
+        self.diagnostics_cache
+            .replace(Some((generation, entries.clone())));
+        entries
+    }
+
+    fn compute_effective_diagnostics(&self, cx: &App) -> Vec<DiagEntry> {
         // The panel reports the preview entry's results, so its scope always
         // matches what the preview compiled. Without a pin the entry is the
         // focused document and nothing changes.
@@ -3351,19 +3871,26 @@ impl WorkspaceView {
             });
         }
         if self.pinned_entry.is_some() {
-            // The pinned file compiles from disk; its text is re-read here
-            // for the byte-range conversion, mirroring what the compile was
-            // seeded with.
-            let text = self
+            // The pinned file compiles from disk; its text was cached when
+            // the compile read it. A failed read keeps the previous cache
+            // (and the previous artifacts), so rows still locate against the
+            // text they were produced from. With no cached text at all the
+            // rows stay as file pointers instead of pretending the document
+            // is empty.
+            let diagnostics = &self.pinned_artifacts.engine_diagnostics;
+            return match self
                 .pinned_entry
                 .as_deref()
-                .and_then(|path| std::fs::read_to_string(path).ok())
-                .unwrap_or_default();
-            return convert_engine_diagnostics(
-                &self.pinned_artifacts.engine_diagnostics,
-                &text,
-                &|path| self.other_file_text(path, cx),
-            );
+                .and_then(|path| self.cached_file_text(path))
+            {
+                Some(text) => convert_engine_diagnostics(diagnostics, &text, &|path| {
+                    self.other_file_text(path, cx)
+                }),
+                None => diagnostics
+                    .iter()
+                    .map(|diagnostic| engine_row(diagnostic, unpositioned()))
+                    .collect(),
+            };
         }
         let doc = self.focus_doc();
         if self.lsp_link.is_ready() {
@@ -3382,14 +3909,79 @@ impl WorkspaceView {
     }
 
     /// Content of `path`: the live buffer when the file is open in a tab,
-    /// its disk content otherwise. Used to convert another file's
-    /// diagnostics against that file's own text.
+    /// the cached last-read content otherwise. Used to convert another
+    /// file's diagnostics against that file's own text. Reading the disk
+    /// never happens here: this runs on the render path, so the cache is
+    /// filled by compile landings ([`Self::prefetch_file_texts`]) and file
+    /// opens/saves.
     fn other_file_text(&self, path: &Path, cx: &App) -> Option<String> {
         self.documents
             .iter()
-            .find(|doc| doc.file_path.as_deref() == Some(path))
+            .find(|doc| {
+                doc.file_path
+                    .as_deref()
+                    .is_some_and(|file| paths_equal(file, path))
+            })
             .map(|doc| doc.editor_text(cx))
-            .or_else(|| std::fs::read_to_string(path).ok())
+            .or_else(|| self.cached_file_text(path))
+    }
+
+    /// The Markdown preview's source path and, when it is new, its text.
+    ///
+    /// The text is cached against the entry path and a stamp: the open
+    /// editor's edit version for a tab, the disk snapshot for a detached
+    /// pinned file. `None` text means the existing preview state is already
+    /// current, so the render path can skip both the full-text copy and the
+    /// view update; `Some(text)` is returned only when the stamp changed or
+    /// the view itself still has to be built.
+    pub(crate) fn markdown_preview_source_and_text(
+        &mut self,
+        cx: &App,
+    ) -> (Option<PathBuf>, Option<String>) {
+        let Some(path) = self
+            .pinned_entry
+            .clone()
+            .or_else(|| self.focus_doc().file_path.clone())
+        else {
+            return (None, Some(String::new()));
+        };
+        let open_ix = self
+            .pinned_doc_index()
+            .or_else(|| (self.pinned_entry.is_none()).then(|| self.focus_doc_index()));
+        let stamp = match open_ix {
+            Some(ix) => MarkdownPreviewStamp::Open {
+                id: self.documents[ix].id,
+                changed_version: self.documents[ix].changed_version,
+            },
+            None => MarkdownPreviewStamp::Detached(DiskSnapshot::stat(&path)),
+        };
+        let cache_matches = self
+            .markdown_preview_cache
+            .as_ref()
+            .is_some_and(|cache| paths_equal(&cache.path, &path) && cache.stamp == stamp);
+        let view_needs_text = self.markdown_view.is_none()
+            || self.markdown_view_source.as_deref() != Some(path.as_path());
+        if cache_matches && !view_needs_text {
+            return (Some(path), None);
+        }
+        let text = if cache_matches {
+            self.markdown_preview_cache
+                .as_ref()
+                .map(|cache| cache.text.clone())
+                .unwrap_or_default()
+        } else {
+            let text = match open_ix {
+                Some(ix) => self.documents[ix].editor_text(cx),
+                None => std::fs::read_to_string(&path).unwrap_or_default(),
+            };
+            self.markdown_preview_cache = Some(MarkdownPreviewCache {
+                path: path.clone(),
+                stamp,
+                text: text.clone(),
+            });
+            text
+        };
+        (Some(path), Some(text))
     }
 }
 
@@ -3644,11 +4236,10 @@ fn open_typst_docs() {
     }
 }
 
-/// Replace a document atomically: write and sync a sibling temp file, then
-/// rename it over the destination. If any step fails, the original file is
-/// Write a document atomically: the shared foundation helper's unique
-/// temp file, fsync and rename sequence guarantees a reader never observes
-/// a half-written file.
+/// Write a document atomically through the shared foundation helper: its
+/// unique sibling temp file, fsync and rename sequence guarantees a reader
+/// never observes a half-written file, and a failed step leaves the original
+/// target untouched.
 pub(crate) fn write_document_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     tw_text::atomic_write(path, text.as_bytes())
 }
@@ -3667,6 +4258,55 @@ fn document_uri(path: Option<&Path>) -> String {
         .unwrap_or_else(|| "file:///untitled.typ".to_string())
 }
 
+/// Whether two document URIs name the same file for diagnostics routing.
+/// Percent-encoded escapes are decoded and backslashes folded to slashes
+/// before comparing, and the comparison ignores case on the platforms whose
+/// file systems do. This keeps a server that re-encodes a path (or reports a
+/// drive letter in another case) from having its diagnostics dropped.
+fn uris_equivalent(left: &str, right: &str) -> bool {
+    if left == right {
+        return true;
+    }
+    let normalize = |uri: &str| -> String {
+        let decoded = percent_decode(uri);
+        let slashed = decoded.replace('\\', "/");
+        if cfg!(any(target_os = "windows", target_os = "macos")) {
+            slashed.to_lowercase()
+        } else {
+            slashed
+        }
+    };
+    normalize(left) == normalize(right)
+}
+
+/// Decode `%XX` escapes in a URI, leaving malformed escapes untouched.
+fn percent_decode(input: &str) -> String {
+    fn hex(byte: u8) -> Option<u8> {
+        match byte {
+            b'0'..=b'9' => Some(byte - b'0'),
+            b'a'..=b'f' => Some(byte - b'a' + 10),
+            b'A'..=b'F' => Some(byte - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2]))
+        {
+            out.push(high * 16 + low);
+            index += 3;
+            continue;
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Directory used by the Typst engine to resolve relative resources.
 fn document_root(path: Option<&Path>) -> Option<PathBuf> {
     path.and_then(Path::parent)
@@ -3674,17 +4314,31 @@ fn document_root(path: Option<&Path>) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+/// The entry's location relative to its root, as the engine's `entry_path`
+/// expects. `None` when the document has no path or is not inside the root
+/// (the engine then places the entry at the root under its synthetic name).
+fn entry_relative_path(file: Option<&Path>, root: Option<&Path>) -> Option<PathBuf> {
+    let file = file?;
+    let root = root?;
+    replace_path_prefix(file, root, Path::new(""))
+        .filter(|relative| !relative.as_os_str().is_empty())
+}
+
 /// Virtual path of `path` under `root` in the engine's project form: a
 /// leading slash with forward-slash separators (`/chapters/b.typ`). `None`
 /// when `path` does not live inside `root` or is the root itself, and for
 /// paths with non-UTF-8 components.
 fn relative_vpath(root: &Path, path: &Path) -> Option<String> {
-    let relative = path.strip_prefix(root).ok()?;
-    if relative.as_os_str().is_empty() {
+    let normalized_path = normalize_path(path);
+    let root_components = path_components(root);
+    let path_folded = path_components(path);
+    if path_folded.len() <= root_components.len()
+        || path_folded[..root_components.len()] != root_components[..]
+    {
         return None;
     }
     let mut vpath = String::new();
-    for component in relative.components() {
+    for component in normalized_path.components().skip(root_components.len()) {
         vpath.push('/');
         vpath.push_str(component.as_os_str().to_str()?);
     }
@@ -3695,6 +4349,88 @@ fn relative_vpath(root: &Path, path: &Path) -> Option<String> {
 /// Typst resource roots are always absolute.
 fn absolute_path(path: PathBuf) -> PathBuf {
     std::path::absolute(&path).unwrap_or(path)
+}
+
+/// Lexically normalize an absolute path: resolve `.` and `..` components
+/// without touching the disk, so a path that does not exist yet (a Save As
+/// target, a rename destination) compares the same as its parent-relative
+/// spelling. Relative input is resolved against the current directory first.
+pub(crate) fn normalize_path(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut out = PathBuf::new();
+    for component in absolute.components() {
+        use std::path::Component;
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() && !out.has_root() {
+                    out.push(component.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Whether two paths name the same location. Comparison is case-insensitive
+/// on the platforms whose file systems are (Windows, macOS), and `.`/`..`
+/// components are resolved first.
+pub(crate) fn paths_equal(left: &Path, right: &Path) -> bool {
+    path_components(left) == path_components(right)
+}
+
+/// The normalized components of `path`, with ASCII case folded on
+/// case-insensitive platforms. Used by [`paths_equal`] and the prefix
+/// helpers.
+fn path_components(path: &Path) -> Vec<String> {
+    let folded = cfg!(any(target_os = "windows", target_os = "macos"));
+    normalize_path(path)
+        .components()
+        .map(|component| {
+            let part = component.as_os_str().to_string_lossy();
+            if folded {
+                part.to_lowercase()
+            } else {
+                part.into_owned()
+            }
+        })
+        .collect()
+}
+
+/// A map key for `path` built on the same normalization as [`paths_equal`].
+pub(crate) fn path_key(path: &Path) -> String {
+    path_components(path).join("/")
+}
+
+/// Whether `path` is `root` itself or lives somewhere below it, compared
+/// with the platform's case rules and after resolving `.`/`..`.
+pub(crate) fn path_is_within(path: &Path, root: &Path) -> bool {
+    let path = path_components(path);
+    let root = path_components(root);
+    path.len() >= root.len() && path[..root.len()] == root[..]
+}
+
+/// `path` with its `from` prefix replaced by `to`, or `None` when `path` is
+/// not inside `from`. Both prefixes compare with the platform's case rules.
+pub(crate) fn replace_path_prefix(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
+    let path_normalized = normalize_path(path);
+    let from_components = path_components(from);
+    let folded = path_components(path);
+    if folded.len() < from_components.len()
+        || folded[..from_components.len()] != from_components[..]
+    {
+        return None;
+    }
+    let mut out = to.to_path_buf();
+    for component in path_normalized.components().skip(from_components.len()) {
+        out.push(component.as_os_str());
+    }
+    Some(out)
 }
 
 /// Accumulate engine diagnostics into the badge counts, with the same
@@ -3839,6 +4575,103 @@ mod tests {
             resolved.file_name(),
             Some(std::ffi::OsStr::new("relative-doc.typ"))
         );
+    }
+
+    #[test]
+    fn path_comparison_resolves_dot_segments_and_platform_case_rules() {
+        let base = std::env::temp_dir().join("tw-path-compare");
+        let dotted = base.join("a").join("b").join("..").join("doc.typ");
+        let clean = base.join("a").join("doc.typ");
+        assert_eq!(normalize_path(&dotted), normalize_path(&clean));
+        assert!(paths_equal(&dotted, &clean));
+        assert!(paths_equal(
+            &base.join(".").join("a").join("doc.typ"),
+            &clean
+        ));
+        // A prefix that is only a string prefix is not a directory prefix.
+        assert!(!paths_equal(
+            &base.join("a").join("doc.typ"),
+            &base.join("a").join("doc.typ.bak")
+        ));
+        if cfg!(any(target_os = "windows", target_os = "macos")) {
+            assert!(
+                paths_equal(&base.join("Doc.typ"), &base.join("doc.typ")),
+                "case-insensitive platforms fold case"
+            );
+            assert_eq!(
+                path_key(&base.join("Doc.typ")),
+                path_key(&base.join("doc.typ"))
+            );
+        } else {
+            assert!(
+                !paths_equal(&base.join("Doc.typ"), &base.join("doc.typ")),
+                "case-sensitive platforms keep case distinct"
+            );
+        }
+        assert!(path_is_within(
+            &base.join("a").join("doc.typ"),
+            &base.join("a")
+        ));
+        assert!(!path_is_within(
+            &base.join("ab").join("doc.typ"),
+            &base.join("a")
+        ));
+    }
+
+    #[test]
+    fn path_prefix_replacement_follows_only_real_directory_boundaries() {
+        let base = std::env::temp_dir().join("tw-path-prefix");
+        let from = base.join("old");
+        let to = base.join("new");
+        assert_eq!(
+            replace_path_prefix(&from.join("sub").join("x.typ"), &from, &to),
+            Some(to.join("sub").join("x.typ"))
+        );
+        assert_eq!(replace_path_prefix(&from, &from, &to), Some(to.clone()));
+        assert_eq!(
+            replace_path_prefix(&base.join("older").join("x.typ"), &from, &to),
+            None,
+            "a sibling sharing a string prefix is not moved"
+        );
+    }
+
+    #[test]
+    fn entry_location_is_relative_to_its_root() {
+        let root = std::env::temp_dir().join("tw-entry-root");
+        let file = root.join("chapters").join("intro.typ");
+        assert_eq!(
+            entry_relative_path(Some(&file), Some(&root)),
+            Some(PathBuf::from("chapters").join("intro.typ"))
+        );
+        assert_eq!(entry_relative_path(None, Some(&root)), None);
+        assert_eq!(entry_relative_path(Some(&file), None), None);
+        assert_eq!(
+            entry_relative_path(Some(&std::env::temp_dir().join("outside.typ")), Some(&root)),
+            None,
+            "a file outside the root cannot name an entry inside it"
+        );
+    }
+
+    #[test]
+    fn uri_comparison_tolerates_encoding_and_slashes() {
+        assert!(uris_equivalent(
+            "file:///tmp/my%20notes/%E6%96%87.typ",
+            "file:///tmp/my notes/文.typ"
+        ));
+        assert!(uris_equivalent(
+            "file:///tmp/work/a.typ",
+            "file:///tmp/work\\a.typ"
+        ));
+        assert!(!uris_equivalent(
+            "file:///tmp/work/a.typ",
+            "file:///tmp/work/b.typ"
+        ));
+        if cfg!(any(target_os = "windows", target_os = "macos")) {
+            assert!(uris_equivalent(
+                "file:///C:/Docs/A.typ",
+                "file:///c:/docs/a.typ"
+            ));
+        }
     }
 
     #[test]
@@ -3987,6 +4820,7 @@ mod tests {
             message: message.to_string(),
             range,
             file: None,
+            hints: Vec::new(),
         }
     }
 

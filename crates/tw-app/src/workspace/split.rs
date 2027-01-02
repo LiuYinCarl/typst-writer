@@ -71,6 +71,16 @@ impl WorkspaceView {
         if pane == PaneFocus::Secondary && !self.split_open {
             return;
         }
+        // The empty placeholder owns no document: focusing it would leave
+        // the keyboard on a group with nothing to edit and cmd-w with no tab
+        // to close. Refuse until a tab is chosen for the right group.
+        if pane == PaneFocus::Secondary
+            && self
+                .secondary_active
+                .is_none_or(|ix| ix >= self.documents.len())
+        {
+            return;
+        }
         if self.focused_pane == pane {
             return;
         }
@@ -85,16 +95,7 @@ impl WorkspaceView {
     /// surface; this moves everything that reads the entry.
     fn refocus_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ix = self.focus_doc_index();
-        let text = self.documents[ix].editor_text(cx);
-        if self.pinned_entry.is_none() {
-            self.documents[ix].compile_status = CompileStatus::Compiling;
-            self.submit_entry(cx);
-            self.reset_preview_follow();
-        }
-        self.lsp_sync_document_uri(ix, &text, cx);
-        self.apply_doc_diagnostics(ix, &text, cx);
-        self.focus_editor(window, cx);
-        cx.notify();
+        self.enter_document(ix, DocumentEntry::Refocus, window, cx);
     }
 
     /// Switch the secondary group's tab. The right group never renders the
@@ -135,27 +136,7 @@ impl WorkspaceView {
             return;
         };
         self.focused_pane = PaneFocus::Secondary;
-        let text = self.documents[ix].editor_text(cx);
-        // Per-tab view switches ride with the tab, exactly as they do when
-        // a tab comes forward in the left group.
-        let (line_numbers, soft_wrap) = {
-            let doc = &self.documents[ix];
-            (doc.line_numbers, doc.soft_wrap)
-        };
-        self.documents[ix].editor.update(cx, |editor, cx| {
-            editor.set_line_number(line_numbers, window, cx);
-            editor.set_soft_wrap(soft_wrap, window, cx);
-        });
-        if self.pinned_entry.is_none() {
-            self.documents[ix].compile_status = CompileStatus::Compiling;
-            self.submit_entry(cx);
-            self.reset_preview_follow();
-        }
-        self.lsp_sync_document_uri(ix, &text, cx);
-        self.apply_doc_diagnostics(ix, &text, cx);
-        self.sync_secondary_cursor(cx);
-        self.focus_editor(window, cx);
-        cx.notify();
+        self.enter_document(ix, DocumentEntry::Secondary, window, cx);
     }
 
     /// Point the secondary footer's cursor label at the document the
@@ -292,8 +273,11 @@ impl WorkspaceView {
             let dirty = doc.dirty;
             // The pinned entry's tab carries the pin mark so the entry stays
             // identifiable while other tabs are on screen.
-            let pinned =
-                doc.file_path.is_some() && self.pinned_entry.as_deref() == doc.file_path.as_deref();
+            let pinned = doc.file_path.as_deref().is_some_and(|path| {
+                self.pinned_entry
+                    .as_deref()
+                    .is_some_and(|pinned| paths_equal(path, pinned))
+            });
             // The lifted tab of this strip dims until the drag resolves.
             let dragging = self.is_tab_drag_source(id, PaneFocus::Secondary);
             let tab = Tab::new()

@@ -89,6 +89,93 @@ fn text_color_opens_the_palette_overlay_and_closes(cx: &mut TestAppContext) {
     );
 }
 
+/// Choosing a colour in the palette must actually rewrite the selected text
+/// (the palette is not a real modal guard once the choice is committed),
+/// close the overlay, and land as one undoable edit. Both the selected
+/// named swatch and the typed hex path go through the same apply chain.
+#[gpui::test]
+fn text_color_palette_applies_named_and_hex_colors(cx: &mut TestAppContext) {
+    // The applied colour reports through the component notification layer,
+    // which needs the same Root wrapper the real window mounts.
+    let (view, vcx) = setup_with_root(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    let _ = draw(vcx);
+
+    let select_hello = |view: &gpui::Entity<WorkspaceView>, vcx: &mut gpui::VisualTestContext| {
+        vcx.update(|window, cx| {
+            view.update(cx, |view, cx| {
+                view.editor_entity().update(cx, |editor, cx| {
+                    editor.set_value("hello".to_string(), window, cx);
+                    editor.set_selections(vec![(0..5, false)], cx);
+                });
+            });
+        });
+        let _ = draw(vcx);
+    };
+    let text = |view: &gpui::Entity<WorkspaceView>, vcx: &mut gpui::VisualTestContext| {
+        vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)))
+    };
+    let undo = |view: &gpui::Entity<WorkspaceView>, vcx: &mut gpui::VisualTestContext| {
+        vcx.update(|window, cx| {
+            view.update(cx, |view, cx| view.focus_editor(window, cx));
+        });
+        vcx.simulate_keystrokes(&primary_shortcut("z"));
+        vcx.run_until_parked();
+    };
+
+    // The first named swatch is selected when the palette opens; Enter
+    // applies it.
+    select_hello(&view, vcx);
+    vcx.dispatch_action(tw_app::TextColor);
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    assert!(vcx.debug_bounds("color-palette-overlay").is_some());
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    assert!(
+        vcx.debug_bounds("color-palette-overlay").is_none(),
+        "applying a colour closes the palette"
+    );
+    assert_eq!(
+        text(&view, vcx),
+        "#text(fill: black)[hello]",
+        "the named colour wrapped the selection"
+    );
+    undo(&view, vcx);
+    assert_eq!(
+        text(&view, vcx),
+        "hello",
+        "one undo removes the colour wrap"
+    );
+
+    // The custom hex field applies through the same callback and validates
+    // the typed value.
+    select_hello(&view, vcx);
+    vcx.dispatch_action(tw_app::TextColor);
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    let hex = vcx
+        .debug_bounds("color-palette-hex-input")
+        .expect("custom hex field");
+    vcx.simulate_click(hex.center(), Modifiers::none());
+    vcx.simulate_input("#ff5500");
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    assert!(
+        vcx.debug_bounds("color-palette-overlay").is_none(),
+        "submitting a hex colour closes the palette"
+    );
+    assert_eq!(
+        text(&view, vcx),
+        "#text(fill: rgb(\"#ff5500\"))[hello]",
+        "the hex colour wrapped the selection"
+    );
+    undo(&view, vcx);
+    assert_eq!(text(&view, vcx), "hello", "the hex wrap is undoable too");
+}
+
 #[test]
 fn outline_parses_two_levels_with_titles_and_offsets() {
     // Pure-function level: one entry per heading with its level, trimmed
@@ -337,7 +424,9 @@ fn tree_click_opens_the_file_in_a_tab_and_reuses_existing_tabs(cx: &mut TestAppC
 
     let beta_row = vcx.debug_bounds("tree-item-beta.typ").expect("beta row");
     vcx.simulate_click(beta_row.center(), Modifiers::none());
-    vcx.run_until_parked();
+    wait_until(&view, vcx, "the clicked tree row opens in a tab", |view| {
+        view.active_tab_for_testing() == 2
+    });
     assert_eq!(
         vcx.update(|_, cx| view.read_with(cx, |view, _| view.active_tab_for_testing())),
         2,

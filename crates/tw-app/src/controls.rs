@@ -244,14 +244,31 @@ mod tests {
     fn only_command_scroll_is_a_zoom_gesture() {
         let plain = scroll(10.0, Modifiers::default());
         assert!(!is_zoom_scroll(&plain));
-        let commanded = scroll(
-            10.0,
-            Modifiers {
-                platform: true,
-                ..Modifiers::default()
-            },
-        );
-        assert!(is_zoom_scroll(&commanded));
+        let (zoom, other) = if cfg!(target_os = "macos") {
+            (
+                Modifiers {
+                    platform: true,
+                    ..Modifiers::default()
+                },
+                Modifiers {
+                    control: true,
+                    ..Modifiers::default()
+                },
+            )
+        } else {
+            (
+                Modifiers {
+                    control: true,
+                    ..Modifiers::default()
+                },
+                Modifiers {
+                    platform: true,
+                    ..Modifiers::default()
+                },
+            )
+        };
+        assert!(is_zoom_scroll(&scroll(10.0, zoom)));
+        assert!(!is_zoom_scroll(&scroll(10.0, other)));
     }
 
     #[test]

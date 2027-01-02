@@ -38,6 +38,11 @@ use tw_app::workspace::WorkspaceView;
 /// writing the user's real application data.
 const NO_STORAGE: (Option<std::path::PathBuf>, Option<std::path::PathBuf>) = (None, None);
 
+/// Generous outer deadline for real background work (compiler/LSP threads).
+/// Successful iterations return immediately; the margin only matters when a
+/// whole test binary runs under instrumentation or on a slow CI runner.
+const UI_WAIT: Duration = Duration::from_secs(20);
+
 fn setup(cx: &mut TestAppContext) -> (gpui::Entity<WorkspaceView>, &mut gpui::VisualTestContext) {
     // WorkspaceView owns real background threads (compiler and tinymist event
     // pumps), so this test intentionally mixes GPUI's test scheduler with
@@ -134,7 +139,7 @@ fn wait_for_bounds(
     vcx: &mut gpui::VisualTestContext,
     selector: &'static str,
 ) -> gpui::Bounds<gpui::Pixels> {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + UI_WAIT;
     loop {
         let _ = draw(vcx);
         if let Some(bounds) = vcx.debug_bounds(selector) {
@@ -155,7 +160,7 @@ fn wait_until_stable(
     vcx: &mut gpui::VisualTestContext,
     selector: &'static str,
 ) -> gpui::Bounds<gpui::Pixels> {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + UI_WAIT;
     let mut previous = None;
     loop {
         vcx.run_until_parked();
@@ -179,6 +184,16 @@ fn toggle_shortcut(key: char) -> String {
         format!("cmd-shift-{key}")
     } else {
         format!("ctrl-shift-{key}")
+    }
+}
+
+/// Primary-modifier chord (Command on macOS, Control elsewhere) for the
+/// ordinary editor and dialog bindings.
+fn primary_shortcut(key: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("cmd-{key}")
+    } else {
+        format!("ctrl-{key}")
     }
 }
 
@@ -304,7 +319,7 @@ fn wait_for_version(
     vcx: &mut gpui::VisualTestContext,
     at_least: u64,
 ) -> u64 {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + UI_WAIT;
     loop {
         vcx.run_until_parked();
         let version = compiled_version(view, vcx);
@@ -467,7 +482,7 @@ fn wait_until(
     what: &str,
     predicate: impl Fn(&WorkspaceView) -> bool,
 ) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + UI_WAIT;
     loop {
         vcx.run_until_parked();
         let satisfied = vcx.update(|_, cx| view.read_with(cx, |view, _| predicate(view)));
@@ -514,7 +529,7 @@ fn close_tree_panel(view: &gpui::Entity<WorkspaceView>, vcx: &mut gpui::VisualTe
     let toggle = vcx.debug_bounds("btn-tree").expect("tree toolbar button");
     vcx.simulate_click(toggle.center(), Modifiers::none());
     vcx.run_until_parked();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + UI_WAIT;
     while vcx.debug_bounds("tree-panel").is_some() {
         assert!(
             Instant::now() < deadline,
@@ -530,7 +545,7 @@ fn close_tree_panel(view: &gpui::Entity<WorkspaceView>, vcx: &mut gpui::VisualTe
 /// the detection re-stats the disk when a compile lands, so the note shows
 /// up one engine round-trip after「重新编译」.
 fn wait_for_external_note(vcx: &mut gpui::VisualTestContext) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + UI_WAIT;
     loop {
         vcx.run_until_parked();
         let _ = draw(vcx);

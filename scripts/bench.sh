@@ -6,6 +6,9 @@
 # budget; exceeding a budget exits non-zero. Pass --full for the 1 MB stress
 # scenarios, --json <path> for a machine-readable report, or
 # --baseline <path> / --write-baseline <path> to track a machine's numbers.
+# --baseline validates the baseline metadata (suite/schema always, os/arch/
+# profile/version unless --allow-cross-platform) and fails when no scenarios
+# overlap; --write-baseline refuses filtered/failing runs and writes atomically.
 #
 # The release profile matters: debug builds measure typst layout orders of
 # magnitude slower than production and the suite refuses them by default.
@@ -14,7 +17,8 @@
 #
 # Usage: scripts/bench.sh [--full] [--only <substr>] [--json <path>]
 #                         [--baseline <path>] [--write-baseline <path>]
-#                         [--tolerance <factor>] [--allow-debug]
+#                         [--allow-cross-platform] [--tolerance <factor>]
+#                         [--allow-debug]
 set -euo pipefail
 
 cd "$(dirname "$0")/.."

@@ -102,12 +102,12 @@ fn toggle_bold_wraps_the_selection(cx: &mut TestAppContext) {
         });
     });
 
-    vcx.simulate_keystrokes("cmd-b");
+    vcx.simulate_keystrokes(&primary_shortcut("b"));
     vcx.run_until_parked();
     let text = vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)));
     assert!(
         text.contains("*你好* world"),
-        "cmd-b should wrap the CJK selection: {text}"
+        "the bold shortcut should wrap the CJK selection: {text}"
     );
 
     // Second toggle unwraps instead of nesting.
@@ -119,12 +119,12 @@ fn toggle_bold_wraps_the_selection(cx: &mut TestAppContext) {
             });
         });
     });
-    vcx.simulate_keystrokes("cmd-b");
+    vcx.simulate_keystrokes(&primary_shortcut("b"));
     vcx.run_until_parked();
     let text = vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)));
     assert!(
         text.starts_with("你好 world"),
-        "second cmd-b should unwrap: {text}"
+        "second bold shortcut should unwrap: {text}"
     );
 }
 
@@ -388,7 +388,7 @@ fn insert_link_uses_the_edited_display_text_for_a_selection(cx: &mut TestAppCont
         .debug_bounds("link-text-input")
         .expect("link text input");
     vcx.simulate_click(text_input.center(), Modifiers::none());
-    vcx.simulate_keystrokes("cmd-a");
+    vcx.simulate_keystrokes(&primary_shortcut("a"));
     vcx.simulate_input("新文字");
     vcx.simulate_keystrokes("enter");
     vcx.run_until_parked();

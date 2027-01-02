@@ -5,6 +5,12 @@
 use super::*;
 use crate::export;
 
+/// The file name exported PNG pages take: the pinned entry when one is set,
+/// the focused document otherwise.
+fn png_naming_path(pinned: Option<&Path>, focused: Option<&Path>) -> Option<PathBuf> {
+    pinned.or(focused).map(Path::to_path_buf)
+}
+
 impl WorkspaceView {
     pub fn handle_export_pdf(&mut self, cx: &mut Context<Self>) {
         if self.modal_open() {
@@ -62,7 +68,7 @@ impl WorkspaceView {
             }));
             return receiver;
         }
-        let document = self.focus_doc().file_path.clone();
+        let document = self.export_naming_path();
         let engine = Arc::clone(&self.engine);
         // Like the PDF path, PNG export follows the preview entry so the
         // exported pages match what the preview shows.
@@ -154,7 +160,7 @@ impl WorkspaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let document = self.focus_doc().file_path.clone();
+        let document = self.export_naming_path();
         let engine = Arc::clone(&self.engine);
         // Like the PDF path, PNG export follows the preview entry so the
         // exported pages match what the preview shows.
@@ -281,5 +287,37 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.export_png_to_directory(dir, window, cx);
+    }
+
+    /// The file name exported PNG pages are derived from: the pinned preview
+    /// entry when one is set (its tab's path or the detached pin's), the
+    /// focused document otherwise. Both export entry points use this one
+    /// source so the dialog and agent paths name their files identically.
+    fn export_naming_path(&self) -> Option<PathBuf> {
+        png_naming_path(
+            self.pinned_entry.as_deref(),
+            self.focus_doc().file_path.as_deref(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn png_names_come_from_the_pinned_entry_then_the_focused_document() {
+        let pinned = Path::new("/docs/chapter.typ");
+        let focused = Path::new("/docs/main.typ");
+        assert_eq!(
+            png_naming_path(Some(pinned), Some(focused)),
+            Some(PathBuf::from("/docs/chapter.typ")),
+            "a pin outranks the focused tab for both export entry points"
+        );
+        assert_eq!(
+            png_naming_path(None, Some(focused)),
+            Some(PathBuf::from("/docs/main.typ"))
+        );
+        assert_eq!(png_naming_path(None, None), None);
     }
 }

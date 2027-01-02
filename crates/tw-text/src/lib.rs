@@ -15,10 +15,12 @@ pub mod stats;
 
 pub use atomic::atomic_write;
 pub use coords::{
-    LineCol, Utf16Pos, byte_to_line_col, byte_to_utf16_pos, byte_to_utf16_pos_clamped, clamp_byte,
-    is_valid_range, line_count, line_starts, utf16_pos_to_byte, utf16_pos_to_byte_clamped,
+    Line, LineCol, Lines, Utf16Pos, byte_to_line_col, byte_to_utf16_pos, byte_to_utf16_pos_clamped,
+    clamp_byte, is_valid_range, line_count, line_starts, lines, utf16_pos_to_byte,
+    utf16_pos_to_byte_clamped,
 };
 pub use paths::{
-    ensure_extension, invalid_name_reason, is_plain_name, replace_prefix, unique_child_path,
+    ensure_extension, invalid_name_reason, is_plain_name, replace_prefix, try_unique_child_path,
+    unique_child_path,
 };
 pub use stats::DocStats;

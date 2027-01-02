@@ -20,9 +20,11 @@
 # added once a few rounds of numbers exist.
 #
 # Pure logic still living in tw-app (settings, export file names, bridge
-# conversions, ...) is measured only indirectly through the headless UI
-# tests; moving it into the library crates is tracked by the architecture
-# workstream and will fold it into this report naturally.
+# conversions, the agent CLI parser/headless compile, ...) is exercised by
+# the headless UI tests and unit tests, but it is NOT part of this coverage
+# percentage: the report excludes every tw-app source file. Moving that pure
+# logic into the library crates is tracked by the architecture workstream
+# and will fold it into this report naturally.
 #
 # Usage: scripts/coverage.sh [threshold]   (default threshold: 85)
 set -euo pipefail
@@ -33,7 +35,7 @@ cd "$(dirname "$0")/.."
 
 cargo llvm-cov \
   --workspace \
-  --ignore-filename-regex 'crates/tw-app/' \
+  --ignore-filename-regex '(^|[\\/])crates[\\/]tw-app[\\/]' \
   --fail-under-lines "$THRESHOLD" \
   --summary-only \
   "$@"

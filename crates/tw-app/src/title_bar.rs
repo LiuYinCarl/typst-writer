@@ -511,9 +511,15 @@ mod tests {
 
     #[test]
     fn home_directory_is_abbreviated() {
-        let home = std::env::var_os("HOME").expect("HOME is set in tests");
+        let home_var = if cfg!(target_os = "windows") {
+            "USERPROFILE"
+        } else {
+            "HOME"
+        };
+        let home = std::env::var_os(home_var).expect("the home variable is set in tests");
         let home = Path::new(&home);
-        assert_eq!(abbreviate_home(&home.join("Documents")), "~/Documents");
+        let abbreviated = format!("~{}Documents", std::path::MAIN_SEPARATOR);
+        assert_eq!(abbreviate_home(&home.join("Documents")), abbreviated);
         assert_eq!(abbreviate_home(home), "~");
         // A sibling that merely starts with the home path stays absolute.
         let lookalike = format!("{}-backup", home.display());
@@ -525,9 +531,10 @@ mod tests {
     #[test]
     fn explicit_home_abbreviation_is_component_based() {
         let home = Path::new("/Users/me");
+        let documents = format!("~{}Documents", std::path::MAIN_SEPARATOR);
         assert_eq!(
             abbreviate_home_with(Path::new("/Users/me/Documents"), Some(home)),
-            "~/Documents"
+            documents
         );
         assert_eq!(abbreviate_home_with(home, Some(home)), "~");
         assert_eq!(
