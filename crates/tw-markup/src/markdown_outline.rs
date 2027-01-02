@@ -11,15 +11,24 @@ use crate::outline::OutlineEntry;
 /// practice, but the type stays the one the panel already renders.
 const MAX_LEVEL: usize = 6;
 
-/// Headings of a Markdown document, in document order. An ATX heading is
-/// a line whose first non-blank characters are 1-6 `#` followed by a space
-/// and the title; indented headings do not exist in Markdown, so leading
-/// whitespace disqualifies the line like the Typst outline's column-zero
-/// rule. The title is trimmed, `##   标题` and `## 标题` yield the same
-/// entry. Lines inside a fenced code block never count, whichever of
-/// ``` or ~~~ opened it and whichever closes it; a `#` comment inside a
-/// fence is code, not a heading. Setext headings (the underline style) are
-/// not extracted: the outline shows the six ATX levels only.
+/// Headings of a Markdown document, in document order, following CommonMark:
+///
+/// - ATX headings may be indented by 0-3 spaces; four spaces start an
+///   indented code block instead. The opening sequence is 1-6 `#` followed
+///   by a space, a tab, or the end of the line, and an optional closing
+///   sequence of `#`s preceded by a space/tab is removed from the title.
+/// - Fenced code blocks open with 0-3 spaces of indentation, a run of at
+///   least three backticks or tildes, and (for backtick fences) an info
+///   string containing no backtick. They close only on a line with 0-3
+///   spaces, the same marker, a run at least as long as the opener, and only
+///   spaces/tabs afterwards. A four-backtick block therefore keeps a
+///   three-backtick line as content. Lines inside a fence never count.
+/// - The title is trimmed, so `##   标题` and `## 标题` yield the same entry.
+///   Empty titles are not listed (the panel would show an invisible row);
+///   setext headings (the underline style) are not extracted.
+///
+/// Lines follow tw-text's EOL-aware model, so CRLF and lone-CR documents
+/// split exactly like LF ones.
 pub fn markdown_outline(text: &str) -> Vec<OutlineEntry> {
     let mut entries = Vec::new();
     // The fence currently open: its marker character and the length of its
@@ -28,47 +37,71 @@ pub fn markdown_outline(text: &str) -> Vec<OutlineEntry> {
     // closing fence rule), so ``` never closes a ~~~ fence and a longer
     // opening run needs an equally long closer.
     let mut fence: Option<(char, usize)> = None;
-    // Line starts come from tw-text, the single line-splitting authority,
-    // so heading offsets cannot drift from how the rest of the app splits
-    // lines.
-    for (line_start, line) in tw_text::line_starts(text).into_iter().zip(text.split('\n')) {
-        let trimmed = line.trim_end();
-        let bare = trimmed.trim_start();
+    for line in tw_text::lines(text) {
+        let content = line.content;
+        let indent = content.bytes().take_while(|&byte| byte == b' ').count();
         if let Some((marker, open_len)) = fence {
-            let run = bare.chars().take_while(|c| *c == marker).count();
-            if run >= open_len && bare[run..].trim().is_empty() {
-                fence = None;
+            if indent <= 3 {
+                let rest = &content[indent..];
+                let run = rest.chars().take_while(|c| *c == marker).count();
+                if run >= open_len
+                    && rest[run..]
+                        .bytes()
+                        .all(|byte| byte == b' ' || byte == b'\t')
+                {
+                    fence = None;
+                }
             }
             continue;
         }
-        // An opening fence is a run of at least three backticks or tildes;
-        // unlike a closer it may carry an info string after the run
-        // (```rust), so only the run itself is checked.
-        let open = bare
-            .chars()
-            .next()
-            .filter(|c| matches!(c, '`' | '~'))
-            .map(|c| (c, bare.chars().take_while(|c2| *c2 == c).count()))
-            .filter(|(_, run)| *run >= 3);
-        if let Some((marker, run)) = open {
-            fence = Some((marker, run));
+        if indent <= 3 {
+            let rest = &content[indent..];
+            let marker = rest.chars().next().filter(|c| matches!(c, '`' | '~'));
+            if let Some(marker) = marker {
+                let run = rest.chars().take_while(|c| *c == marker).count();
+                let info = &rest[run..];
+                // A backtick fence's info string may not contain a backtick;
+                // a tilde fence has no such restriction.
+                if run >= 3 && (marker == '~' || !info.contains('`')) {
+                    fence = Some((marker, run));
+                    continue;
+                }
+            }
+        }
+        if indent > 3 {
             continue;
         }
-        let level = trimmed.bytes().take_while(|b| *b == b'#').count();
-        if level == 0 || level > MAX_LEVEL || level >= trimmed.len() {
+        let rest = &content[indent..];
+        let level = rest.bytes().take_while(|&byte| byte == b'#').count();
+        if level == 0 || level > MAX_LEVEL || level >= rest.len() {
             continue;
         }
-        let Some(title) = trimmed[level..].strip_prefix([' ', '\t']) else {
+        // The opening sequence must be followed by a space/tab or end of
+        // line; `#标签` is plain text.
+        let after_open = &rest[level..];
+        if !after_open.is_empty() && !after_open.starts_with(' ') && !after_open.starts_with('\t') {
             continue;
-        };
-        let title = title.trim();
+        }
+        // Strip an optional closing sequence: trailing spaces/tabs, then a
+        // trailing run of `#` only when it is preceded by a space/tab.
+        let mut candidate = after_open.trim_end_matches([' ', '\t']);
+        let without_hashes = candidate.trim_end_matches('#');
+        if without_hashes.len() < candidate.len()
+            && without_hashes
+                .chars()
+                .last()
+                .is_some_and(|ch| ch == ' ' || ch == '\t')
+        {
+            candidate = without_hashes;
+        }
+        let title = candidate.trim();
         if title.is_empty() {
             continue;
         }
         entries.push(OutlineEntry {
             level,
             title: title.to_string(),
-            byte: line_start,
+            byte: line.start,
         });
     }
     entries
@@ -118,13 +151,78 @@ mod tests {
     fn the_hash_run_needs_a_space_before_the_title() {
         assert!(entries("#标签\n").is_empty(), "a bare run is plain text");
         assert!(entries("#\n").is_empty(), "a bare marker has no title");
-        assert!(
-            entries(" # 缩进的不算\n").is_empty(),
-            "headings sit at column zero"
-        );
+        assert!(entries("    # 四个空格是代码\n").is_empty());
         assert_eq!(
             entries("#\t制表符也算\n"),
             vec![heading(1, "制表符也算", 0)]
+        );
+        // CommonMark allows up to three spaces before an ATX marker.
+        let text = " # 一级\n  ## 二级\n   ### 三级\n";
+        assert_eq!(
+            entries(text),
+            vec![
+                heading(1, "一级", 0),
+                heading(2, "二级", at(text, "## 二级") - 2),
+                heading(3, "三级", at(text, "### 三级") - 3),
+            ]
+        );
+    }
+
+    #[test]
+    fn closing_hash_sequences_are_removed_from_titles() {
+        let text = "## 标题 ##\n# 一个#号 #\n### C# ###\n# 不是结尾####\n";
+        assert_eq!(
+            entries(text),
+            vec![
+                heading(2, "标题", 0),
+                heading(1, "一个#号", at(text, "# 一个#号 #")),
+                heading(3, "C#", at(text, "### C# ###")),
+                heading(1, "不是结尾####", at(text, "# 不是结尾####")),
+            ]
+        );
+    }
+
+    #[test]
+    fn fence_indentation_and_closing_rules_follow_commonmark() {
+        // Four spaces cannot open a fence, so the heading after it is real
+        // Markdown content, not code.
+        let text = "    ```\n# 真标题\n    ```\n";
+        assert_eq!(
+            entries(text),
+            vec![heading(1, "真标题", at(text, "# 真标题"))]
+        );
+        // Up to three spaces may indent the opener, while a closing fence
+        // needs only spaces/tabs after its run and at least the opening
+        // length.
+        let text = "   ````\n```\n# 仍是代码\n`````   \n# 结束\n";
+        assert_eq!(
+            entries(text),
+            vec![heading(1, "结束", at(text, "# 结束"))],
+            "a shorter run stays code and the longer run closes it"
+        );
+        // A backtick info string may not contain a backtick, so this line is
+        // not a fence opener.
+        let text = "``` foo`bar\n# 是标题\n";
+        assert_eq!(
+            entries(text),
+            vec![heading(1, "是标题", at(text, "# 是标题"))]
+        );
+    }
+
+    #[test]
+    fn crlf_and_cr_line_endings_work_like_lf() {
+        let crlf = "# 标题\r\n## 小节\r\n";
+        assert_eq!(
+            entries(crlf),
+            vec![
+                heading(1, "标题", 0),
+                heading(2, "小节", at(crlf, "## 小节")),
+            ]
+        );
+        let cr = "# 标题\r## 小节\r";
+        assert_eq!(
+            entries(cr),
+            vec![heading(1, "标题", 0), heading(2, "小节", at(cr, "## 小节")),]
         );
     }
 

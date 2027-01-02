@@ -17,9 +17,9 @@ pub(crate) struct Generation {
 impl Generation {
     /// Invalidates all previously captured values and returns the new one.
     ///
-    /// The counter wraps deliberately: overflowing `u64` takes 2^64 bumps,
-    /// and wrap-around keeps the arithmetic total (a captured value can
-    /// never alias a future generation).
+    /// The counter wraps deliberately after 2^64 bumps. Wrap-around can make
+    /// an astronomically old capture compare equal again, which is accepted:
+    /// no scheduled task outlives that many bumps of the same counter.
     pub(crate) fn bump(&mut self) -> u64 {
         self.current = self.current.wrapping_add(1);
         self.current

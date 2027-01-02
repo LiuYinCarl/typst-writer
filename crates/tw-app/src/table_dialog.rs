@@ -29,7 +29,7 @@ const DIALOG_WIDTH: f32 = 320.0;
 pub const TABLE_DIMENSION_MIN: usize = 1;
 /// Largest table dimension the dialog accepts; a bigger grid is a job for
 /// real tabular data, not a menu snippet.
-pub const TABLE_DIMENSION_MAX: usize = 20;
+pub const TABLE_DIMENSION_MAX: usize = tw_markup::insert::TABLE_DIMENSION_MAX;
 
 /// Parse the raw input as a dimension request. Digits only: anything empty,
 /// signed, spaced inside or non-numeric is rejected (the same rule as the
@@ -60,11 +60,16 @@ fn table_hint(rows_raw: &str, cols_raw: &str) -> (String, bool) {
             true,
         );
     };
-    let (rows, cols) = (clamped_dimension(rows), clamped_dimension(cols));
-    // A parsed value that no longer spells the same number was clamped
-    // (including a bare `0`, which clamps up to the minimum).
-    let clamped = rows.to_string() != rows_raw.trim() || cols.to_string() != cols_raw.trim();
-    (format!("回车插入 {rows} 行 x {cols} 列 表格"), clamped)
+    let clamped_rows = clamped_dimension(rows);
+    let clamped_cols = clamped_dimension(cols);
+    // Compare the parsed numbers with what they clamp to, not their spelling:
+    // leading zeros (`03`) parse to the same in-range value and are not a
+    // clamp, while a bare `0` or a value past the maximum is.
+    let clamped = clamped_rows as u64 != rows || clamped_cols as u64 != cols;
+    (
+        format!("回车插入 {clamped_rows} 行 x {clamped_cols} 列 表格"),
+        clamped,
+    )
 }
 
 /// What the dialog tells the outside world when dimensions are confirmed.
@@ -345,10 +350,21 @@ mod tests {
         assert!(hint.contains("3 行 x 4 列"), "{hint}");
         assert!(!invalid);
 
+        // Leading zeros spell the same in-range number; they are not a clamp.
+        let (hint, invalid) = table_hint("03", "004");
+        assert!(hint.contains("3 行 x 4 列"), "{hint}");
+        assert!(!invalid, "leading zeros must not raise the clamp warning");
+        let (hint, invalid) = table_hint("00020", "1");
+        assert!(hint.contains("20 行 x 1 列"), "{hint}");
+        assert!(!invalid, "the maximum with leading zeros is still in range");
+
         // Out of range: still inserts, but flags the clamp.
         let (hint, invalid) = table_hint("500", "2");
         assert!(hint.contains("20 行 x 2 列"), "{hint}");
         assert!(invalid);
+        let (hint, invalid) = table_hint("021", "1");
+        assert!(hint.contains("20 行 x 1 列"), "{hint}");
+        assert!(invalid, "a value above the maximum still warns");
         let (hint, invalid) = table_hint("0", "2");
         assert!(hint.contains("1 行 x 2 列"), "{hint}");
         assert!(invalid);

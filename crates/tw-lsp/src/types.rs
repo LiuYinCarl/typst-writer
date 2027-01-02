@@ -8,6 +8,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::error::LspError;
+
 /// One decoded semantic token with absolute document positions.
 ///
 /// The wire form is delta-encoded quintuples
@@ -25,7 +27,10 @@ pub struct SemanticToken {
     pub start_char: u32,
     /// Token length in UTF-16 code units.
     pub length: u32,
-    /// Index into the server legend's `tokenTypes` array.
+    /// Index into the server legend's `tokenTypes` array. A malicious or
+    /// drifted server can send an index outside that array; consumers mapping
+    /// it through a legend must bounds-check it (tw-app skips out-of-range
+    /// indexes while keeping delta cursors accurate).
     pub token_type: u32,
     /// Modifier bitmask: bit i is set when the token carries the modifier
     /// named at index i of the server legend's `tokenModifiers` array
@@ -44,11 +49,17 @@ const SEMANTIC_TOKEN_STRIDE: usize = 5;
 /// running (line, character) cursor: a positive `deltaLine` moves to a new
 /// line and resets the character to `deltaStartChar`; a zero `deltaLine` adds
 /// `deltaStartChar` to the current line's cursor (the "wrap back to an
-/// earlier column" case). The input is consumed 5 integers at a time; a
-/// trailing remainder shorter than a quintuple is ignored, and the cursor
-/// uses saturating arithmetic, so malformed server output degrades to fewer
-/// tokens instead of failing the request.
-pub fn decode_semantic_tokens(data: &[u32]) -> Vec<SemanticToken> {
+/// earlier column" case). The data length must be a multiple of five and the
+/// accumulated cursor must fit `u32`; either violation is reported as
+/// [`LspError::Protocol`] instead of silently dropping tokens or clamping
+/// positions.
+pub fn decode_semantic_tokens(data: &[u32]) -> Result<Vec<SemanticToken>, LspError> {
+    if !data.len().is_multiple_of(SEMANTIC_TOKEN_STRIDE) {
+        return Err(LspError::Protocol(format!(
+            "semantic token data length {} is not a multiple of {SEMANTIC_TOKEN_STRIDE}",
+            data.len()
+        )));
+    }
     let mut out = Vec::with_capacity(data.len() / SEMANTIC_TOKEN_STRIDE);
     let mut line: u32 = 0;
     let mut character: u32 = 0;
@@ -56,10 +67,18 @@ pub fn decode_semantic_tokens(data: &[u32]) -> Vec<SemanticToken> {
         let delta_line = chunk[0];
         let delta_start = chunk[1];
         if delta_line > 0 {
-            line = line.saturating_add(delta_line);
+            line = line.checked_add(delta_line).ok_or_else(|| {
+                LspError::Protocol(format!(
+                    "semantic token line delta {delta_line} overflows the accumulated line"
+                ))
+            })?;
             character = delta_start;
         } else {
-            character = character.saturating_add(delta_start);
+            character = character.checked_add(delta_start).ok_or_else(|| {
+                LspError::Protocol(format!(
+                    "semantic token character delta {delta_start} overflows the accumulated column"
+                ))
+            })?;
         }
         out.push(SemanticToken {
             line,
@@ -69,26 +88,55 @@ pub fn decode_semantic_tokens(data: &[u32]) -> Vec<SemanticToken> {
             token_modifiers: chunk[4],
         });
     }
-    out
+    Ok(out)
 }
 
 /// Parse a `textDocument/semanticTokens/full` result.
 ///
-/// `null` (capability declined or empty document), a delta-shaped result
+/// `null` (capability declined or empty document) and a delta-shaped result
 /// (`{"edits": ...}`, which cannot be reconstructed without the previous
-/// result), and unrecognized shapes all yield `None`; the caller falls back
-/// to the built-in tree-sitter highlighting. The supported shape is the
-/// standard `{"resultId": ..., "data": [...]}` object; `data` is decoded with
-/// [`decode_semantic_tokens`].
-pub fn semantic_tokens_from_result(result: &serde_json::Value) -> Option<Vec<SemanticToken>> {
-    let object = result.as_object()?;
-    let data = object.get("data")?.as_array()?;
+/// result) yield `Ok(None)`; the caller falls back to the built-in
+/// tree-sitter highlighting. The supported shape is the standard
+/// `{"resultId": ..., "data": [...]}` object; `data` must be an array of
+/// integers that fit `u32`, its length a multiple of five, and its delta
+/// cursor must not overflow (see [`decode_semantic_tokens`]). Any other
+/// non-null shape is [`LspError::Protocol`].
+pub fn semantic_tokens_from_result(
+    result: &serde_json::Value,
+) -> Result<Option<Vec<SemanticToken>>, LspError> {
+    if result.is_null() {
+        return Ok(None);
+    }
+    let Some(object) = result.as_object() else {
+        return Err(LspError::Protocol(format!(
+            "semantic token result is not an object or null: {result}"
+        )));
+    };
+    let Some(data) = object.get("data") else {
+        // Delta results are valid LSP but cannot be reconstructed here.
+        if object.contains_key("edits") {
+            return Ok(None);
+        }
+        return Err(LspError::Protocol(
+            "semantic token result has neither data nor edits".to_owned(),
+        ));
+    };
+    let data = data.as_array().ok_or_else(|| {
+        LspError::Protocol("semantic token result data is not an array".to_owned())
+    })?;
     let mut flat = Vec::with_capacity(data.len());
     for value in data {
-        let number = value.as_u64().and_then(|v| u32::try_from(v).ok())?;
+        let number = value
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| {
+                LspError::Protocol(format!(
+                    "semantic token data entry is not a u32 integer: {value}"
+                ))
+            })?;
         flat.push(number);
     }
-    Some(decode_semantic_tokens(&flat))
+    decode_semantic_tokens(&flat).map(Some)
 }
 
 /// Semantic token legend advertised by the server in its `initialize` result.
@@ -155,9 +203,17 @@ pub fn semantic_tokens_legend(
 /// Exported for the tinymist integration test, which builds document URIs
 /// with it; the app layer goes through tw-text conversions instead.
 pub fn file_uri_from_path(path: &str) -> String {
-    url::Url::from_file_path(path)
-        .map(|uri| uri.to_string())
-        .unwrap_or_else(|_| format!("file:///{path}"))
+    match url::Url::from_file_path(path) {
+        Ok(uri) => uri.to_string(),
+        Err(()) => {
+            // Relative or otherwise non-absolute paths cannot go through
+            // `from_file_path`. Build a file URI through the URL parser's
+            // path encoder instead of pasting unencoded bytes into the URI.
+            let mut uri = url::Url::parse("file:///").expect("static file URL base is valid");
+            uri.set_path(path);
+            uri.to_string()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -204,6 +260,7 @@ mod tests {
         assert_eq!(diagnostic.source, None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn file_uri_encodes_spaces_and_non_ascii() {
         assert_eq!(file_uri_from_path("/plain.typ"), "file:///plain.typ");
@@ -225,6 +282,32 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn file_uri_encodes_windows_absolute_paths() {
+        assert_eq!(file_uri_from_path(r"C:\plain.typ"), "file:///C:/plain.typ");
+        assert_eq!(
+            file_uri_from_path(r"C:\tmp\a b\文档.typ"),
+            "file:///C:/tmp/a%20b/%E6%96%87%E6%A1%A3.typ"
+        );
+        assert_eq!(
+            file_uri_from_path(r"C:\weird#name%.typ"),
+            "file:///C:/weird%23name%25.typ"
+        );
+    }
+
+    #[test]
+    fn file_uri_safely_encodes_relative_paths_instead_of_pasting_raw_bytes() {
+        assert_eq!(
+            file_uri_from_path("relative/my notes.typ"),
+            "file:///relative/my%20notes.typ"
+        );
+        assert_eq!(
+            file_uri_from_path("relative/a#b?.typ"),
+            "file:///relative/a%23b%3F.typ"
+        );
+    }
+
     #[test]
     fn decode_semantic_tokens_resolves_absolute_positions() {
         // A keyword at (0, 2), a string at (2, 4) after a two-line jump, and
@@ -237,7 +320,7 @@ mod tests {
             0, 6, 3, 0, 0, // comment  (10..13 on line 2)
         ];
         assert_eq!(
-            decode_semantic_tokens(&data),
+            decode_semantic_tokens(&data).unwrap(),
             vec![
                 SemanticToken {
                     line: 0,
@@ -275,7 +358,7 @@ mod tests {
             0, 6, 5, 6, 32, // defaultLibrary alone
             1, 0, 2, 12, 0, // no modifiers
         ];
-        let decoded = decode_semantic_tokens(&data);
+        let decoded = decode_semantic_tokens(&data).unwrap();
         assert_eq!(decoded[0].token_modifiers, 0b000011);
         assert_eq!(decoded[1].token_modifiers, 1 << 5);
         assert_eq!(decoded[2].token_modifiers, 0);
@@ -287,33 +370,43 @@ mod tests {
         // opaque pass-through, so even bits past tinymist's current legend
         // (a forward-compatible server) round-trip verbatim.
         let data = [0, 0, 1, 0, u32::MAX];
-        assert_eq!(decode_semantic_tokens(&data)[0].token_modifiers, u32::MAX);
+        assert_eq!(
+            decode_semantic_tokens(&data).unwrap()[0].token_modifiers,
+            u32::MAX
+        );
     }
 
     #[test]
     fn decode_semantic_tokens_empty_data_yields_empty() {
-        assert!(decode_semantic_tokens(&[]).is_empty());
+        assert!(decode_semantic_tokens(&[]).unwrap().is_empty());
     }
 
     #[test]
-    fn decode_semantic_tokens_ignores_trailing_remainder() {
+    fn decode_semantic_tokens_rejects_truncated_data() {
         // Four integers: one element short of a full quintuple.
-        let decoded = decode_semantic_tokens(&[0, 0, 3, 4]);
-        assert!(decoded.is_empty());
+        assert!(matches!(
+            decode_semantic_tokens(&[0, 0, 3, 4]),
+            Err(LspError::Protocol(_))
+        ));
         // One full token plus two trailing garbage integers.
-        let decoded = decode_semantic_tokens(&[0, 1, 2, 3, 0, 7, 7]);
-        assert_eq!(decoded.len(), 1);
-        assert_eq!(decoded[0].start_char, 1);
+        assert!(matches!(
+            decode_semantic_tokens(&[0, 1, 2, 3, 0, 7, 7]),
+            Err(LspError::Protocol(_))
+        ));
     }
 
     #[test]
-    fn decode_semantic_tokens_saturates_on_absurd_deltas() {
-        // A hostile server must not overflow the u32 cursor into a panic.
-        let decoded = decode_semantic_tokens(&[u32::MAX, u32::MAX, 1, 0, 0, 1, 0, 1, 0, 0]);
-        assert_eq!(decoded[0].line, u32::MAX);
-        assert_eq!(decoded[0].start_char, u32::MAX);
-        assert_eq!(decoded[1].line, u32::MAX);
-        assert_eq!(decoded[1].start_char, 0);
+    fn decode_semantic_tokens_rejects_overflowing_cursors() {
+        // A hostile server must not overflow the u32 cursor into a panic or a
+        // silently clamped position: overflow is a protocol error.
+        assert!(matches!(
+            decode_semantic_tokens(&[u32::MAX, u32::MAX, 1, 0, 0, 1, 0, 1, 0, 0]),
+            Err(LspError::Protocol(_))
+        ));
+        assert!(matches!(
+            decode_semantic_tokens(&[0, u32::MAX, 1, 0, 0, 0, 1, 1, 0, 0]),
+            Err(LspError::Protocol(_))
+        ));
     }
 
     #[test]
@@ -322,7 +415,9 @@ mod tests {
             "resultId": "1",
             "data": [0, 0, 1, 16, 0, 1, 0, 3, 2, 0]
         });
-        let tokens = semantic_tokens_from_result(&result).expect("data shape");
+        let tokens = semantic_tokens_from_result(&result)
+            .unwrap()
+            .expect("data shape");
         assert_eq!(tokens.len(), 2);
         assert_eq!(
             tokens[1],
@@ -337,31 +432,51 @@ mod tests {
     }
 
     #[test]
-    fn semantic_tokens_result_maps_unsupported_shapes_to_none() {
+    fn semantic_tokens_result_null_and_delta_shapes_are_none() {
         // null: capability declined or nothing to report.
-        assert_eq!(semantic_tokens_from_result(&serde_json::json!(null)), None);
+        assert_eq!(
+            semantic_tokens_from_result(&serde_json::json!(null)).unwrap(),
+            None
+        );
         // Delta response: unreconstructable without the previous result.
         assert_eq!(
-            semantic_tokens_from_result(&serde_json::json!({ "edits": [] })),
+            semantic_tokens_from_result(&serde_json::json!({ "edits": [] })).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn semantic_tokens_result_malformed_shapes_are_protocol_errors() {
         // data of the wrong type.
-        assert_eq!(
+        assert!(matches!(
             semantic_tokens_from_result(&serde_json::json!({ "data": "nope" })),
-            None
-        );
+            Err(LspError::Protocol(_))
+        ));
         // Non-numeric entries.
-        assert_eq!(
+        assert!(matches!(
             semantic_tokens_from_result(&serde_json::json!({ "data": [0, 0, -1, 0, 0] })),
-            None
-        );
-        // Garbage.
-        assert_eq!(semantic_tokens_from_result(&serde_json::json!(42)), None);
+            Err(LspError::Protocol(_))
+        ));
+        // data length must be a multiple of five.
+        assert!(matches!(
+            semantic_tokens_from_result(&serde_json::json!({ "data": [0, 0, 1, 0, 0, 7] })),
+            Err(LspError::Protocol(_))
+        ));
+        // Garbage and missing data/edits.
+        assert!(matches!(
+            semantic_tokens_from_result(&serde_json::json!(42)),
+            Err(LspError::Protocol(_))
+        ));
+        assert!(matches!(
+            semantic_tokens_from_result(&serde_json::json!({})),
+            Err(LspError::Protocol(_))
+        ));
     }
 
     #[test]
     fn semantic_tokens_result_empty_data_yields_empty_vec() {
         let tokens = semantic_tokens_from_result(&serde_json::json!({ "data": [] }))
+            .unwrap()
             .expect("empty data is a valid result");
         assert!(tokens.is_empty());
     }

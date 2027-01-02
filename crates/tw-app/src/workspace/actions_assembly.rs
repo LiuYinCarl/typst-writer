@@ -42,18 +42,20 @@ impl WorkspaceView {
                 if this.modal_open() {
                     return;
                 }
-                this.open_recent(action.path.clone(), window, cx);
+                // The menu path reads the file off the UI thread; the
+                // parameterized agent command keeps the blocking helper.
+                this.open_path_in_background(action.path.clone(), window, cx);
             }))
             .on_action(cx.listener(|this, _: &Close, window, cx| {
                 if this.modal_open() {
                     return;
                 }
                 // cmd-w closes the focused group's document; with the split
-                // closed that is simply the active tab. The empty
-                // placeholder owns no document, so it never closes one.
-                if this.focused_pane == PaneFocus::Secondary && this.secondary_active.is_none() {
-                    return;
-                }
+                // closed that is simply the active tab. Should the secondary
+                // group be focused with its empty placeholder, the focused
+                // document accessor falls back to the left group's tab, so
+                // cmd-w still closes a real document instead of doing
+                // nothing.
                 let id = this.focus_doc().id;
                 this.request_close_document(id, window, cx);
             }))

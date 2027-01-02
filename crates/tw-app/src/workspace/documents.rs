@@ -18,16 +18,23 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.document_generation = self.document_generation.wrapping_add(1);
+        self.invalidate_diagnostics_cache();
+        let id = self.documents[ix].id;
+        // A pending write of the old content/path must not land after this
+        // wholesale replacement.
+        self.supersede_writes(id);
         // Baseline for the external-change notice: what the file looked like
         // when this text was read in (untitled loads have no baseline).
         let disk_snapshot = path.as_deref().and_then(DiskSnapshot::stat);
+        // View switches follow the replacement path's remembered overrides
+        // (or the globals), exactly as opening a fresh tab does.
+        let (line_numbers, soft_wrap) = self.seed_view_switches(path.as_deref());
         {
             // Replacing in place mints a fresh untitled identity so the
             // document never shares a URI or label with another tab.
             self.untitled_count += 1;
             let ordinal = self.untitled_count;
             let doc = &mut self.documents[ix];
-            let kind = doc.kind;
             doc.reset_for_replacement(
                 &text,
                 path.clone(),
@@ -35,13 +42,21 @@ impl WorkspaceView {
                 path.is_none().then(|| untitled_uri(ordinal)),
                 disk_snapshot,
             );
+            // Read the kind after the reset: it was recomputed from the new
+            // path, and the editor's grammar must follow the new text, not
+            // the kind of the document it replaced.
+            let kind = doc.kind;
+            doc.line_numbers = line_numbers;
+            doc.soft_wrap = soft_wrap;
             doc.editor.update(cx, |ed, cx| {
                 ed.set_value(text.clone(), window, cx);
-                // The replacement may have brought a different kind along
-                // (reset_for_replacement recomputed it from the path); the
-                // editor follows.
                 ed.set_highlighter(kind.language(), cx);
+                ed.set_line_number(line_numbers, window, cx);
+                ed.set_soft_wrap(soft_wrap, window, cx);
             });
+        }
+        if let Some(path) = path.as_deref() {
+            self.cache_file_text(path, &text);
         }
         // The follow state belongs to the old document; the viewport returns
         // to the top and the next caret move re-establishes the follow. A
@@ -51,19 +66,21 @@ impl WorkspaceView {
         // Unconditional like the tab-switch path: the replacement must reach
         // the preview once even with live preview off.
         self.submit_entry(cx);
-        self.lsp_sync_document_uri(ix, &text, cx);
+        // The replacement bypasses the editor's change event, so the server
+        // is told explicitly (didChange on an open URI, version bumped;
+        // close/open on a URI change; closed for Markdown).
+        self.lsp_replace_document(ix, &text, cx);
         self.apply_doc_diagnostics(ix, &text, cx);
         self.focus_editor(window, cx);
         cx.notify();
     }
 
     /// Replace the focused document's buffer content wholesale, keeping its
-    /// tab identity, path and language-server entry. The `set_value` fires
-    /// the editor's Change event, which drives stats, the dirty mark (the
-    /// digest decides), the edit version and the language-server push; this
-    /// method adds what a wholesale replacement needs beyond that: cursor
-    /// history invalidation and an unconditional compile (the same
-    /// 「替换必达预览」contract as [`Self::load_document_at`]).
+    /// tab identity and path. `set_value` suppresses the editor's Change
+    /// event, so this method itself settles the stats, outline, dirty mark,
+    /// edit version, language-server didChange (with the version bumped and
+    /// old diagnostics cleared), cursor history and an unconditional compile
+    /// (the same 「替换必达预览」contract as [`Self::load_document_at`]).
     pub(crate) fn set_document_text(
         &mut self,
         ix: usize,
@@ -72,25 +89,30 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.document_generation = self.document_generation.wrapping_add(1);
+        self.invalidate_diagnostics_cache();
+        let id = self.documents[ix].id;
+        self.supersede_writes(id);
         let doc = &mut self.documents[ix];
         doc.editor.update(cx, |ed, cx| {
             ed.set_value(text.clone(), window, cx);
         });
-        // The editor's Change event is queued, so stats and the outline are
-        // refreshed here as well -- the event's own recomputation is
-        // idempotent and lands right after.
+        // `set_value` suppresses the editor's Change event, so nothing above
+        // will report this replacement: stats, outline, edit version, delta
+        // to the language server and diagnostics are all settled explicitly
+        // here (and in `lsp_replace_document`).
         let doc = &mut self.documents[ix];
         doc.stats = DocStats::of_str(&text);
         doc.outline_entries = outline_for(doc.kind, &text);
         doc.cursor_history = CursorHistory::default();
         doc.compile_status = CompileStatus::Compiling;
-        // `set_value` suppresses the editor's Change event, so the saved
-        // state is settled here too: the buffer differs from its file
-        // exactly when the digest differs from the saved one.
+        // The saved state is settled against the replacement text: the
+        // buffer differs from its file exactly when the digest differs from
+        // the saved one.
         doc.dirty = doc.saved_digest != Some(digest(&text));
         // The replacement must reach the preview once even with live
         // preview off (the Change-driven submit is gated by the switch).
         self.submit_entry(cx);
+        self.lsp_replace_document(ix, &text, cx);
         self.reset_preview_follow();
         self.focus_editor(window, cx);
         cx.notify();
@@ -121,6 +143,7 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) {
         self.document_generation = self.document_generation.wrapping_add(1);
+        self.invalidate_diagnostics_cache();
         let kind = DocumentKind::of(path.as_deref());
         let (seed_line_numbers, seed_soft_wrap) = self.seed_view_switches(path.as_deref());
         let editor =
@@ -150,6 +173,9 @@ impl WorkspaceView {
             disk_snapshot,
             &text,
         );
+        if let Some(path) = doc.file_path.as_deref() {
+            self.cache_file_text(path, &text);
+        }
         self.documents.push(doc);
         let ix = self.documents.len() - 1;
         self.active = ix;
@@ -175,8 +201,26 @@ impl WorkspaceView {
     /// path (`on_editor_changed`).
     pub(crate) fn activate_document(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ix = self.active;
+        self.enter_document(ix, DocumentEntry::Primary, window, cx);
+    }
+
+    /// The shared entry path for a document coming onto a surface: apply its
+    /// per-tab view switches, run the compile contract of the activation
+    /// kind, balance its language-server entry, repaint diagnostics, move
+    /// the owning cursor label and put keyboard focus in its editor. The
+    /// callers differ only in which pointer they set first and which compile
+    /// contract they need, which is what [`DocumentEntry`] encodes; keeping
+    /// the rest in one place is what stops the left group, the right group
+    /// and a pin refocus from drifting apart.
+    pub(crate) fn enter_document(
+        &mut self,
+        ix: usize,
+        entry: DocumentEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.invalidate_diagnostics_cache();
         let text = self.documents[ix].editor_text(cx);
-        self.documents[ix].compile_status = CompileStatus::Compiling;
         // Per-tab view switches ride with the tab: put this document's
         // gutter and wrap state back onto its editor. Both setters only
         // touch the display layer, so this never triggers a compile or a
@@ -189,21 +233,34 @@ impl WorkspaceView {
             editor.set_line_number(line_numbers, window, cx);
             editor.set_soft_wrap(soft_wrap, window, cx);
         });
-        // The compile entry is the active document unless a pin points
-        // elsewhere; submit_entry owns the engine root for either case.
-        self.submit_entry(cx);
+        // The left group always compiles the entry once on entering a tab
+        // (even with live preview off, and even when a pin makes the entry
+        // another file). The right group and a pin refocus only move the
+        // entry while no pin holds. submit_entry owns the engine root and
+        // the compile status of the entry's slot either way.
+        if entry == DocumentEntry::Primary || self.pinned_entry.is_none() {
+            self.documents[ix].compile_status = CompileStatus::Compiling;
+            self.submit_entry(cx);
+            // The follow state belongs to whatever was on screen before; the
+            // viewport returns to the top and the next caret move or compile
+            // re-establishes the follow.
+            self.reset_preview_follow();
+        }
         // Balanced per document: a switch never closes another tab's
         // server entry, so cross-file imports keep resolving.
         self.lsp_sync_document_uri(ix, &text, cx);
-        // The follow state belongs to whatever was on screen before; the
-        // viewport returns to the top and the next caret move or compile
-        // re-establishes the follow.
-        self.reset_preview_follow();
-        self.cursor_status.update(cx, |status, cx| {
-            let editor = self.documents[ix].editor.clone();
-            status.set_editor(editor, cx);
-        });
-        self.apply_editor_diagnostics(&text, cx);
+        // Squiggles follow the document's own slots.
+        self.apply_doc_diagnostics(ix, &text, cx);
+        match entry {
+            DocumentEntry::Primary => {
+                self.cursor_status.update(cx, |status, cx| {
+                    let editor = self.documents[ix].editor.clone();
+                    status.set_editor(editor, cx);
+                });
+            }
+            DocumentEntry::Secondary => self.sync_secondary_cursor(cx),
+            DocumentEntry::Refocus => {}
+        }
         self.focus_editor(window, cx);
         cx.notify();
     }
@@ -250,10 +307,18 @@ impl WorkspaceView {
         // A pinned tab can close while the pin survives: the entry then
         // compiles from disk and its output moves into workspace slots.
         let closed_pin = self.documents[ix].file_path.is_some()
-            && self.pinned_entry.as_deref() == self.documents[ix].file_path.as_deref();
+            && match (
+                self.pinned_entry.as_deref(),
+                self.documents[ix].file_path.as_deref(),
+            ) {
+                (Some(pinned), Some(path)) => paths_equal(pinned, path),
+                _ => false,
+            };
         let closed_secondary = self.secondary_active == Some(ix);
         self.lsp_close_document(ix);
         self.documents.remove(ix);
+        // The entry may now resolve to another document.
+        self.invalidate_diagnostics_cache();
         // The right group's pointer must survive the removal as a valid
         // index other than the left group's tab; otherwise it falls back to
         // the empty placeholder until another tab is chosen there.
@@ -301,6 +366,11 @@ impl WorkspaceView {
         if self.secondary_active == Some(self.active) {
             self.secondary_active = None;
         }
+        if self.secondary_active.is_none() {
+            // The right group shows its empty placeholder: the keyboard must
+            // not stay on a group with no document of its own.
+            self.focused_pane = PaneFocus::Primary;
+        }
         // The removal shifts the indices, so the right group may name
         // another document now; its footer's cursor label follows.
         self.sync_secondary_cursor(cx);
@@ -331,11 +401,11 @@ impl WorkspaceView {
     pub(crate) fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let path = absolute_path(path);
         // An already-open document reuses its tab instead of duplicating.
-        if let Some(ix) = self
-            .documents
-            .iter()
-            .position(|doc| doc.file_path.as_deref() == Some(path.as_path()))
-        {
+        if let Some(ix) = self.documents.iter().position(|doc| {
+            doc.file_path
+                .as_deref()
+                .is_some_and(|open| paths_equal(open, &path))
+        }) {
             self.switch_to_tab(ix, window, cx);
             self.record_recent_file(&path, cx);
             return;
@@ -350,6 +420,60 @@ impl WorkspaceView {
         };
         self.open_document_tab(text, Some(path.clone()), window, cx);
         self.record_recent_file(&path, cx);
+    }
+
+    /// [`Self::open_path`] for the file dialog's pending open: the read runs
+    /// off the UI thread, and the result is applied to a fresh tab only if
+    /// the same path was not opened meanwhile. The dedupe decision is made
+    /// before the read (switching to an already-open tab immediately) and
+    /// again when the text lands, so a slow read cannot create a duplicate
+    /// tab for a file that was opened while it was in flight.
+    pub(crate) fn open_path_in_background(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = absolute_path(path);
+        if let Some(ix) = self.documents.iter().position(|doc| {
+            doc.file_path
+                .as_deref()
+                .is_some_and(|open| paths_equal(open, &path))
+        }) {
+            self.switch_to_tab(ix, window, cx);
+            self.record_recent_file(&path, cx);
+            return;
+        }
+        let read_path = path.clone();
+        let task = cx.background_spawn(async move {
+            std::fs::read_to_string(&read_path).map(|text| (read_path, text))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            this.update_in(cx, |this, window, cx| match result {
+                Ok((loaded, text)) => {
+                    if let Some(ix) = this.documents.iter().position(|doc| {
+                        doc.file_path
+                            .as_deref()
+                            .is_some_and(|open| paths_equal(open, &loaded))
+                    }) {
+                        this.switch_to_tab(ix, window, cx);
+                    } else {
+                        this.open_document_tab(text, Some(loaded.clone()), window, cx);
+                    }
+                    this.record_recent_file(&loaded, cx);
+                }
+                Err(error) => {
+                    this.show_command_notice(
+                        format!("无法读取 {}: {error}", path.display()),
+                        NoticeKind::Error,
+                        cx,
+                    );
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// [`Self::open_path`] for the「打开最近」submenu: the parameterized

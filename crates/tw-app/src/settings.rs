@@ -397,13 +397,39 @@ pub fn backup_path(path: &Path) -> PathBuf {
 }
 
 /// Load settings from `path`. A missing file yields the defaults. A damaged
-/// file -- not JSON, or holding a field of the wrong type -- keeps every
-/// setting that still reads and falls back to the default for the rest,
-/// and the original is copied to [`backup_path`] first, so that the next
-/// save does not erase what was lost.
+/// file -- not JSON, holding a field of the wrong type, or not valid UTF-8 --
+/// keeps every setting that still reads and falls back to the default for the
+/// rest, and the original bytes are copied to [`backup_path`] first, so that
+/// the next save does not erase what was lost. Other read failures (for
+/// example permissions) are reported as warnings and are never mistaken for
+/// a missing file or overwritten silently; without readable bytes there is
+/// nothing to back up.
 pub fn load(path: &Path) -> Settings {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return Settings::default();
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Settings::default();
+        }
+        Err(error) => {
+            log::warn!(
+                "tw-app: cannot read settings at {} ({error}); using defaults without touching the file",
+                path.display()
+            );
+            return Settings::default();
+        }
+    };
+    let text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) => {
+            let bytes = error.into_bytes();
+            log::warn!(
+                "tw-app: settings at {} are not valid UTF-8; the original is kept at {}",
+                path.display(),
+                backup_path(path).display()
+            );
+            backup_bytes(path, &bytes);
+            return Settings::default();
+        }
     };
     let (settings, damaged) = parse(&text);
     if !damaged.is_empty() {
@@ -413,10 +439,21 @@ pub fn load(path: &Path) -> Settings {
             damaged.join(", "),
             backup_path(path).display()
         );
-        // Best effort: failing to copy must not keep the app from starting.
-        let _ = std::fs::copy(path, backup_path(path));
+        backup_bytes(path, text.as_bytes());
     }
     settings
+}
+
+/// Best effort: failing to write the backup must not keep the app from
+/// starting, but the warning still records that the rescue copy is missing.
+fn backup_bytes(path: &Path, bytes: &[u8]) {
+    let backup = backup_path(path);
+    if let Err(error) = std::fs::write(&backup, bytes) {
+        log::warn!(
+            "tw-app: cannot write settings backup at {} ({error})",
+            backup.display()
+        );
+    }
 }
 
 /// Save settings atomically: the shared foundation helper writes a unique
@@ -531,6 +568,39 @@ mod tests {
             std::fs::read_to_string(backup_path(&path)).unwrap(),
             "{ not json"
         );
+    }
+
+    #[test]
+    fn invalid_utf8_is_backed_up_byte_for_byte() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let original = [0xff, 0xfe, b'{', b'"', b'z', b'o', b'o', b'm'];
+        std::fs::write(&path, original).unwrap();
+
+        assert_eq!(load(&path), Settings::default());
+        assert_eq!(
+            std::fs::read(backup_path(&path)).unwrap(),
+            original,
+            "the exact damaged bytes survive the next save"
+        );
+        // Saving afterwards must not destroy the rescued original.
+        save(&path, &Settings::default()).unwrap();
+        assert_eq!(std::fs::read(backup_path(&path)).unwrap(), original);
+    }
+
+    #[test]
+    fn a_read_error_other_than_missing_is_not_backed_up() {
+        let dir = tempdir().unwrap();
+        // A directory cannot be read as a file, and the error is not
+        // NotFound. Without readable bytes there is nothing to rescue.
+        let path = dir.path().join("settings.json");
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(load(&path), Settings::default());
+        assert!(
+            !backup_path(&path).exists(),
+            "a failed read must not look like a damaged file"
+        );
+        assert!(path.is_dir(), "load must not remove or rewrite the path");
     }
 
     #[test]
@@ -733,14 +803,14 @@ mod tests {
 
     #[test]
     fn push_recent_file_dedupes_and_moves_to_front() {
+        let dir = tempdir().unwrap();
+        let a = dir.path().join("a.typ");
+        let b = dir.path().join("b.typ");
         let mut s = Settings::default();
-        s.push_recent_file(Path::new("/tmp/a.typ"));
-        s.push_recent_file(Path::new("/tmp/b.typ"));
-        s.push_recent_file(Path::new("/tmp/a.typ"));
-        assert_eq!(
-            s.recent_files,
-            vec![PathBuf::from("/tmp/a.typ"), PathBuf::from("/tmp/b.typ"),]
-        );
+        s.push_recent_file(&a);
+        s.push_recent_file(&b);
+        s.push_recent_file(&a);
+        assert_eq!(s.recent_files, vec![a.clone(), b.clone()]);
         // A relative path is stored absolute, so the same file dedupes.
         let cwd = std::env::current_dir().unwrap();
         let relative = cwd.join("relative.typ");
@@ -752,15 +822,16 @@ mod tests {
 
     #[test]
     fn push_recent_file_caps_the_list() {
+        let dir = tempdir().unwrap();
         let mut s = Settings::default();
         for i in 0..(MAX_RECENT_FILES + 5) {
-            s.push_recent_file(Path::new(&format!("/tmp/doc-{i}.typ")));
+            s.push_recent_file(&dir.path().join(format!("doc-{i}.typ")));
         }
         assert_eq!(s.recent_files.len(), MAX_RECENT_FILES);
         // The newest entry survives; the oldest ones fell off the end.
         assert_eq!(
             s.recent_files[0],
-            PathBuf::from(format!("/tmp/doc-{}.typ", MAX_RECENT_FILES + 4))
+            dir.path().join(format!("doc-{}.typ", MAX_RECENT_FILES + 4))
         );
     }
 
@@ -884,47 +955,49 @@ mod tests {
 
     #[test]
     fn push_view_override_moves_updates_to_the_front() {
+        let dir = tempdir().unwrap();
+        let a = dir.path().join("a.typ");
+        let b = dir.path().join("b.typ");
         let mut s = Settings::default();
-        s.push_view_override(Path::new("/tmp/a.typ"), false, true);
-        s.push_view_override(Path::new("/tmp/b.typ"), true, false);
+        s.push_view_override(&a, false, true);
+        s.push_view_override(&b, true, false);
         assert_eq!(
-            s.view_override(Path::new("/tmp/a.typ")),
+            s.view_override(&a),
             Some((false, true)),
             "both entries stay addressable"
         );
         // Re-recording a path refreshes its values and moves it to the front.
-        s.push_view_override(Path::new("/tmp/a.typ"), true, true);
+        s.push_view_override(&a, true, true);
         assert_eq!(s.document_view_overrides.len(), 2);
-        assert_eq!(
-            s.document_view_overrides[0].path,
-            PathBuf::from("/tmp/a.typ")
-        );
+        assert_eq!(s.document_view_overrides[0].path, a);
         assert_eq!(
             s.document_view_overrides[0].line_numbers && s.document_view_overrides[0].soft_wrap,
             true
         );
         assert_eq!(
-            s.document_view_overrides[1].path,
-            PathBuf::from("/tmp/b.typ"),
+            s.document_view_overrides[1].path, b,
             "the touched entry is newer than the rest"
         );
     }
 
     #[test]
     fn push_view_override_caps_the_list() {
+        let dir = tempdir().unwrap();
         let mut s = Settings::default();
         for i in 0..(MAX_VIEW_OVERRIDES + 5) {
             s.push_view_override(
-                Path::new(&format!("/tmp/doc-{i}.typ")),
+                &dir.path().join(format!("doc-{i}.typ")),
                 i % 2 == 0,
                 i % 3 == 0,
             );
         }
         assert_eq!(s.document_view_overrides.len(), MAX_VIEW_OVERRIDES);
         // The newest entry survives at the front; the oldest fell off the end.
-        let newest = PathBuf::from(format!("/tmp/doc-{}.typ", MAX_VIEW_OVERRIDES + 4));
+        let newest = dir
+            .path()
+            .join(format!("doc-{}.typ", MAX_VIEW_OVERRIDES + 4));
         assert_eq!(s.document_view_overrides[0].path, newest);
-        let oldest = Path::new("/tmp/doc-0.typ");
+        let oldest = dir.path().join("doc-0.typ");
         assert!(
             !s.document_view_overrides
                 .iter()
@@ -969,32 +1042,34 @@ mod tests {
     fn corrupt_override_entries_are_skipped_on_load() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("settings.json");
+        let broken = dir.path().join("broken.typ");
+        let extra = dir.path().join("extra.typ");
+        let kept = dir.path().join("kept.typ");
         // One entry misses the switch fields, one holds wrong-typed values,
         // one carries an unknown field, and one is well-formed. Only the
         // well-formed and unknown-field entries survive, and the rest of the
         // settings file is still honored.
-        std::fs::write(
-            &path,
-            r#"{
+        let raw = format!(
+            r#"{{
                 "zoom": 1.5,
                 "document_view_overrides": [
-                    {"path": "/tmp/broken.typ"},
-                    {"path": 123, "line_numbers": true, "soft_wrap": true},
-                    {"path": "/tmp/extra.typ", "line_numbers": true, "soft_wrap": false, "note": "忽略"},
-                    {"path": "/tmp/kept.typ", "line_numbers": false, "soft_wrap": false}
+                    {{"path": {}}},
+                    {{"path": 123, "line_numbers": true, "soft_wrap": true}},
+                    {{"path": {}, "line_numbers": true, "soft_wrap": false, "note": "忽略"}},
+                    {{"path": {}, "line_numbers": false, "soft_wrap": false}}
                 ]
-            }"#,
-        )
-        .unwrap();
+            }}"#,
+            serde_json::to_string(&broken).unwrap(),
+            serde_json::to_string(&extra).unwrap(),
+            serde_json::to_string(&kept).unwrap(),
+        );
+        std::fs::write(&path, raw).unwrap();
         let loaded = load(&path);
         assert_eq!(loaded.zoom, 1.5, "the rest of the file is still honored");
         assert_eq!(loaded.document_view_overrides.len(), 2);
+        assert_eq!(loaded.view_override(&kept), Some((false, false)));
         assert_eq!(
-            loaded.view_override(Path::new("/tmp/kept.typ")),
-            Some((false, false))
-        );
-        assert_eq!(
-            loaded.view_override(Path::new("/tmp/extra.typ")),
+            loaded.view_override(&extra),
             Some((true, false)),
             "unknown fields inside an entry are ignored"
         );

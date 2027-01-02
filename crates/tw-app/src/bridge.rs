@@ -192,9 +192,16 @@ mod tests {
 
     #[test]
     fn app_data_dir_under_home() {
-        let dir = app_data_dir().expect("HOME should be set in tests");
-        let home = std::env::var("HOME").unwrap();
-        assert!(dir.starts_with(home));
+        let dir = app_data_dir().expect("the platform data directory resolves");
+        #[cfg(target_os = "windows")]
+        let base = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .expect("APPDATA is set on Windows");
+        #[cfg(not(target_os = "windows"))]
+        let base = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .expect("HOME should be set in tests");
+        assert!(dir.starts_with(&base));
         assert!(dir.ends_with("typst-writer"));
     }
 

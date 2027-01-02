@@ -221,6 +221,41 @@ fn save_as_starts_in_the_opened_folder_and_completes_the_name(cx: &mut TestAppCo
     assert!(!vcx.update(|_, cx| view.read_with(cx, |view, _| view.is_dirty())));
 }
 
+/// Saving an untitled document for the first time gives it a real path.
+/// That must not silently turn it into a pinned preview entry: with no pin
+/// the preview keeps following whichever tab is active.
+#[gpui::test]
+fn saving_an_untitled_document_does_not_pin_the_preview_entry(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("first.typ");
+
+    let (view, vcx) = setup(cx);
+    vcx.simulate_resize(size(px(1200.), px(800.)));
+    let _ = draw(vcx);
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.pinned_entry_for_testing())),
+        None,
+        "nothing is pinned before the save"
+    );
+
+    vcx.dispatch_action(tw_app::SaveAs);
+    vcx.simulate_new_path_selection(|_| Some(target.clone()));
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+
+    assert!(target.is_file(), "the chosen file was written");
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.active_path_for_testing())),
+        Some(target.clone()),
+        "the tab took the new path"
+    );
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, _| view.pinned_entry_for_testing())),
+        None,
+        "the first save of an untitled document must not claim the pin"
+    );
+}
+
 /// A document that is already on disk opens its Save As dialog in its own
 /// folder, and a name typed with an extension of its own is kept as typed.
 #[gpui::test]

@@ -378,4 +378,73 @@ mod tests {
         // omega.inv renders as U+2127 (Letterlike) but its base name wins.
         assert_eq!(categorize("omega", '℧'), Category::Greek);
     }
+
+    #[test]
+    fn every_table_member_maps_to_its_table_category() {
+        for name in GREEK_BASES {
+            assert_eq!(categorize(name, '\u{10FFFF}'), Category::Greek, "{name}");
+            assert_eq!(
+                categorize(&name.to_ascii_uppercase(), '\u{10FFFF}'),
+                Category::Greek,
+                "{name} (uppercase)"
+            );
+        }
+        let tables: [(&[&str], Category); 10] = [
+            (CURRENCY_BASES, Category::Currency),
+            (MUSIC_BASES, Category::Music),
+            (SET_BASES, Category::SetTheory),
+            (LOGIC_BASES, Category::Logic),
+            (RELATION_BASES, Category::Relation),
+            (ARROW_BASES, Category::Arrow),
+            (OPERATOR_BASES, Category::MathOperator),
+            (GEOMETRY_BASES, Category::Geometry),
+            (LATIN_LETTER_BASES, Category::LatinLetter),
+            (PUNCTUATION_BASES, Category::Punctuation),
+        ];
+        for (table, category) in tables {
+            for &name in table {
+                assert_eq!(
+                    categorize(name, '\u{10FFFF}'),
+                    category,
+                    "{name} should be {category:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unicode_fallback_endpoints() {
+        // Greek and Coptic block.
+        for ch in ['\u{0370}', '\u{03FF}'] {
+            assert_eq!(categorize("mystery", ch), Category::Greek, "{ch:?}");
+        }
+        for ch in ['\u{036F}', '\u{0400}'] {
+            assert_eq!(categorize("mystery", ch), Category::Other, "{ch:?}");
+        }
+        // Arrows, Supplemental Arrows-A and Supplemental Arrows-B.
+        for ch in [
+            '\u{2190}', '\u{21FF}', '\u{27F0}', '\u{27FF}', '\u{2900}', '\u{297F}',
+        ] {
+            assert_eq!(categorize("mystery", ch), Category::Arrow, "{ch:?}");
+        }
+        for ch in [
+            '\u{218F}', '\u{2200}', '\u{27EF}', '\u{2800}', '\u{28FF}', '\u{2980}',
+        ] {
+            assert_eq!(categorize("mystery", ch), Category::Other, "{ch:?}");
+        }
+        // Mathematical Alphanumeric Symbols and Letterlike Symbols only fall
+        // back for alphabetic characters.
+        for ch in ['\u{1D400}', '\u{1D7CB}', '\u{2102}'] {
+            assert_eq!(categorize("mystery", ch), Category::LatinLetter, "{ch:?}");
+        }
+        for ch in [
+            '\u{1D7CE}',
+            '\u{1D7FF}',
+            '\u{2100}',
+            '\u{214F}',
+            '\u{1D3FF}',
+        ] {
+            assert_eq!(categorize("mystery", ch), Category::Other, "{ch:?}");
+        }
+    }
 }

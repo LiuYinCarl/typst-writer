@@ -157,9 +157,15 @@ impl WorkspaceView {
         // Open the active document and wire the tinymist-backed providers
         // into the editor (completion, hover, go-to-definition, semantic
         // tokens when advertised).
-        let ix = self.active;
-        let text = self.editor_text(cx);
-        self.lsp_sync_document_uri(ix, &text, cx);
+        // Every open Typst document gets its `didOpen`: cross-file imports
+        // resolve only when all of them are known to the server, not just the
+        // active tab. Markdown documents close/clear instead.
+        let all: Vec<usize> = (0..self.documents.len()).collect();
+        for ix in all {
+            let text = self.documents[ix].editor_text(cx);
+            self.lsp_sync_document_uri(ix, &text, cx);
+        }
+        self.invalidate_diagnostics_cache();
         cx.notify();
 
         // The server may have died while this attempt was completing (the
@@ -205,6 +211,7 @@ impl WorkspaceView {
             doc.lsp_diagnostics.clear();
         }
         self.clear_lsp_providers(cx);
+        self.invalidate_diagnostics_cache();
         let ix = self.focus_doc_index();
         let text = self.documents[ix].editor_text(cx);
         self.apply_doc_diagnostics(ix, &text, cx);
@@ -221,9 +228,16 @@ impl WorkspaceView {
                 // routed to their own document, not blindly to the active
                 // one; only the active document repaints the editor
                 // squiggles.
-                let Some(ix) = self.documents.iter().position(|doc| doc.lsp_uri == uri) else {
+                let Some(ix) = self
+                    .documents
+                    .iter()
+                    .position(|doc| uris_equivalent(&doc.lsp_uri, &uri))
+                else {
                     return;
                 };
+                if self.documents[ix].kind == DocumentKind::Markdown {
+                    return;
+                }
                 // Ignore diagnostics left over from an older edit version.
                 // Tinymist reports batching latency, so results can arrive
                 // after the editor has moved on.
@@ -248,6 +262,7 @@ impl WorkspaceView {
                         file: None,
                     })
                     .collect();
+                self.invalidate_diagnostics_cache();
                 // Every group's editor paints its own document's results,
                 // so both visible tabs stay current.
                 if self.doc_on_screen(ix) && self.lsp_link.is_ready() {
@@ -302,15 +317,50 @@ impl WorkspaceView {
         }
     }
 
+    /// Clear the language-server providers of one document (when it leaves
+    /// Typst for Markdown).
+    pub(crate) fn clear_lsp_providers_for(&self, ix: usize, cx: &mut Context<Self>) {
+        let Some(doc) = self.documents.get(ix) else {
+            return;
+        };
+        doc.editor.update(cx, |ed, cx| {
+            let lsp = ed.lsp_mut();
+            lsp.completion_provider = None;
+            lsp.hover_provider = None;
+            lsp.definition_provider = None;
+            lsp.semantic_tokens_provider = None;
+            ed.refresh(cx);
+        });
+    }
+
     /// Make sure the language server has an open entry for document `ix`
     /// under its current URI, closing a stale entry first when the path
     /// changed. `didOpen`/`didClose` stay balanced per document: switching
     /// tabs never closes an entry, so cross-file imports keep resolving.
     pub(crate) fn lsp_sync_document_uri(&mut self, ix: usize, text: &str, cx: &mut Context<Self>) {
         // tinymist only serves Typst: a Markdown document keeps no language
-        // server entry at all, so nothing is opened, closed or updated for
-        // it.
+        // server entry at all. A leftover entry (the document was Typst and
+        // became Markdown through Save As or a tree rename) is closed here
+        // and its providers are cleared, so nothing of the old grammar stays
+        // attached.
         if self.documents[ix].kind == DocumentKind::Markdown {
+            let old_uri = self.documents[ix].lsp_uri.clone();
+            let was_open = self.documents[ix].lsp_open;
+            if was_open {
+                let client = self.lsp_link.connected().map(|lsp| lsp.client.clone());
+                if let Some(client) = client {
+                    client.did_close(&old_uri);
+                }
+                self.documents[ix].lsp_open = false;
+            }
+            let uri = match self.documents[ix].file_path.as_deref() {
+                Some(path) => document_uri(Some(path)),
+                None => self.documents[ix].lsp_uri.clone(),
+            };
+            self.documents[ix].lsp_uri = uri;
+            self.documents[ix].lsp_diagnostics.clear();
+            self.invalidate_diagnostics_cache();
+            self.clear_lsp_providers_for(ix, cx);
             return;
         }
         let uri = match self.documents[ix].file_path.as_deref() {
@@ -344,6 +394,57 @@ impl WorkspaceView {
         }
     }
 
+    /// Push a wholesale replacement of document `ix`'s text to the language
+    /// server. A document whose URI is already open gets a `didChange` with
+    /// the next version (the replace paths bypass the editor's own change
+    /// event); a changed URI closes the old entry and opens the new one; a
+    /// document that is now Markdown is closed and cleared. Old diagnostics
+    /// are dropped in every case because they describe text that is gone.
+    pub(crate) fn lsp_replace_document(&mut self, ix: usize, text: &str, cx: &mut Context<Self>) {
+        if self.documents[ix].kind == DocumentKind::Markdown {
+            self.lsp_close_document(ix);
+            self.clear_lsp_providers_for(ix, cx);
+            self.documents[ix].lsp_diagnostics.clear();
+            self.documents[ix].changed_version += 1;
+            self.lsp_sync_document_uri(ix, text, cx);
+            return;
+        }
+        // The new text is a new edit version even when no server is
+        // connected: pending diagnostics for older versions must not land.
+        self.documents[ix].changed_version += 1;
+        let version = self.documents[ix].changed_version as i32;
+        self.documents[ix].lsp_diagnostics.clear();
+        self.invalidate_diagnostics_cache();
+        let Some(client) = self.lsp_link.connected().map(|lsp| lsp.client.clone()) else {
+            self.lsp_sync_document_uri(ix, text, cx);
+            return;
+        };
+        let uri = match self.documents[ix].file_path.as_deref() {
+            Some(path) => document_uri(Some(path)),
+            None => self.documents[ix].lsp_uri.clone(),
+        };
+        let old_uri = self.documents[ix].lsp_uri.clone();
+        if self.documents[ix].lsp_open && old_uri != uri {
+            client.did_close(&old_uri);
+            self.documents[ix].lsp_open = false;
+        }
+        self.documents[ix].lsp_uri = uri.clone();
+        if self.documents[ix].lsp_open {
+            client.did_change(&uri, version, text);
+        } else {
+            client.did_open(&uri, text);
+            self.documents[ix].lsp_open = true;
+        }
+        if self.doc_on_screen(ix) {
+            let semantic_tokens = self
+                .lsp_link
+                .connected()
+                .and_then(|lsp| lsp.semantic_tokens.clone());
+            self.install_lsp_providers(ix, client, semantic_tokens, uri, cx);
+        }
+        self.apply_doc_diagnostics(ix, text, cx);
+    }
+
     /// Tell the language server a document tab is gone, keeping
     /// `didOpen`/`didClose` balanced.
     pub(crate) fn lsp_close_document(&mut self, ix: usize) {
@@ -357,11 +458,6 @@ impl WorkspaceView {
             lsp.client.did_close(&doc.lsp_uri);
         }
         self.documents[ix].lsp_open = false;
-    }
-
-    /// [`Self::apply_doc_diagnostics`] for the left group's document.
-    pub(crate) fn apply_editor_diagnostics(&mut self, text: &str, cx: &mut Context<Self>) {
-        let ix = self.active;
-        self.apply_doc_diagnostics(ix, text, cx);
+        self.invalidate_diagnostics_cache();
     }
 }

@@ -1,5 +1,5 @@
-//! Compilation output types: page bitmaps, diagnostics, and bidirectional
-//! jump helpers built on `typst-ide`.
+//! Compilation output types: page bitmaps, diagnostics, and main-source jump
+//! helpers built on `typst-ide`.
 
 use std::num::NonZeroUsize;
 use std::ops::Range;
@@ -16,9 +16,13 @@ use crate::world::TwWorld;
 /// A rendered page bitmap plus the page geometry in points.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PageImage {
-    /// RGBA8 pixel data (`width_px * height_px * 4` bytes). Note that
-    /// tiny-skia stores premultiplied alpha; pages are fully opaque so this
-    /// equals straight alpha in practice.
+    /// Straight (unpremultiplied) RGBA8 pixel data, row-major from the
+    /// top-left, `width_px * height_px * 4` bytes. tiny-skia renders into
+    /// premultiplied buffers and the engine converts each page before
+    /// publishing it, so preview consumers (GPUI bridges and similar) and
+    /// PNG encoders can use the bytes directly as straight RGBA. A fully
+    /// transparent pixel is `[0, 0, 0, 0]`; a half-transparent red fill is
+    /// `[255, 0, 0, 128]`.
     pub rgba: Vec<u8>,
     pub width_px: u32,
     pub height_px: u32,
@@ -43,15 +47,27 @@ pub enum Severity {
     Warning,
 }
 
-/// A compile diagnostic. `range` is a byte interval in the main source file
-/// when the diagnostic belongs to the main file; diagnostics from other files
-/// carry the originating `file` path instead.
+/// A compile diagnostic.
+///
+/// * `file` is `None` for the submitted entry source and for detached
+///   diagnostics. For a project file it is that file's disk path resolved
+///   against the root. For a package file it is a display path of the form
+///   `@namespace/name:version/<virtual path>`; it is not a path on disk.
+/// * `range` is a byte interval in the source named by `file` (the entry
+///   source when `file` is `None`). It is `None` for detached diagnostics or
+///   when the span cannot be resolved. Without `file` the range refers to
+///   the entry source.
+/// * `hints` carries typst's additional hint texts for this diagnostic, in
+///   order. A hint that is attached to a secondary source location still
+///   appears here as text; consumers that want to show the location must
+///   pair it with the diagnostic's own location.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diagnostic {
     pub severity: Severity,
     pub message: String,
     pub range: Option<Range<usize>>,
     pub file: Option<PathBuf>,
+    pub hints: Vec<String>,
 }
 
 /// One event from the engine's compile loop.
@@ -100,6 +116,11 @@ impl CompileOutput {
     /// file. `page` is the zero-based page index, coordinates are page pixels.
     /// Returns `None` when the click hits no source-backed content, the page
     /// is out of range, or the compilation had produced no document.
+    ///
+    /// Only jumps into the submitted entry source are resolved: a click on
+    /// content that belongs to an included file, a package file, a URL link
+    /// or an internal position yields `None`. Runs on the caller's thread
+    /// against the output's immutable snapshot.
     pub fn jump_from_click(&self, page: usize, x_px: f64, y_px: f64) -> Option<Range<usize>> {
         let document = self.document.as_ref()?;
         let page = NonZeroUsize::new(page.checked_add(1)?)?;
@@ -120,7 +141,10 @@ impl CompileOutput {
 
     /// Map a byte offset in the main source file to a page position. Returns
     /// `None` for offsets that produce no on-page content (e.g. pure markup
-    /// punctuation, out-of-bounds offsets, or a failed compilation).
+    /// punctuation, out-of-bounds offsets, or a failed compilation). The
+    /// offset is interpreted against the submitted entry text, never against
+    /// an included file. Runs on the caller's thread against the output's
+    /// immutable snapshot.
     pub fn jump_from_cursor(&self, byte: usize) -> Option<PagePoint> {
         let document = self.document.as_ref()?;
         let position =
@@ -170,6 +194,7 @@ pub(crate) fn convert_diagnostics(
                 message: diag.message.to_string(),
                 range,
                 file,
+                hints: diag.hints.iter().map(|hint| hint.v.to_string()).collect(),
             }
         })
         .collect()
@@ -234,6 +259,21 @@ mod tests {
         assert_eq!(diags[1].message, "detached notice");
         assert_eq!(diags[1].range, None);
         assert_eq!(diags[1].file, None);
+        assert!(diags.iter().all(|diag| diag.hints.is_empty()));
+    }
+
+    #[test]
+    fn diagnostic_hints_are_preserved_as_text() {
+        let output = output_for("");
+        let mut diag = SourceDiagnostic::error(Span::detached(), "unknown thing");
+        diag.hint("did you mean `known-thing`?");
+        diag.hint("check the spelling");
+        let converted = convert_diagnostics(&output.world, [diag]);
+        assert_eq!(converted.len(), 1);
+        assert_eq!(
+            converted[0].hints,
+            vec!["did you mean `known-thing`?", "check the spelling"]
+        );
     }
 
     #[test]

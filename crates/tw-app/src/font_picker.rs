@@ -26,22 +26,38 @@ use crate::controls::SMALL_TEXT;
 const PICKER_WIDTH: f32 = 480.0;
 /// Height fraction of the window the card may occupy before its list scrolls.
 const PICKER_MAX_HEIGHT: f32 = 0.8;
+/// Rows built for one frame. The system font list can hold hundreds of
+/// families; rendering every row each frame makes the picker's paint cost
+/// scale with the machine's font count. The window follows the keyboard
+/// selection, so arrow keys can still reach every entry.
+const MAX_RENDERED_ROWS: usize = 80;
 
 /// Filter `fonts` by a whitespace-separated query: every token must occur in
 /// the family name, case-insensitively. The filtered list keeps the input
 /// order, so the font book's alphabetical order survives.
 pub fn filter_fonts<'a>(fonts: &'a [String], query: &str) -> Vec<&'a str> {
+    matching_font_indices(fonts, query)
+        .into_iter()
+        .map(|index| fonts[index].as_str())
+        .collect()
+}
+
+/// Indices into `fonts` that match `query`, in input order. This is the one
+/// copy of the matching rule; [`filter_fonts`] maps it to borrows, while the
+/// picker caches the indices so a repaint does not filter again.
+fn matching_font_indices(fonts: &[String], query: &str) -> Vec<usize> {
     let tokens: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
     if tokens.is_empty() {
-        return fonts.iter().map(String::as_str).collect();
+        return (0..fonts.len()).collect();
     }
     fonts
         .iter()
-        .filter(|family| {
+        .enumerate()
+        .filter(|(_, family)| {
             let lowered = family.to_lowercase();
             tokens.iter().all(|token| lowered.contains(token))
         })
-        .map(String::as_str)
+        .map(|(index, _)| index)
         .collect()
 }
 
@@ -53,6 +69,28 @@ fn move_selection(current: usize, delta: isize, len: usize) -> usize {
     (current as isize + delta).clamp(0, len as isize - 1) as usize
 }
 
+/// The slice of rows painted for this frame: all of them while the list fits
+/// the budget, otherwise a window of the cap centered on `selected`. The
+/// window always contains `selected` and the last window ends at `total`.
+fn visible_row_window(total: usize, selected: usize) -> std::ops::Range<usize> {
+    if total <= MAX_RENDERED_ROWS {
+        return 0..total;
+    }
+    let half = MAX_RENDERED_ROWS / 2;
+    let start = selected
+        .saturating_sub(half)
+        .min(total.saturating_sub(MAX_RENDERED_ROWS));
+    start..start + MAX_RENDERED_ROWS
+}
+
+/// The selected row's index inside the window rendered for it. Keyboard
+/// scrolling targets this local index because the list only contains the
+/// window's rows.
+fn local_row_index(total: usize, selected: usize) -> usize {
+    let window = visible_row_window(total, selected);
+    selected.saturating_sub(window.start)
+}
+
 /// What the picker reports when a family is chosen.
 type ApplyCallback = dyn Fn(String, &mut Window, &mut App);
 /// What the picker reports when it should close without applying.
@@ -62,6 +100,11 @@ type CancelCallback = dyn Fn(&mut Window, &mut App);
 pub struct FontPickerOverlay {
     focus: gpui::FocusHandle,
     fonts: Vec<String>,
+    scroll_handle: gpui::ScrollHandle,
+    /// Indices into `fonts` matching `filtered_query`, cached until the
+    /// search text changes.
+    filtered: Vec<usize>,
+    filtered_query: String,
     selected: usize,
     mounted: bool,
     search_input: Entity<InputState>,
@@ -81,13 +124,18 @@ impl FontPickerOverlay {
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索字体名称…"));
         let subscription = cx.subscribe(&search_input, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
+                this.refilter(cx);
                 this.selected = 0;
+                this.scroll_handle.scroll_to_item(0);
                 cx.notify();
             }
         });
         Self {
             focus: cx.focus_handle(),
+            filtered: (0..fonts.len()).collect(),
+            filtered_query: String::new(),
             fonts,
+            scroll_handle: gpui::ScrollHandle::new(),
             selected: 0,
             mounted: false,
             search_input,
@@ -101,6 +149,18 @@ impl FontPickerOverlay {
     pub fn with_on_cancel(mut self, on_cancel: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.on_cancel = Some(Box::new(on_cancel));
         self
+    }
+
+    /// Recompute the cached filter from the search field, but only when its
+    /// trimmed text actually changed. The input subscription is the single
+    /// trigger; renders and key handling read the cached indices.
+    fn refilter(&mut self, cx: &mut Context<Self>) {
+        let query = self.search_input.read(cx).value().trim().to_string();
+        if self.filtered_query == query {
+            return;
+        }
+        self.filtered = matching_font_indices(&self.fonts, &query);
+        self.filtered_query = query;
     }
 
     /// Close without applying.
@@ -120,9 +180,7 @@ impl FontPickerOverlay {
         cx: &mut Context<Self>,
     ) {
         let key: &str = &event.keystroke.key;
-        let query = self.search_input.read(cx).value().trim().to_string();
-        let filtered = filter_fonts(&self.fonts, &query);
-        let len = filtered.len();
+        let len = self.filtered.len();
         if len == 0 && matches!(key, "down" | "up" | "enter") {
             cx.stop_propagation();
             window.prevent_default();
@@ -138,19 +196,27 @@ impl FontPickerOverlay {
                 cx.stop_propagation();
                 window.prevent_default();
                 self.selected = move_selection(self.selected, 1, len);
+                self.scroll_handle
+                    .scroll_to_item(local_row_index(len, self.selected));
                 cx.notify();
             }
             "up" => {
                 cx.stop_propagation();
                 window.prevent_default();
                 self.selected = move_selection(self.selected, -1, len);
+                self.scroll_handle
+                    .scroll_to_item(local_row_index(len, self.selected));
                 cx.notify();
             }
             "enter" => {
                 cx.stop_propagation();
                 window.prevent_default();
                 self.selected = self.selected.min(len - 1);
-                if let Some(family) = filtered.get(self.selected) {
+                if let Some(family) = self
+                    .filtered
+                    .get(self.selected)
+                    .and_then(|&index| self.fonts.get(index))
+                {
                     (self.on_apply)(family.to_string(), window, cx);
                 }
             }
@@ -219,16 +285,17 @@ impl Render for FontPickerOverlay {
                 .update(cx, |input, cx| input.focus(window, cx));
         }
 
-        let query = self.search_input.read(cx).value().trim().to_string();
-        let filtered = filter_fonts(&self.fonts, &query);
-        let len = filtered.len();
+        let len = self.filtered.len();
         self.selected = move_selection(self.selected, 0, len);
-        let rows: Vec<AnyElement> = filtered
+        let window = visible_row_window(len, self.selected);
+        let rows: Vec<AnyElement> = self.filtered[window.clone()]
             .iter()
             .enumerate()
-            .map(|(index, family)| self.render_row(index, family, cx))
+            .map(|(offset, &font_index)| {
+                self.render_row(window.start + offset, &self.fonts[font_index], cx)
+            })
             .collect();
-        let count_label = if query.is_empty() {
+        let count_label = if self.filtered_query.is_empty() {
             format!("共 {} 个字体", self.fonts.len())
         } else {
             format!("{} / {} 个字体", len, self.fonts.len())
@@ -310,6 +377,7 @@ impl Render for FontPickerOverlay {
                             .flex_1()
                             .min_h_0()
                             .overflow_y_scroll()
+                            .track_scroll(&self.scroll_handle)
                             .px(px(8.0))
                             .pb(px(8.0))
                             .gap(px(2.0))
@@ -382,5 +450,44 @@ mod tests {
         assert_eq!(move_selection(3, 0, 5), 3);
         assert_eq!(move_selection(3, 0, 0), 0);
         assert_eq!(move_selection(99, 0, 5), 4);
+    }
+
+    #[test]
+    fn cached_filter_indices_match_the_public_filter() {
+        let fonts = sample_fonts();
+        for query in ["", "   ", "sans", "SANS cjk", "noto", "no-such-font"] {
+            let expected: Vec<&str> = filter_fonts(&fonts, query);
+            let indices = matching_font_indices(&fonts, query);
+            let actual: Vec<&str> = indices.iter().map(|&index| fonts[index].as_str()).collect();
+            assert_eq!(actual, expected, "query {query:?}");
+            assert!(
+                indices.windows(2).all(|pair| pair[0] < pair[1]),
+                "indices keep the input order without duplicates"
+            );
+        }
+    }
+
+    #[test]
+    fn rendered_rows_are_bounded_and_always_include_the_selection() {
+        assert_eq!(visible_row_window(0, 0), 0..0);
+        assert_eq!(visible_row_window(5, 3), 0..5);
+        assert_eq!(
+            visible_row_window(MAX_RENDERED_ROWS, MAX_RENDERED_ROWS - 1),
+            0..MAX_RENDERED_ROWS
+        );
+
+        let total = MAX_RENDERED_ROWS * 3;
+        for selected in [0, 1, MAX_RENDERED_ROWS / 2, total / 2, total - 1] {
+            let window = visible_row_window(total, selected);
+            assert!(window.start <= selected && selected < window.end);
+            assert_eq!(window.end - window.start, MAX_RENDERED_ROWS);
+            assert!(window.end <= total);
+            let local = local_row_index(total, selected);
+            assert!(local < MAX_RENDERED_ROWS);
+            assert_eq!(window.start + local, selected);
+        }
+        // The window clamps at the end instead of running past the list.
+        let last = visible_row_window(total, total - 1);
+        assert_eq!(last, total - MAX_RENDERED_ROWS..total);
     }
 }

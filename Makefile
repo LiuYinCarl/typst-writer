@@ -2,7 +2,7 @@
 # smoke.sh），这里只做薄封装，避免两份逻辑漂移。约定详见 AGENTS.md。
 
 .PHONY: help build release run check fmt fmt-check clippy test coverage gate \
-        deps-dup deps-deny deps-update smoke clean bench perf-full
+        deps-dup deps-deny deps-update smoke clean bench perf-full agent-docs
 
 help: ## 列出全部指令
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | \
@@ -44,11 +44,12 @@ perf-full: ## 性能测试套件全量（含 1MB 大文档压力场景）
 agent-docs: ## 重新生成 docs/agent-commands.md（agent 命令快照的基准）
 	TW_AGENT_DOCS_WRITE=1 cargo test -p tw-app --test ui_render agent_docs
 
-gate: ## 完整门禁链（fmt-check + clippy + test + coverage，与 CI 一致）
+gate: ## 完整门禁链（fmt-check + clippy + test + coverage + deps-deny，需 cargo-deny）
 	cargo fmt --all -- --check
 	cargo clippy --workspace --all-targets -- -D warnings
 	cargo test --workspace
 	scripts/coverage.sh
+	$(MAKE) deps-deny
 
 deps-dup: ## 盘点依赖图中的多版本 crate（重复版本清单）
 	@echo "依赖图中的多版本 crate（版本数 排序）："

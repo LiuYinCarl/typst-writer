@@ -475,3 +475,57 @@ fn renaming_an_open_file_moves_its_tab_and_recent_entry(cx: &mut TestAppContext)
     );
     assert!(!recents.contains(&folder.join("notes.typ")));
 }
+
+/// Renaming an open Typst file to a Markdown extension is a path change
+/// that crosses document kinds: the grammar and the preview must follow the
+/// new name at once, exactly as a Save As to `.md` does.
+#[gpui::test]
+fn renaming_an_open_file_across_kinds_updates_language_and_preview(cx: &mut TestAppContext) {
+    let (_dir, folder) = folder_with(&["notes.typ"]);
+    std::fs::write(folder.join("notes.typ"), "= 标题\n").unwrap();
+    let (view, vcx) = open_folder(cx, &folder);
+    open_recent(vcx, folder.join("notes.typ"));
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_language_for_testing(cx))),
+        "typst"
+    );
+
+    // The rename box selects only the stem; select the whole name so the
+    // extension changes too.
+    choose_from_menu(vcx, "tree-item-notes.typ", 0);
+    vcx.simulate_keystrokes(&primary_shortcut("a"));
+    vcx.simulate_input("journal.md");
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    let _ = draw(vcx);
+
+    let renamed = folder.join("journal.md");
+    assert!(
+        renamed.is_file(),
+        "the file was renamed with the new extension"
+    );
+    assert!(!folder.join("journal.typ").exists());
+    assert_eq!(
+        active_path(&view, vcx),
+        Some(renamed.clone()),
+        "the open tab follows the rename"
+    );
+    assert_eq!(
+        vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_language_for_testing(cx))),
+        "markdown",
+        "the grammar follows the new extension"
+    );
+    assert!(
+        vcx.debug_bounds("markdown-preview").is_some(),
+        "the preview switches to the Markdown view"
+    );
+    assert!(
+        listed(&view, vcx)
+            .iter()
+            .any(|path| path.ends_with("journal.md")),
+        "the tree shows the renamed file"
+    );
+}

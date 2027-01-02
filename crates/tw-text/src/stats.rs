@@ -19,8 +19,9 @@ pub struct DocStats {
     /// character, everything else counts one word per UAX#29 word, with
     /// whitespace and punctuation not counted.
     pub words: usize,
-    /// Line count (LSP convention: a trailing newline starts a final empty
-    /// line, so the count is always at least 1).
+    /// Line count under the EOL-aware LSP model of [`crate::coords`]: `\n`,
+    /// `\r\n` and a lone `\r` all end a line, a trailing terminator starts a
+    /// final empty line, and the count is always at least 1.
     pub lines: usize,
 }
 
@@ -45,18 +46,28 @@ impl DocStats {
 /// - Every `char` of CJK text counts as one word on its own: unified
 ///   ideographs, hiragana, katakana and hangul. This also splits katakana
 ///   runs that UAX#29 keeps as a single segment.
-/// - Everything else counts as one word per UAX#29 word.
+/// - Everything else counts as one word per UAX#29 word, except that a
+///   UAX#29 segment mixing CJK characters with other letters is split:
+///   every CJK char is one word and each maximal run of non-CJK characters
+///   inside that segment is one more word.
 ///
-/// For example `"你好 world abc"` counts as 4 words and `"hello, world!"`
-/// as 2.
+/// For example `"你好 world abc"` counts as 4 words, `"hello, world!"` as 2,
+/// and `"한국어abc"` as 4 (three Hangul syllables plus one Latin word).
 pub fn count_words(text: &str) -> usize {
     text.unicode_words()
         .map(|word| {
-            if word.chars().all(is_cjk_single_char_word) {
-                word.chars().count()
-            } else {
-                1
+            let mut words = 0;
+            let mut inside_other_run = false;
+            for ch in word.chars() {
+                if is_cjk_single_char_word(ch) {
+                    words += 1;
+                    inside_other_run = false;
+                } else if !inside_other_run {
+                    words += 1;
+                    inside_other_run = true;
+                }
             }
+            words
         })
         .sum()
 }
@@ -124,5 +135,17 @@ mod tests {
         assert_eq!(count_words("한국어"), 3);
         // Mixed script: 中 文 と english.
         assert_eq!(count_words("中文とenglish"), 4);
+        // Hangul runs glued to Latin letters by UAX#29 still split per the
+        // documented rule: three Hangul syllables plus one Latin word.
+        assert_eq!(count_words("한국어abc"), 4);
+        assert_eq!(count_words("abc한국어def"), 5);
+        assert_eq!(count_words("中文abc中文"), 5);
+    }
+
+    #[test]
+    fn line_count_follows_all_line_terminators() {
+        assert_eq!(DocStats::of_str("a\r\nb\r\n").lines, 3);
+        assert_eq!(DocStats::of_str("a\rb").lines, 2);
+        assert_eq!(DocStats::of_str("a\r\nb\rc\n").lines, 4);
     }
 }

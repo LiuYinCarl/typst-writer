@@ -106,10 +106,15 @@ impl WorkspaceView {
     /// persist them through the throttled settings save. An untitled
     /// document has no path to remember under.
     fn record_view_override(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = self.active_doc().file_path.clone() else {
+        // The toggles apply to the focused group's document, which is the
+        // right group's while it holds the focus; recording the left tab's
+        // path there would write the focused tab's switches under the wrong
+        // file (or skip a stored focused document when the left one is
+        // untitled).
+        let doc = self.focus_doc();
+        let Some(path) = doc.file_path.clone() else {
             return;
         };
-        let doc = self.active_doc();
         self.settings
             .push_view_override(&path, doc.line_numbers, doc.soft_wrap);
         self.schedule_settings_save(cx);

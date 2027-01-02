@@ -1,8 +1,12 @@
 //! Integration test against a real tinymist process.
 //!
-//! Skipped unless a `tinymist` binary is on PATH; excluded from the default
-//! `cargo test` run via `#[ignore]` and run explicitly with
-//! `cargo test -p tw-lsp -- --ignored`.
+//! Excluded from the default `cargo test` run via `#[ignore]`; run explicitly
+//! with `cargo test -p tw-lsp -- --ignored`. The test needs the platform's
+//! tinymist binary (`tinymist` on Unix, `tinymist.exe` on Windows, as returned
+//! by [`bundled_server_binary_name`]) on PATH. When it is absent the test
+//! prints an explicit skip reason naming the missing binary instead of
+//! silently passing; the `#[ignore]` marker keeps normal runs from counting
+//! that skip as coverage.
 //!
 //! The opened document deliberately contains a compile error: tinymist only
 //! pushes `publishDiagnostics` when a document actually has diagnostics, and a
@@ -12,15 +16,18 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use tw_lsp::{ClientConfig, LspEvent, ServerCommand, file_uri_from_path, spawn};
+use tw_lsp::{
+    ClientConfig, LspEvent, ServerCommand, bundled_server_binary_name, file_uri_from_path, spawn,
+};
 
 /// Document with one guaranteed compile error (`unknown variable: boom`).
 const DOCUMENT: &str = "#set page(width: 10cm)\n= Heading\nHello #boom()\n";
 
 fn find_tinymist() -> Option<PathBuf> {
+    let binary = bundled_server_binary_name();
     let paths = std::env::var_os("PATH")?;
     std::env::split_paths(&paths)
-        .map(|dir| dir.join("tinymist"))
+        .map(|dir| dir.join(binary))
         .find(|candidate| candidate.is_file())
 }
 
@@ -62,7 +69,11 @@ fn real_server_handshake() {
     let Some(binary) = find_tinymist() else {
         #[allow(clippy::print_stderr)]
         {
-            eprintln!("skipping real_server_handshake: tinymist not found on PATH");
+            eprintln!(
+                "skipping real_server_handshake: {} not found on PATH (install tinymist or \
+                 run only the non-ignored tests)",
+                bundled_server_binary_name()
+            );
         }
         return;
     };

@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 tw-text.workspace = true
+typst-syntax = "=0.15.1"
 
 [lints]
 workspace = true

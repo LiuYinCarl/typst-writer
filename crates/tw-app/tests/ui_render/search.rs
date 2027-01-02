@@ -52,11 +52,11 @@ fn find_and_replace_commands_open_the_builtin_search(cx: &mut TestAppContext) {
     // The editor holds focus, so its context-scoped search binding wins over
     // the workspace-scoped find binding (deeper context takes precedence in
     // the keymap). Both land on the same built-in overlay.
-    vcx.simulate_keystrokes("cmd-f");
+    vcx.simulate_keystrokes(&primary_shortcut("f"));
     vcx.run_until_parked();
     assert!(
         vcx.update(|_, cx| view.read_with(cx, |view, _| view.editor_search_active(cx))),
-        "cmd-f with the editor focused opens the built-in search"
+        "the find shortcut with the editor focused opens the built-in search"
     );
     assert_eq!(single_line_inputs(vcx), 1, "find shows the query field");
     assert!(
@@ -101,14 +101,14 @@ fn find_and_replace_commands_open_the_builtin_search(cx: &mut TestAppContext) {
     );
     assert!(editor_focused(&view, vcx));
 
-    // The unscoped cmd-alt-f binding rides the Replace action to the same
+    // The unscoped primary-alt-f binding rides the Replace action to the same
     // handler.
-    vcx.simulate_keystrokes("cmd-alt-f");
+    vcx.simulate_keystrokes(&primary_shortcut("alt-f"));
     vcx.run_until_parked();
     let (_, _, _, _, open, replace_mode) = search_snapshot(&view, vcx);
     assert!(
         open && replace_mode,
-        "cmd-alt-f opens the overlay in replace mode"
+        "the replace shortcut opens the overlay in replace mode"
     );
     // Paint so the reopened overlay mounts; escape then closes it through
     // the panel's own handler.
@@ -213,7 +213,7 @@ fn replace_actions_edit_the_document_and_undo_in_one_step(cx: &mut TestAppContex
     assert_eq!(text, "baz bar baz\nbaz", "replace all rewrites every match");
 
     vcx.update(|window, cx| view.update(cx, |view, cx| view.focus_editor(window, cx)));
-    vcx.simulate_keystrokes("cmd-z");
+    vcx.simulate_keystrokes(&primary_shortcut("z"));
     vcx.run_until_parked();
     let text = vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)));
     assert_eq!(text, doc, "replace all undoes as one step");
@@ -225,7 +225,7 @@ fn replace_actions_edit_the_document_and_undo_in_one_step(cx: &mut TestAppContex
     let text = vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)));
     assert_eq!(text, "baz bar foo\nfoo", "replace next rewrites one match");
     vcx.update(|window, cx| view.update(cx, |view, cx| view.focus_editor(window, cx)));
-    vcx.simulate_keystrokes("cmd-z");
+    vcx.simulate_keystrokes(&primary_shortcut("z"));
     vcx.run_until_parked();
     let text = vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)));
     assert_eq!(text, doc, "replace next undoes as one step");
@@ -287,7 +287,7 @@ fn search_and_replace_handle_cjk_and_case_sensitive_queries(cx: &mut TestAppCont
 
     // One undo restores the pre-replacement text.
     vcx.update(|window, cx| view.update(cx, |view, cx| view.focus_editor(window, cx)));
-    vcx.simulate_keystrokes("cmd-z");
+    vcx.simulate_keystrokes(&primary_shortcut("z"));
     vcx.run_until_parked();
     let text = vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)));
     assert_eq!(text, doc, "a single replace undoes as one step");
@@ -304,7 +304,7 @@ fn search_and_replace_handle_cjk_and_case_sensitive_queries(cx: &mut TestAppCont
     let text = vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)));
     assert_eq!(text, "再见 世界 再见\nIs is IS");
     vcx.update(|window, cx| view.update(cx, |view, cx| view.focus_editor(window, cx)));
-    vcx.simulate_keystrokes("cmd-z");
+    vcx.simulate_keystrokes(&primary_shortcut("z"));
     vcx.run_until_parked();
     let text = vcx.update(|_, cx| view.read_with(cx, |view, cx| view.editor_text(cx)));
     assert_eq!(text, doc, "replace all undoes as one step");

@@ -12,9 +12,8 @@ use std::sync::Arc;
 
 use gpui::{
     AnyElement, App, Context, ElementId, Focusable, FontWeight, InteractiveElement as _,
-    IntoElement, KeyDownEvent, MouseButton, ParentElement as _, Render,
-    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, div, hsla,
-    prelude::FluentBuilder as _, px, relative,
+    IntoElement, KeyDownEvent, ParentElement as _, Render, StatefulInteractiveElement as _,
+    Styled as _, StyledImage as _, Window, div, hsla, prelude::FluentBuilder as _, px, relative,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::{ActiveTheme, Sizable as _, h_flex, v_flex};
@@ -226,13 +225,11 @@ impl TemplatePicker {
             .cursor_pointer()
             .when(selected, |row| row.bg(theme.secondary))
             .hover(|style| style.bg(theme.secondary_hover))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, window, cx| {
-                    this.selected = index;
-                    this.confirm(window, cx);
-                }),
-            )
+            .active(|style| style.bg(theme.secondary_active))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.selected = index;
+                this.confirm(window, cx);
+            }))
             .child(slot)
             .child(
                 v_flex()

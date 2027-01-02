@@ -12,14 +12,20 @@
 //! Shared conventions (each module documents its specifics):
 //!
 //! - A range is valid when `start <= end <= text.len()` and both ends sit on
-//!   char boundaries. Invalid ranges return the input unchanged instead of
-//!   panicking, so callers can forward raw editor state unfiltered.
+//!   char boundaries. An invalid range never panics: transforms return a safe
+//!   plan with the range clamped onto a character boundary, so callers can
+//!   forward raw editor state unfiltered.
 //! - Transforms are deterministic text-to-text functions over raw source,
-//!   best-effort at the places where full Typst parsing would be required.
+//!   using Typst's own syntax tree for the lexical rules that matter
+//!   (delimiter word boundaries, escapes, nesting and raw segments).
+//! - Line-oriented transforms follow the EOL-aware line model of
+//!   [`tw_text`]: `\n`, `\r\n` and `\r` are preserved as found.
 
 pub mod format;
 pub mod insert;
 pub mod markdown_outline;
 pub mod outline;
+mod plan;
+mod typst;
 
-pub use format::EditPlan;
+pub use plan::{EditPlan, escape_typst_string};

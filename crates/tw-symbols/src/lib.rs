@@ -26,6 +26,13 @@
 //! assert!(results.iter().all(|entry| entry.path.contains("arrow")));
 //! ```
 //!
+//! The intentional public surface is [`SymbolCatalog`] with its
+//! [`SymbolEntry`]/[`SymbolVariant`] rows and the [`name_form`]/[`unicode_form`]
+//! insert helpers, [`Category`] for the panel groups, and [`UsageStore`] with
+//! the [`SymbolError`]/[`LoadError`] types needed to report save and load
+//! failures. The catalog, category and usage modules themselves stay private;
+//! live codex data is exposed only through these types.
+//!
 //! [`codex`]: https://docs.rs/codex/0.3.0/codex/
 
 mod catalog;
@@ -34,4 +41,4 @@ mod usage;
 
 pub use catalog::{SymbolCatalog, SymbolEntry, SymbolVariant, name_form, unicode_form};
 pub use category::Category;
-pub use usage::{SymbolError, UsageStore};
+pub use usage::{LoadError, SymbolError, UsageStore};

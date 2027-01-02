@@ -1,7 +1,8 @@
 //! Persisted favorites and recently used symbol paths.
 
-use std::fs;
-use std::path::Path;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +23,46 @@ pub enum SymbolError {
     Serialization(#[from] serde_json::Error),
 }
 
+/// Why [`UsageStore::load_checked`] could not produce a store.
+///
+/// The compatibility [`UsageStore::load`] turns every variant into an empty
+/// store. The distinction matters to callers that want to report a damaged or
+/// future-version file instead of silently replacing it on the next save:
+/// a corrupt file is backed up to a free `.bak` sibling before being removed,
+/// and an unsupported version is left exactly where it is.
+#[derive(Debug, thiserror::Error)]
+pub enum LoadError {
+    /// No file exists at the path.
+    #[error("usage store file does not exist: {0}")]
+    Missing(PathBuf),
+    /// Reading the file failed.
+    #[error("failed to read usage store: {0}")]
+    Io(#[from] io::Error),
+    /// The file is not a valid usage-store JSON document. Its original bytes
+    /// were copied to `backup` when a free backup name could be created.
+    #[error("usage store is corrupt: {source}")]
+    Corrupt {
+        /// Path of the corrupt file that was loaded.
+        path: PathBuf,
+        /// Path of the `.bak` copy, when the backup succeeded.
+        backup: Option<PathBuf>,
+        /// JSON error that classified the file as corrupt.
+        #[source]
+        source: serde_json::Error,
+    },
+    /// The file parsed but declares a different format version. It is left
+    /// untouched so a newer application version can still read it.
+    #[error("usage store uses unsupported format version {found} (expected {expected}): {path}")]
+    UnsupportedVersion {
+        /// Path of the file.
+        path: PathBuf,
+        /// Version found in the file.
+        found: u32,
+        /// Version this build reads and writes.
+        expected: u32,
+    },
+}
+
 /// The serialized form of the store.
 #[derive(Serialize, Deserialize, Debug, Default, PartialEq, Eq)]
 struct UsageData {
@@ -32,9 +73,15 @@ struct UsageData {
 
 /// Favorites plus a bounded, deduplicated recent-use list of symbol paths.
 ///
-/// Paths are catalog paths (`alpha`, `arrow.r.long`, ...). Loading never
-/// panics: a missing, corrupt or future-version file simply yields an empty
-/// store.
+/// Paths are catalog paths (`alpha`, `arrow.r.long`, ...).
+///
+/// The compatibility [`UsageStore::load`] never panics: a missing, unreadable,
+/// corrupt or future-version file yields an empty store. A corrupt file is
+/// first copied to a free `.bak` sibling and then removed, so a subsequent
+/// save cannot silently overwrite the only copy of the damaged data. A
+/// future-version file is left in place (and backed up by [`UsageStore::save`]
+/// before it is replaced). Callers that need the distinction use
+/// [`UsageStore::load_checked`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UsageStore {
     favorites: Vec<String>,
@@ -44,20 +91,54 @@ pub struct UsageStore {
 impl UsageStore {
     /// Load the store from `path`, or an empty store if the file is missing,
     /// unreadable, corrupt or written by an incompatible format version.
+    ///
+    /// A corrupt file is backed up to a free `.bak` name before it is removed;
+    /// an unsupported version is left untouched. Use [`Self::load_checked`] to
+    /// learn which case happened and where a corrupt file was backed up.
     pub fn load(path: &Path) -> Self {
-        let Ok(text) = fs::read_to_string(path) else {
-            return Self::default();
+        Self::load_checked(path).unwrap_or_default()
+    }
+
+    /// Load the store, distinguishing a missing file, an I/O failure, corrupt
+    /// JSON and an unsupported format version.
+    ///
+    /// A corrupt source is copied to a free `<name>.bak` (then `.bak.2`, ...)
+    /// sibling, fsynced, and removed from its original path before
+    /// [`LoadError::Corrupt`] is returned. If no backup could be created the
+    /// original stays in place and `backup` is `None`. An unsupported version
+    /// is never modified.
+    pub fn load_checked(path: &Path) -> Result<Self, LoadError> {
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(LoadError::Missing(path.to_path_buf()));
+            }
+            Err(error) => return Err(LoadError::Io(error)),
         };
         match serde_json::from_str::<UsageData>(&text) {
-            Ok(data) if data.format_version == FORMAT_VERSION => {
-                let mut recent = deduped(data.recent);
-                recent.truncate(MAX_RECENT);
-                Self {
-                    favorites: deduped(data.favorites),
-                    recent,
-                }
+            Ok(data) if data.format_version == FORMAT_VERSION => Ok(Self::from_data(data)),
+            Ok(data) => Err(LoadError::UnsupportedVersion {
+                path: path.to_path_buf(),
+                found: data.format_version,
+                expected: FORMAT_VERSION,
+            }),
+            Err(source) => {
+                let backup = backup_file(path).ok();
+                Err(LoadError::Corrupt {
+                    path: path.to_path_buf(),
+                    backup,
+                    source,
+                })
             }
-            _ => Self::default(),
+        }
+    }
+
+    fn from_data(data: UsageData) -> Self {
+        let mut recent = deduped(data.recent);
+        recent.truncate(MAX_RECENT);
+        Self {
+            favorites: deduped(data.favorites),
+            recent,
         }
     }
 
@@ -102,7 +183,18 @@ impl UsageStore {
 
     /// Atomically persist the store: the shared foundation helper writes a
     /// unique temp sibling, fsyncs it and renames it over `path`.
+    ///
+    /// If an existing file at `path` is corrupt or declares an unsupported
+    /// version, it is first copied to a free `.bak` sibling; the save fails if
+    /// that backup cannot be created, so foreign data is never silently
+    /// overwritten.
     pub fn save(&self, path: &Path) -> Result<(), SymbolError> {
+        match inspect_existing(path)? {
+            Existing::Missing | Existing::Current => {}
+            Existing::Foreign => {
+                backup_file(path)?;
+            }
+        }
         let data = UsageData {
             format_version: FORMAT_VERSION,
             favorites: self.favorites.clone(),
@@ -112,6 +204,68 @@ impl UsageStore {
         tw_text::atomic_write(path, json.as_bytes())?;
         Ok(())
     }
+}
+
+/// What currently sits at the store path, as far as overwriting safety cares.
+enum Existing {
+    Missing,
+    /// A readable store in this build's format version: safe to replace.
+    Current,
+    /// Corrupt JSON or another format version: back it up before replacing.
+    Foreign,
+}
+
+fn inspect_existing(path: &Path) -> io::Result<Existing> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Existing::Missing),
+        Err(error) => return Err(error),
+    };
+    Ok(match serde_json::from_str::<UsageData>(&text) {
+        Ok(data) if data.format_version == FORMAT_VERSION => Existing::Current,
+        _ => Existing::Foreign,
+    })
+}
+
+/// Copy `path` to the first free `<name>.bak`, `<name>.bak.2`, ... sibling,
+/// fsync the copy, then remove the original. The copy is created with
+/// `create_new`, so an existing backup is never overwritten. The returned
+/// path names the synced copy even if removing the original failed.
+fn backup_file(path: &Path) -> io::Result<PathBuf> {
+    let bytes = fs::read(path)?;
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "usage.json".to_string());
+    for index in 0u64.. {
+        let backup_name = if index == 0 {
+            format!("{file_name}.bak")
+        } else {
+            format!("{file_name}.bak.{}", index + 1)
+        };
+        let backup = path.with_file_name(backup_name);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&backup)
+        {
+            Ok(mut file) => {
+                let result = file.write_all(&bytes).and_then(|()| file.sync_all());
+                drop(file);
+                if let Err(error) = result {
+                    let _ = fs::remove_file(&backup);
+                    return Err(error);
+                }
+                // The backup is durable before the original disappears. A
+                // failed remove leaves both copies, which is still safe.
+                let _ = fs::remove_file(path);
+                return Ok(backup);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!("the backup-name loop only returns")
 }
 
 /// Remove duplicates while preserving first-occurrence order.
@@ -215,6 +369,10 @@ mod tests {
     fn load_missing_file_is_empty() {
         let dir = tempfile::tempdir().expect("tempdir");
         assert_eq!(UsageStore::load(&store_path(&dir)), UsageStore::default());
+        assert!(matches!(
+            UsageStore::load_checked(&store_path(&dir)),
+            Err(LoadError::Missing(_))
+        ));
     }
 
     #[test]
@@ -223,6 +381,14 @@ mod tests {
         let path = store_path(&dir);
         fs::write(&path, "this is not json").expect("write garbage");
         assert_eq!(UsageStore::load(&path), UsageStore::default());
+        // The damaged source was copied aside and removed, so a later save
+        // cannot silently overwrite the only copy.
+        assert!(!path.exists());
+        let backup = dir.path().join("usage.json.bak");
+        assert_eq!(
+            fs::read_to_string(&backup).expect("backup"),
+            "this is not json"
+        );
     }
 
     #[test]
@@ -236,6 +402,86 @@ mod tests {
         };
         fs::write(&path, serde_json::to_string(&future).unwrap()).expect("write");
         assert_eq!(UsageStore::load(&path), UsageStore::default());
+        assert!(path.exists(), "a future-version file is left untouched");
+        assert!(matches!(
+            UsageStore::load_checked(&path),
+            Err(LoadError::UnsupportedVersion {
+                found,
+                expected,
+                ..
+            }) if found == FORMAT_VERSION + 1 && expected == FORMAT_VERSION
+        ));
+    }
+
+    #[test]
+    fn load_checked_reports_corrupt_with_a_backup_and_io_failures() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = store_path(&dir);
+        fs::write(&path, "not json").expect("write garbage");
+        let error = UsageStore::load_checked(&path).expect_err("corrupt JSON is rejected");
+        match error {
+            LoadError::Corrupt { backup, .. } => {
+                let backup = backup.expect("backup path");
+                assert_eq!(fs::read_to_string(backup).unwrap(), "not json");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        // Reading a directory fails as an I/O error rather than as corrupt
+        // JSON.
+        let directory = dir.path().join("store-dir");
+        fs::create_dir(&directory).unwrap();
+        assert!(matches!(
+            UsageStore::load_checked(&directory),
+            Err(LoadError::Io(_))
+        ));
+    }
+
+    #[test]
+    fn corrupt_backup_never_overwrites_an_earlier_backup() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = store_path(&dir);
+        fs::write(&path, "new garbage").expect("write garbage");
+        let first_backup = dir.path().join("usage.json.bak");
+        fs::write(&first_backup, "older backup").expect("write old backup");
+        let _ = UsageStore::load(&path);
+        assert_eq!(fs::read_to_string(&first_backup).unwrap(), "older backup");
+        let second_backup = dir.path().join("usage.json.bak.2");
+        assert_eq!(
+            fs::read_to_string(second_backup).expect("numbered backup"),
+            "new garbage"
+        );
+    }
+
+    #[test]
+    fn save_backs_up_a_corrupt_or_future_file_before_replacing_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = store_path(&dir);
+
+        fs::write(&path, "damaged").unwrap();
+        let mut store = UsageStore::default();
+        store.record_use("euro");
+        store.save(&path).expect("save over corrupt file");
+        assert_eq!(UsageStore::load(&path), store);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("usage.json.bak")).unwrap(),
+            "damaged"
+        );
+
+        let future = UsageData {
+            format_version: FORMAT_VERSION + 1,
+            favorites: vec!["alpha".to_string()],
+            recent: Vec::new(),
+        };
+        let future_text = serde_json::to_string(&future).unwrap();
+        fs::write(&path, &future_text).unwrap();
+        let mut next = UsageStore::default();
+        next.record_use("plus");
+        next.save(&path).expect("save over future version");
+        assert_eq!(UsageStore::load(&path), next);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("usage.json.bak.2")).unwrap(),
+            future_text
+        );
     }
 
     #[test]

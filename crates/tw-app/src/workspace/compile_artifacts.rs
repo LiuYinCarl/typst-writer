@@ -3,9 +3,13 @@
 //! A pinned entry whose tab is closed compiles from disk: no
 //! [`OpenDocument`] exists to carry its pages and jump data, so the
 //! workspace holds them in [`CompileArtifacts`]. Its five values are what
-//! one finished compile produces and what a pin change clears as a whole
-//! -- whenever the pin starts, ends or regains a tab -- so they live in one
-//! type instead of five fields every call site had to keep in step.
+//! one finished compile produces, and they are cleared as a whole when the
+//! pin starts or changes ([`WorkspaceView::pin_preview_entry`]), when the
+//! pin ends ([`WorkspaceView::unpin_preview_entry`]), and when the pinned
+//! tab closes and the entry moves into this slot
+//! ([`WorkspaceView::close_document_at`]). While the pinned file has its
+//! own tab again, [`WorkspaceView::entry_artifacts`] reads that tab's slots
+//! and this detached slot is simply ignored until the next clear.
 //!
 //! [`Artifacts`] is the borrowed shape an open document and the detached
 //! pin both lend to the entry accessors, so the choice of which slot the

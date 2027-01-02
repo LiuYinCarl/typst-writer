@@ -6992,6 +6992,7 @@ name = "tw-markup"
 version = "0.1.0"
 dependencies = [
  "tw-text",
+ "typst-syntax",
 ]
 
 [[package]]
@@ -7026,7 +7027,6 @@ dependencies = [
  "jiff 0.2.46",
  "pretty_assertions",
  "tempfile",
- "thiserror 2.0.21",
  "tiny-skia",
  "typst",
  "typst-assets",

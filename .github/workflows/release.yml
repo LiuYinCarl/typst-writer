@@ -2,7 +2,9 @@
 # (AGENTS.md "发布纪律"), packaged for the three mainstream desktop OSes.
 # Pushes to main run the gate, build macOS / Linux / Windows binaries and
 # publish a prerelease (v<version>-r<run-number>); pushing a plain semver
-# tag vX.Y.Z publishes a stable release instead.
+# tag vX.Y.Z publishes a stable release instead. Any other v* tag (for
+# example v0.2.0-rc.1) stays a prerelease; only the strict vX.Y.Z pattern
+# turns off the prerelease flag.
 
 name: Release
 
@@ -110,6 +112,11 @@ jobs:
 
       - name: build (release)
         run: cargo build --release -p tw-app --target ${{ matrix.target }}
+
+      - name: smoke test agent CLI (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: scripts\windows-agent-smoke.cmd target\${{ matrix.target }}\release\typst-writer.exe
 
       # Fetch the pinned tinymist build and verify it against the upstream
       # checksum manifest before it goes anywhere near a package.
@@ -230,7 +237,11 @@ jobs:
           VERSION="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF#refs/tags/}"
-            PRERELEASE="false"
+            if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              PRERELEASE="false"
+            else
+              PRERELEASE="true"
+            fi
           else
             TAG="v${VERSION}-r${GITHUB_RUN_NUMBER}"
             PRERELEASE="true"

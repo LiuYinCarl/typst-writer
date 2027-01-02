@@ -1,10 +1,17 @@
 //! Byte-level transports between the client and the server process.
+//!
+//! The writer half is deliberately separate from [`Transport`]: the client
+//! writer thread takes exclusive ownership of the server's stdin, so closing
+//! the connection never competes with a blocking `write_all` for a mutex.
+//! Teardown is bounded: [`Transport::terminate`] closes stdin, gives the
+//! child a grace period to exit, and then kills and reaps it.
 
 use std::io::{self, Read, Write};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 /// The server is a console program, and a graphical host has no console for
 /// it to inherit: started with the default flags on Windows, every start (and
@@ -13,6 +20,17 @@ use std::sync::{Mutex, MutexGuard};
 /// protocol runs over is unaffected.
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// While the reader observes end of stream, poll briefly for the child's exit
+/// status so normal exits report their code. A server that closes stdout but
+/// keeps running must not block the reader forever.
+const EOF_EXIT_POLL: Duration = Duration::from_millis(200);
+/// Upper bound for waiting on a killed child to be reaped.
+const REAP_POLL: Duration = Duration::from_secs(2);
+/// Poll interval for `try_wait`.
+const POLL_INTERVAL: Duration = Duration::from_millis(5);
+/// Grace period used when a transport is simply dropped.
+const DROP_GRACE: Duration = Duration::from_millis(250);
 
 /// The spawn-ready command for a server process: `program` with `args`,
 /// stdin/stdout piped, and the server's stderr — the channel LSP servers use
@@ -38,19 +56,31 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Exclusive client-to-server writer. Dropping it closes the direction so the
+/// server observes EOF. The client writer thread is its only owner.
+pub(crate) trait SendWriter: Send {
+    /// Write all of `bytes`, blocking until the peer consumes them or the
+    /// connection breaks. A broken connection must return a real I/O error
+    /// (typically `BrokenPipe`) so the client can fail its pending requests.
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()>;
+}
+
 /// Byte stream abstraction so the client core can run against a real process
-/// or an in-memory mock. Implementations must be internally synchronized:
-/// the reader, writer, and handle threads share one transport.
+/// or an in-memory mock. The reader and handle threads share one transport;
+/// the write direction is owned by a single [`SendWriter`].
 pub(crate) trait Transport: Send + Sync + 'static {
-    /// Write framed bytes to the server. Blocks until fully written.
-    fn send(&self, bytes: &[u8]) -> io::Result<()>;
+    /// Take the exclusive writer half. Fails if the direction is already
+    /// closed or another writer owns it.
+    fn open_writer(&self) -> io::Result<Box<dyn SendWriter>>;
 
     /// Read the next available chunk of raw bytes. Blocks until data arrives;
     /// an empty vec signals end of stream (server gone).
     fn read(&self) -> io::Result<Vec<u8>>;
 
-    /// Close the client-to-server direction (EOF on the server's stdin).
-    fn close_send(&self);
+    /// Best-effort bounded teardown: close the send direction, wait up to
+    /// `grace` for the peer to exit, then forcibly kill and reap it. Must not
+    /// block indefinitely, and must be safe to call more than once.
+    fn terminate(&self, grace: Duration);
 
     /// Best-effort description of why the server exited; consulted once after
     /// [`Transport::read`] reports end of stream.
@@ -61,6 +91,8 @@ pub(crate) trait Transport: Send + Sync + 'static {
 
 /// Transport backed by a spawned child process over stdio.
 pub(crate) struct StdioTransport {
+    /// The server's stdin until [`Transport::open_writer`] hands it to the
+    /// client writer thread. After that the writer thread owns it exclusively.
     stdin: Mutex<Option<ChildStdin>>,
     stdout: Mutex<ChildStdout>,
     child: Mutex<Option<Child>>,
@@ -73,8 +105,21 @@ impl StdioTransport {
     /// handling.
     pub(crate) fn spawn(program: &str, args: &[String], stderr: Stdio) -> io::Result<Self> {
         let mut child = server_command(program, args, stderr).spawn()?;
-        let stdin = child.stdin.take().expect("stdin was configured as piped");
-        let stdout = child.stdout.take().expect("stdout was configured as piped");
+        let Some(stdin) = child.stdin.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::other(
+                "server process has no piped stdin after spawn",
+            ));
+        };
+        let Some(stdout) = child.stdout.take() else {
+            drop(stdin);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::other(
+                "server process has no piped stdout after spawn",
+            ));
+        };
         Ok(Self {
             stdin: Mutex::new(Some(stdin)),
             stdout: Mutex::new(stdout),
@@ -82,18 +127,61 @@ impl StdioTransport {
             exit_status: Mutex::new(None),
         })
     }
+
+    /// Poll `try_wait` until the child exits or `timeout` expires. Returns
+    /// true once the child has been reaped (or was already gone).
+    fn poll_exit(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let exited = {
+                let mut guard = lock(&self.child);
+                match guard.as_mut() {
+                    None => true,
+                    Some(child) => match child.try_wait() {
+                        Ok(Some(status)) => {
+                            *lock(&self.exit_status) = describe_exit_status(status);
+                            *guard = None;
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(error) => {
+                            *lock(&self.exit_status) =
+                                Some(format!("failed to wait on server process: {error}"));
+                            true
+                        }
+                    },
+                }
+            };
+            if exited {
+                return true;
+            }
+            if timeout.is_zero() {
+                return false;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            std::thread::sleep(POLL_INTERVAL.min(deadline - now));
+        }
+    }
+}
+
+impl Drop for StdioTransport {
+    fn drop(&mut self) {
+        self.terminate(DROP_GRACE);
+    }
 }
 
 impl Transport for StdioTransport {
-    fn send(&self, bytes: &[u8]) -> io::Result<()> {
-        let mut guard = lock(&self.stdin);
-        match guard.as_mut() {
-            Some(stdin) => stdin.write_all(bytes),
-            None => Err(io::Error::new(
+    fn open_writer(&self) -> io::Result<Box<dyn SendWriter>> {
+        let stdin = lock(&self.stdin).take().ok_or_else(|| {
+            io::Error::new(
                 io::ErrorKind::BrokenPipe,
-                "server stdin is closed",
-            )),
-        }
+                "server stdin is closed or already owned",
+            )
+        })?;
+        Ok(Box::new(StdioWriter { stdin: Some(stdin) }))
     }
 
     fn read(&self) -> io::Result<Vec<u8>> {
@@ -102,25 +190,59 @@ impl Transport for StdioTransport {
         if read > 0 {
             return Ok(buf[..read].to_vec());
         }
-        // End of stream: reap the child so it does not linger as a zombie.
-        let mut guard = lock(&self.child);
-        if let Some(mut child) = guard.take() {
-            let reason = match child.wait() {
-                Ok(status) => describe_exit_status(status),
-                Err(error) => Some(format!("failed to wait on server process: {error}")),
-            };
-            *lock(&self.exit_status) = reason;
-        }
+        // End of stream: reap the child if it has already exited, but do not
+        // wait indefinitely for a server that closed stdout and stayed alive.
+        self.poll_exit(EOF_EXIT_POLL);
         Ok(Vec::new())
     }
 
-    fn close_send(&self) {
-        // Dropping ChildStdin closes the pipe, so the server observes EOF.
-        *lock(&self.stdin) = None;
+    fn terminate(&self, grace: Duration) {
+        // If no writer took stdin, closing it here still lets a well-behaved
+        // child observe EOF. Otherwise the client drops the writer half.
+        let stdin = lock(&self.stdin).take();
+        drop(stdin);
+        if self.poll_exit(grace) {
+            return;
+        }
+        {
+            let mut guard = lock(&self.child);
+            if let Some(child) = guard.as_mut() {
+                let _ = child.kill();
+            }
+        }
+        if self.poll_exit(REAP_POLL) {
+            return;
+        }
+        // The child did not die within the reap bound. Try one last kill, but
+        // never fall back to an unbounded blocking wait: teardown must stay
+        // bounded even for a process the OS refuses to terminate.
+        let mut guard = lock(&self.child);
+        if let Some(child) = guard.as_mut() {
+            let _ = child.kill();
+        }
+        lock(&self.exit_status)
+            .get_or_insert_with(|| "server process did not exit after kill".to_owned());
     }
 
     fn exit_reason(&self) -> Option<String> {
         lock(&self.exit_status).clone()
+    }
+}
+
+/// Writer half owning the server's stdin until it is dropped.
+struct StdioWriter {
+    stdin: Option<ChildStdin>,
+}
+
+impl SendWriter for StdioWriter {
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        match self.stdin.as_mut() {
+            Some(stdin) => stdin.write_all(bytes),
+            None => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "server stdin is closed",
+            )),
+        }
     }
 }
 
@@ -143,17 +265,8 @@ mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     use super::*;
+    #[cfg(unix)]
     use crate::client::LspStderr;
-
-    /// Spawn a helper program, or return `None` when it is unavailable so the
-    /// test degrades to a no-op on minimal systems instead of failing.
-    fn spawn_or_skip(program: &str, args: &[String]) -> Option<StdioTransport> {
-        match StdioTransport::spawn(program, args, Stdio::null()) {
-            Ok(transport) => Some(transport),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => panic!("unexpected spawn failure: {error}"),
-        }
-    }
 
     #[test]
     fn lock_recovers_the_inner_value_from_a_poisoned_mutex() {
@@ -180,26 +293,28 @@ mod tests {
     }
 
     #[test]
-    fn send_after_close_send_reports_a_broken_pipe() {
-        let Some(transport) = spawn_or_skip("cat", &[]) else {
-            return;
-        };
-        transport.close_send();
+    fn open_writer_reports_a_broken_pipe_after_the_direction_closed() {
+        let transport = StdioTransport::spawn("rustc", &["--version".to_owned()], Stdio::null())
+            .or_else(|_| StdioTransport::spawn("cargo", &["--version".to_owned()], Stdio::null()))
+            .expect("at least one cargo toolchain command is available");
+        let writer = transport.open_writer().expect("first writer");
+        drop(writer);
         let error = transport
-            .send(b"x")
-            .expect_err("writes to a closed stdin must fail");
+            .open_writer()
+            .err()
+            .expect("a second writer must be refused");
         assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
     }
 
+    #[cfg(unix)]
     #[test]
     fn read_echoes_bytes_then_reports_a_clean_exit_once() {
-        let Some(transport) = spawn_or_skip("cat", &[]) else {
-            return;
-        };
+        let transport = StdioTransport::spawn("cat", &[], Stdio::null()).expect("cat is available");
+        let mut writer = transport.open_writer().expect("writer half");
         // No exit information is available before the stream ended.
         assert_eq!(transport.exit_reason(), None);
 
-        transport.send(b"ping").expect("write to the live server");
+        writer.write_all(b"ping").expect("write to the live server");
         let mut received = Vec::new();
         while !received.starts_with(b"ping") {
             let chunk = transport.read().expect("read while the server is alive");
@@ -208,9 +323,9 @@ mod tests {
         }
         assert_eq!(received, b"ping");
 
-        // Closing the write half ends cat's stdin; the next read reports end
-        // of stream and reaps the child.
-        transport.close_send();
+        // Dropping the writer ends cat's stdin; the next read reports end of
+        // stream and reaps the child.
+        drop(writer);
         assert_eq!(transport.read().expect("final read").len(), 0);
         assert_eq!(
             transport.exit_reason().as_deref(),
@@ -228,10 +343,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn read_reports_signal_termination() {
-        let Some(transport) = spawn_or_skip("sh", &["-c".to_owned(), "kill -TERM $$".to_owned()])
-        else {
-            return;
-        };
+        let transport = StdioTransport::spawn(
+            "sh",
+            &["-c".to_owned(), "kill -TERM $$".to_owned()],
+            Stdio::null(),
+        )
+        .expect("sh is available");
         loop {
             let chunk = transport.read().expect("read until the stream ends");
             if chunk.is_empty() {
@@ -272,25 +389,48 @@ mod tests {
             Some("server process terminated")
         );
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_child_exit_is_reported() {
+        let transport = StdioTransport::spawn(
+            "cmd",
+            &["/C".to_owned(), "exit 0".to_owned()],
+            Stdio::null(),
+        )
+        .expect("cmd is available on Windows");
+        loop {
+            let chunk = transport.read().expect("read until the stream ends");
+            if chunk.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(
+            transport.exit_reason().as_deref(),
+            Some("server exited with code 0")
+        );
+    }
+
     /// File-mode stderr: the server's own log channel lands in the file,
     /// keeping the host terminal clean — the behavior graphical hosts use.
+    #[cfg(unix)]
     #[test]
     fn file_stderr_captures_the_server_log_channel() {
         let dir = tempfile::tempdir().expect("tempdir");
         let log_path = dir.path().join("logs").join("lsp-stderr.log");
         let stderr = LspStderr::File(log_path.clone()).to_stdio();
-        let Ok(transport) = StdioTransport::spawn(
+        let transport = StdioTransport::spawn(
             "sh",
             &[
                 "-c".to_owned(),
                 "echo tw-lsp-noise >&2; exec cat".to_owned(),
             ],
             stderr,
-        ) else {
-            return;
-        };
-        transport.send(b"ping").expect("write to the live server");
-        transport.close_send();
+        )
+        .expect("sh is available");
+        let mut writer = transport.open_writer().expect("writer half");
+        writer.write_all(b"ping").expect("write to the live server");
+        drop(writer);
         while !transport.read().expect("read until eof").is_empty() {}
 
         let captured = std::fs::read_to_string(&log_path).expect("stderr file written");

@@ -2,13 +2,18 @@
 //! lists, parsed from the raw source with line-level scans.
 //!
 //! The parser is a pure function over the document text, scanning line by
-//! line for the two shapes typst gives a heading: a run of `=` at column
-//! zero followed by a space and a title, and a bare run of `=` (a heading
-//! marker still being typed). One deliberate deviation: the title is
-//! trimmed, so `=   标题` and `= 标题` yield the same entry the way typst
-//! collapses the whitespace after the marker. Lines inside a fenced raw
-//! block (` ``` `) never parse as headings, because the fence state is
-//! tracked while scanning.
+//! line with the shared Typst marker rules: a run of `=` at column zero
+//! followed by Typst's `space_or_end` (Unicode whitespace, end of line, or a
+//! comment start) and a title, or a bare run of `=` (a heading marker still
+//! being typed). One deliberate deviation: the title is trimmed and leading
+//! markup comments are skipped, so `=   标题`, `= \t标题` and `= /* c */ 标题`
+//! yield the same entry the way typst collapses the whitespace after the
+//! marker. A line whose start lies inside any Typst raw segment - inline
+//! raw, triple-backtick blocks, longer backtick runs, or an unterminated
+//! raw segment - never parses as a heading; the raw spans come from the
+//! shared syntax scanner rather than a line-leading fence toggle.
+
+use crate::typst::{TypstFacts, heading_of_line};
 
 /// Deepest heading level the outline reports; typst renders deeper markers
 /// the same way, so they are clamped here.
@@ -26,63 +31,25 @@ pub struct OutlineEntry {
     pub byte: usize,
 }
 
-/// A line's shape as far as heading detection cares.
-enum LineShape {
-    /// Opens or closes a fenced raw block (` ``` `, optionally with an info
-    /// string such as ` ```rust `).
-    Fence,
-    /// A heading with the given level and trimmed title.
-    Heading(usize, String),
-    /// Anything else.
-    Other,
-}
-
-/// Classify one line (without its trailing newline).
-fn classify(line: &str) -> LineShape {
-    let trimmed = line.trim_end();
-    if trimmed.trim_start().starts_with("```") {
-        return LineShape::Fence;
-    }
-    // Regex anchor `^`: leading whitespace disqualifies the line, matching
-    // how typst only reads a heading marker at column zero.
-    if !trimmed.starts_with('=') {
-        return LineShape::Other;
-    }
-    let level = trimmed.bytes().take_while(|&b| b == b'=').count();
-    let rest = &trimmed[level..];
-    // `^(=+) (.+)$` needs the separating whitespace; `^(=+)$` is the bare
-    // form with an empty title. `=foo` (no space) is plain text.
-    if rest.is_empty() || rest.starts_with([' ', '\t']) {
-        // `starts_with('=')` above guarantees level >= 1; typst renders
-        // anything deeper than six the same, so clamp it.
-        LineShape::Heading(level.min(MAX_LEVEL), rest.trim().to_string())
-    } else {
-        LineShape::Other
-    }
-}
-
 /// Parse the document outline: one entry per heading, in document order.
 ///
-/// Lines are scanned left to right with a fence toggle, so a `= 标题` line
-/// inside a ` ``` ` block is code, not a heading, and headings resume once
-/// the block closes.
+/// Lines are scanned left to right using the shared EOL-aware line model, so
+/// a `= 标题` line inside raw content is code, not a heading, and headings
+/// resume once the raw segment closes. Deeper-than-six markers are reported
+/// at [`MAX_LEVEL`].
 pub fn outline(text: &str) -> Vec<OutlineEntry> {
     let mut entries = Vec::new();
-    let mut in_fence = false;
-    // Line starts come from tw-text, the single line-splitting authority,
-    // so heading offsets cannot drift from how the rest of the app splits
-    // lines.
-    for (line_start, line) in tw_text::line_starts(text).into_iter().zip(text.split('\n')) {
-        match classify(line) {
-            LineShape::Fence => in_fence = !in_fence,
-            LineShape::Heading(level, title) if !in_fence => {
-                entries.push(OutlineEntry {
-                    level,
-                    title,
-                    byte: line_start,
-                });
-            }
-            _ => {}
+    let facts = TypstFacts::parse(text);
+    for line in tw_text::lines(text) {
+        if facts.line_start_in_raw(line.start) {
+            continue;
+        }
+        if let Some((level, title)) = heading_of_line(line.content) {
+            entries.push(OutlineEntry {
+                level: level.min(MAX_LEVEL),
+                title,
+                byte: line.start,
+            });
         }
     }
     entries
@@ -191,5 +158,47 @@ mod tests {
             vec![heading(1, "标题", 0), heading(2, "小节", 11)],
             "trailing spaces and a CR are trimmed away"
         );
+    }
+
+    #[test]
+    fn inline_raw_and_longer_backtick_runs_follow_typst_raw_rules() {
+        // A single-line inline raw hides only its own content.
+        let text = "`= 不是标题`\n= 真标题\n";
+        assert_eq!(
+            entries(text),
+            vec![heading(1, "真标题", at(text, "= 真标题"))]
+        );
+        // Four backticks open a block that a three-backtick line does not
+        // close; the heading inside is code, and headings resume after the
+        // four-backtick closer.
+        let text = "````\n```\n= 假\n```\n````\n= 真\n";
+        assert_eq!(entries(text), vec![heading(1, "真", at(text, "= 真"))]);
+        // Inline raw inside a heading title does not hide the line start.
+        assert_eq!(
+            entries("= `code` 标题\n"),
+            vec![heading(1, "`code` 标题", 0)]
+        );
+    }
+
+    #[test]
+    fn marker_separators_follow_the_typst_lexer() {
+        // Tab, Unicode whitespace, end of line and comment starts all satisfy
+        // `space_or_end`.
+        let text = "=\t制表符\n=\u{3000}全角空格\n=// 行注释\n= /* 块注释 */ 标题\n";
+        assert_eq!(
+            entries(text),
+            vec![
+                heading(1, "制表符", 0),
+                heading(1, "全角空格", at(text, "=\u{3000}全角空格")),
+                heading(1, "", at(text, "=// 行注释")),
+                heading(1, "标题", at(text, "= /* 块注释 */ 标题")),
+            ]
+        );
+        // `=x` is still plain text.
+        assert!(entries("=x\n").is_empty());
+    }
+
+    fn at(text: &str, needle: &str) -> usize {
+        text.find(needle).expect("needle present")
     }
 }

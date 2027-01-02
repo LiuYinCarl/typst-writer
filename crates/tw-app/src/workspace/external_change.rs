@@ -42,11 +42,24 @@ impl WorkspaceView {
     /// document per run.
     pub(crate) fn refresh_external_changes(&mut self, cx: &mut Context<Self>) {
         let mut noticed = false;
+        // Documents with a write in flight are skipped: the disk is about to
+        // change because of the app's own save, and comparing the fresh stat
+        // against the old baseline would mistake that write for an external
+        // edit.
+        let saving: Vec<u64> = self
+            .documents
+            .iter()
+            .filter(|doc| self.write_gate.has_in_flight(doc.id))
+            .map(|doc| doc.id)
+            .collect();
         for doc in &mut self.documents {
             // Sticky once noticed: a later compile must not clear the flag,
             // because the disk still differs from the buffer's baseline.
             // Only reload, keep-my-version or an explicit save resolve it.
             if doc.file_path.is_none() || doc.external_changed {
+                continue;
+            }
+            if saving.contains(&doc.id) {
                 continue;
             }
             let path = doc.file_path.clone();
@@ -119,19 +132,38 @@ impl WorkspaceView {
         let Some(path) = self.focus_doc().file_path.clone() else {
             return;
         };
-        match std::fs::read_to_string(&path) {
-            Ok(text) => {
-                let ix = self.focus_doc_index();
-                self.load_document_at(ix, text, Some(path), window, cx);
-            }
-            Err(error) => {
-                self.show_command_notice(
-                    format!("无法重新加载 {}: {error}", path.display()),
-                    NoticeKind::Error,
-                    cx,
-                );
-            }
-        }
+        let id = self.focus_doc().id;
+        let read_path = path.clone();
+        // Reading a possibly large file happens off the UI thread; the
+        // resulting text is applied to the document the reload started for,
+        // resolved by its stable id (a close or switch meanwhile skips it).
+        let task = cx.background_spawn(async move {
+            std::fs::read_to_string(&read_path).map(|t| (read_path, t))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            this.update_in(cx, |this, window, cx| match result {
+                Ok((loaded_path, text)) => {
+                    if let Some(ix) = this.document_index(id)
+                        && this.documents[ix]
+                            .file_path
+                            .as_deref()
+                            .is_some_and(|current| paths_equal(current, &loaded_path))
+                    {
+                        this.load_document_at(ix, text, Some(loaded_path), window, cx);
+                    }
+                }
+                Err(error) => {
+                    this.show_command_notice(
+                        format!("无法重新加载 {}: {error}", path.display()),
+                        NoticeKind::Error,
+                        cx,
+                    );
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// The「保留我的版本」answer: treat the disk content as already seen.
@@ -146,6 +178,7 @@ impl WorkspaceView {
             return;
         };
         let ix = self.focus_doc_index();
+        let id = self.documents[ix].id;
         let doc = &mut self.documents[ix];
         doc.disk_snapshot = DiskSnapshot::stat(&path);
         doc.external_changed = false;
@@ -156,7 +189,7 @@ impl WorkspaceView {
         let version = self.documents[ix].changed_version;
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(AUTO_SAVE_IDLE).await;
-            this.update(cx, |this, cx| this.auto_save_if_due(ix, version, cx))
+            this.update(cx, |this, cx| this.auto_save_if_due(id, version, cx))
                 .ok();
         })
         .detach();

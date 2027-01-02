@@ -1,8 +1,17 @@
 //! The `typst::World` implementation and font loading.
+//!
+//! # Isolation model
+//!
+//! Project paths are resolved against `root_dir` through Typst's virtual
+//! file system. That boundary is lexical: `VirtualPath::realize` rejects
+//! `..` segments that would climb out of the root, but the resulting disk
+//! path is opened as-is. A symlink placed inside the root that points
+//! outside it is therefore followed. The root is a project-layout rule, not
+//! a sandbox for untrusted documents.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use jiff::Zoned;
@@ -14,8 +23,16 @@ use typst::text::{Font, FontBook};
 use typst::utils::LazyHash;
 use typst::{Library, World};
 
-/// The virtual path of the main source file inside the project root.
-const MAIN_VPATH: &str = "main.typ";
+/// Synthetic root-level virtual path used when the caller does not name the
+/// entry's place in the project. The entry's [`FileId`] is unique, so this
+/// name is never resolved back to the entry by a path lookup.
+const DEFAULT_ENTRY_VPATH: &str = "/__typst_writer_entry__.typ";
+
+/// Upper bound on cached font stores. Each entry can hold a full scan of the
+/// configured directories; keeping the cache bounded stops long-lived
+/// processes that see many temporary font directories from retaining them
+/// forever.
+const FONT_CACHE_CAPACITY: usize = 8;
 
 /// Shared, immutable font state created once per engine.
 #[derive(Debug)]
@@ -33,20 +50,125 @@ const FONT_EXTENSIONS: [&str; 3] = ["otf", "ttf", "ttc"];
 /// of `font_dirs`. Unparseable files are counted in `skipped_files` instead
 /// of causing errors.
 ///
-/// The result is cached globally per directory list so repeated engine
-/// construction (tests, window re-open) does not rescan the system.
+/// The result is cached globally per normalized directory list so repeated
+/// engine construction (tests, window re-open) does not rescan the system.
+/// Cache misses are built without holding the cache lock, and concurrent
+/// builds are resolved by keeping the store another thread inserted first.
+/// Call [`refresh_font_cache`] after installing or removing font
+/// files to make later engines see the change; existing engines keep their
+/// snapshot.
 pub(crate) fn load_fonts(font_dirs: &[PathBuf]) -> Arc<FontStore> {
-    static CACHE: OnceLock<Mutex<HashMap<Vec<PathBuf>, Arc<FontStore>>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut map = match cache.lock() {
-        Ok(map) => map,
-        // A previous holder panicked while building fonts; rebuild without
-        // caching rather than poison the whole engine.
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    map.entry(font_dirs.to_vec())
-        .or_insert_with(|| Arc::new(build_font_store(font_dirs)))
-        .clone()
+    let key = normalize_font_dirs(font_dirs);
+    if let Some(store) = lock_font_cache().get(&key) {
+        return store;
+    }
+
+    // Font scanning touches the filesystem and can take hundreds of
+    // milliseconds for the system directories. Build outside the lock so
+    // engines with other directory lists are not blocked behind this one.
+    let built = Arc::new(build_font_store(&key));
+
+    // Another thread may have finished first; prefer its store so every
+    // caller shares one Arc and the cache holds only one copy.
+    lock_font_cache().insert(key, built)
+}
+
+/// Drop every cached font store. Engines created afterwards rescan their
+/// configured directories; engines already created keep their immutable
+/// snapshot (fonts and jump data of past outputs stay valid).
+///
+/// Normal font installation needs no explicit refresh: the first engine
+/// created after the files appear has a cache miss for a directory it has
+/// not seen, or this function is called to force a rescan of a directory
+/// list that was already cached.
+pub fn refresh_font_cache() {
+    let mut cache = lock_font_cache();
+    cache.entries.clear();
+    cache.order.clear();
+}
+
+#[derive(Default)]
+struct FontCache {
+    entries: HashMap<Vec<PathBuf>, Arc<FontStore>>,
+    order: VecDeque<Vec<PathBuf>>,
+}
+
+impl FontCache {
+    fn get(&mut self, key: &[PathBuf]) -> Option<Arc<FontStore>> {
+        let store = self.entries.get(key)?.clone();
+        if let Some(position) = self.order.iter().position(|entry| entry == key) {
+            let entry = self
+                .order
+                .remove(position)
+                .expect("position came from iter");
+            self.order.push_back(entry);
+        }
+        Some(store)
+    }
+
+    fn insert(&mut self, key: Vec<PathBuf>, store: Arc<FontStore>) -> Arc<FontStore> {
+        if let Some(existing) = self.entries.get(&key) {
+            return existing.clone();
+        }
+        while self.entries.len() >= FONT_CACHE_CAPACITY {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, store.clone());
+        store
+    }
+}
+
+fn font_cache() -> &'static Mutex<FontCache> {
+    static CACHE: OnceLock<Mutex<FontCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(FontCache::default()))
+}
+
+/// A panic while holding the cache lock can only come from bookkeeping on
+/// the map itself (font parsing happens outside the lock). The map remains
+/// structurally usable, so take the inner guard instead of disabling the
+/// cache for the rest of the process.
+fn lock_font_cache() -> MutexGuard<'static, FontCache> {
+    font_cache().lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn normalize_font_dirs(font_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    font_dirs
+        .iter()
+        .map(|dir| normalize_font_dir(dir))
+        .collect()
+}
+
+/// Canonicalize an existing directory so `fonts`, `fonts/.` and symlink
+/// aliases share one cache key. Missing directories cannot be canonicalized
+/// and are made absolute plus lexically normalized instead.
+fn normalize_font_dir(dir: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(dir) {
+        return canonical;
+    }
+    let absolute = std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf());
+    lexical_normalize(&absolute)
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() && !path.is_absolute() {
+                    out.push(component.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 fn build_font_store(font_dirs: &[PathBuf]) -> FontStore {
@@ -143,19 +265,31 @@ impl std::fmt::Debug for TwWorld {
 }
 
 impl TwWorld {
+    #[cfg(test)]
     pub fn new(
         fonts: Arc<FontStore>,
         root_dir: Option<PathBuf>,
         package_cache_dirs: Arc<Vec<PathBuf>>,
         text: String,
     ) -> Self {
+        let main_id = entry_file_id(None).expect("the default entry path is valid");
+        Self::new_with_entry_id(fonts, root_dir, package_cache_dirs, text, main_id)
+    }
+
+    pub fn new_with_entry_id(
+        fonts: Arc<FontStore>,
+        root_dir: Option<PathBuf>,
+        package_cache_dirs: Arc<Vec<PathBuf>>,
+        text: String,
+        main_id: FileId,
+    ) -> Self {
         Self {
             fonts,
             library: Arc::new(LazyHash::new(Library::builder().build())),
             root_dir,
             package_cache_dirs,
-            main_id: main_file_id(),
-            source: Arc::new(Source::new(main_file_id(), text)),
+            main_id,
+            source: Arc::new(Source::new(main_id, text)),
             overrides: Arc::new(HashMap::new()),
         }
     }
@@ -172,24 +306,31 @@ impl TwWorld {
         self.source = Arc::new(Source::new(self.main_id, text));
     }
 
+    /// Change where the entry sits in the project. The entry keeps a unique
+    /// identifier, so moving its virtual directory never makes it shadow a
+    /// real file; it only changes how relative paths inside it resolve.
+    pub fn set_entry_id(&mut self, main_id: FileId) {
+        if self.main_id == main_id {
+            return;
+        }
+        self.main_id = main_id;
+        let text = self.source.text().to_owned();
+        self.source = Arc::new(Source::new(main_id, text));
+    }
+
     pub fn set_root_dir(&mut self, root_dir: Option<PathBuf>) {
         self.root_dir = root_dir;
     }
 
     /// Replace the project-file overrides. Keys are virtual paths in the
-    /// `/relative/name.typ` form; keys missing the leading slash are
-    /// normalized so callers can pass plain relative paths.
+    /// `/relative/name.typ` form. Backslashes count as separators, missing
+    /// leading slashes and `.` segments are normalized, and `..` segments
+    /// are collapsed. A key that would climb above the project root is
+    /// invalid and ignored: it cannot name a project file.
     pub fn set_overrides(&mut self, overrides: HashMap<String, String>) {
         let normalized = overrides
             .into_iter()
-            .map(|(path, text)| {
-                let path = if path.starts_with('/') {
-                    path
-                } else {
-                    format!("/{path}")
-                };
-                (path, text)
-            })
+            .filter_map(|(path, text)| normalize_override_key(&path).map(|key| (key, text)))
             .collect();
         self.overrides = Arc::new(normalized);
     }
@@ -209,8 +350,10 @@ impl TwWorld {
         }
     }
 
-    /// Human-facing path for a file id: resolved against `root_dir` when the
-    /// file belongs to the project and a root is configured.
+    /// Human-facing path for a file id. Project files resolve against
+    /// `root_dir` when configured. Package files have no single disk path
+    /// here: they are reported as the package spec followed by the virtual
+    /// path, e.g. `@preview/package:1.0.0/src/lib.typ`.
     pub fn file_path(&self, id: FileId) -> PathBuf {
         let vpath = id.vpath().get_with_slash();
         match (id.root(), &self.root_dir) {
@@ -232,7 +375,9 @@ impl TwWorld {
         Ok(path)
     }
 
-    /// Load the bytes of any file except the (shadowed) main source.
+    /// Load the bytes of a non-main file id. The main id is unique and never
+    /// reaches this path: source requests for it are answered from the
+    /// submitted text by `World::source` and `World::file`.
     fn read_external_file(&self, id: FileId) -> FileResult<Bytes> {
         match id.root() {
             // Packages are served from the local Typst package storage; the
@@ -247,26 +392,54 @@ impl TwWorld {
         }
     }
 
-    /// Resolve `<cache>/<namespace>/<name>/<version><vpath>` across the
-    /// configured package roots; the first readable file wins.
+    /// Resolve `<cache>/<namespace>/<name>/<version><vpath>`.
+    ///
+    /// The first configured root that contains the package directory owns
+    /// every file of that package for this read. Files are never stitched
+    /// together across roots. Once the package exists, a missing or
+    /// unreadable file is a file error; only a package absent from every
+    /// root is a package-not-found error.
     fn read_package_file(
         &self,
         spec: &typst::syntax::package::PackageSpec,
         id: FileId,
     ) -> FileResult<Bytes> {
+        let mut package_root = None;
         for dir in self.package_cache_dirs.iter() {
-            let pkg_root = dir
+            let candidate = dir
                 .join(spec.namespace.as_str())
                 .join(spec.name.as_str())
                 .join(spec.version.to_string());
-            let Ok(path) = id.vpath().realize(&pkg_root) else {
-                continue;
-            };
-            if let Ok(bytes) = std::fs::read(&path) {
-                return Ok(Bytes::new(bytes));
+            match std::fs::metadata(&candidate) {
+                Ok(metadata) if metadata.is_dir() => {
+                    package_root = Some(candidate);
+                    break;
+                }
+                // A non-directory at the package location is not a package;
+                // an absent namespace/name/version directory is likewise
+                // absent. Keep searching the remaining roots.
+                Ok(_) => continue,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    continue;
+                }
+                // The path exists (or its parent is unreadable) but cannot
+                // be inspected. That is a file-access error, not proof that
+                // no root holds the package.
+                Err(err) => return Err(FileError::from_io(err, &candidate)),
             }
         }
-        Err(FileError::Package(PackageError::NotFound(spec.clone())))
+        let Some(package_root) = package_root else {
+            return Err(FileError::Package(PackageError::NotFound(spec.clone())));
+        };
+
+        let path = id.vpath().realize(&package_root)?;
+        let bytes = std::fs::read(&path).map_err(|err| FileError::from_io(err, &path))?;
+        Ok(Bytes::new(bytes))
     }
 }
 
@@ -335,14 +508,47 @@ impl typst_ide::IdeWorld for TwWorld {
     }
 }
 
-/// The interned `FileId` of the shadowed main source file.
-pub(crate) fn main_file_id() -> FileId {
-    static MAIN_ID: OnceLock<FileId> = OnceLock::new();
-    *MAIN_ID.get_or_init(|| {
-        // "main.typ" is a valid virtual path, so construction cannot fail.
-        let vpath = VirtualPath::new(MAIN_VPATH).expect("main.typ is a valid vpath");
-        RootedPath::new(VirtualRoot::Project, vpath).intern()
-    })
+/// Build the unique [`FileId`] of the entry source. `entry_path` is relative
+/// to the project root; `None` uses a synthetic root-level location. The vpath
+/// anchors relative path resolution, while the id itself is unique and thus
+/// unreachable by any path lookup (a real `/main.typ` stays readable).
+pub(crate) fn entry_file_id(entry_path: Option<&Path>) -> Result<FileId, String> {
+    let vpath = match entry_path {
+        Some(path) => {
+            let raw = path.to_string_lossy().replace('\\', "/");
+            if raw.is_empty() {
+                return Err("entry_path must not be empty".to_owned());
+            }
+            let candidate = format!("/{}", raw.trim_start_matches('/'));
+            VirtualPath::new(&candidate).map_err(|err| {
+                format!(
+                    "entry_path {} is not a valid project path: {err}",
+                    path.display()
+                )
+            })?
+        }
+        None => VirtualPath::new(DEFAULT_ENTRY_VPATH).expect("default entry vpath is valid"),
+    };
+    if vpath.is_root() {
+        return Err(format!(
+            "entry_path {:?} must name a file inside the project root",
+            entry_path
+        ));
+    }
+    Ok(FileId::unique(RootedPath::new(VirtualRoot::Project, vpath)))
+}
+
+/// Normalize a caller-supplied project path to the `/a/b.typ` form used by
+/// overrides. Backslashes and `.` are accepted, `..` is collapsed, and a
+/// path that escapes the root is rejected.
+fn normalize_override_key(path: &str) -> Option<String> {
+    let slash = path.replace('\\', "/");
+    let candidate = format!("/{}", slash.trim_start_matches('/'));
+    let vpath = VirtualPath::new(candidate).ok()?;
+    if vpath.is_root() {
+        return None;
+    }
+    Some(vpath.get_with_slash().to_owned())
 }
 
 /// Current date and time in the operating system's local timezone.
@@ -408,6 +614,16 @@ fn civil_from_days(days: i64) -> (i64, u8, u8) {
 mod tests {
     use super::*;
 
+    /// `refresh_font_cache` clears the process-wide cache, so tests that
+    /// assert reuse across calls must not overlap with it.
+    static CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn lock_cache_tests() -> MutexGuard<'static, ()> {
+        CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     #[test]
     fn unix_epoch_converts_to_expected_datetime() {
         let datetime = datetime_from_unix_seconds(0).expect("epoch is valid");
@@ -458,5 +674,171 @@ mod tests {
             }
         }
         panic!("local_datetime did not match the system timezone");
+    }
+
+    fn project_id(path: &str) -> FileId {
+        RootedPath::new(
+            VirtualRoot::Project,
+            VirtualPath::new(path).expect("valid project path"),
+        )
+        .intern()
+    }
+
+    #[test]
+    fn entry_id_is_unique_and_never_shadows_a_real_file() {
+        let entry = entry_file_id(None).expect("default entry");
+        assert_eq!(
+            entry.vpath().get_with_slash(),
+            DEFAULT_ENTRY_VPATH,
+            "the default entry sits at the root under a synthetic name"
+        );
+        assert_ne!(
+            entry,
+            project_id("/main.typ"),
+            "a path lookup for main.typ must stay a different file id"
+        );
+        assert_ne!(
+            entry,
+            project_id(DEFAULT_ENTRY_VPATH),
+            "the synthetic name is not even reachable by path"
+        );
+        // Every call yields a fresh identity, so two worlds never share a
+        // main file id by accident.
+        assert_ne!(entry, entry_file_id(None).expect("default entry"));
+    }
+
+    #[test]
+    fn entry_path_normalizes_subdirectories_and_parent_segments() {
+        let nested = entry_file_id(Some(Path::new("chapters/intro.typ"))).expect("nested entry");
+        assert_eq!(nested.vpath().get_with_slash(), "/chapters/intro.typ");
+
+        let windows = entry_file_id(Some(Path::new("chapters\\intro.typ"))).expect("win entry");
+        assert_eq!(windows.vpath().get_with_slash(), "/chapters/intro.typ");
+
+        let collapsed =
+            entry_file_id(Some(Path::new("chapters/../main.typ"))).expect("collapsed entry");
+        assert_eq!(collapsed.vpath().get_with_slash(), "/main.typ");
+
+        assert!(
+            entry_file_id(Some(Path::new("../main.typ"))).is_err(),
+            "an entry outside the project root must be rejected"
+        );
+        assert!(entry_file_id(Some(Path::new(""))).is_err());
+        assert!(entry_file_id(Some(Path::new("/"))).is_err());
+    }
+
+    #[test]
+    fn overrides_normalize_windows_separators_and_dot_segments() {
+        let mut world = TwWorld::new(
+            load_fonts(&[]),
+            None,
+            Arc::new(Vec::new()),
+            "entry".to_owned(),
+        );
+        let mut overrides = HashMap::new();
+        overrides.insert("chapter\\sub\\..\\b.typ".to_owned(), "windows".to_owned());
+        overrides.insert("./a.typ".to_owned(), "dot".to_owned());
+        overrides.insert("/nested/./c.typ".to_owned(), "abs".to_owned());
+        overrides.insert("../escape.typ".to_owned(), "invalid".to_owned());
+        overrides.insert("a/../../escape.typ".to_owned(), "invalid".to_owned());
+        world.set_overrides(overrides);
+
+        assert_eq!(
+            world.override_text(project_id("/chapter/b.typ")),
+            Some("windows")
+        );
+        assert_eq!(world.override_text(project_id("/a.typ")), Some("dot"));
+        assert_eq!(
+            world.override_text(project_id("/nested/c.typ")),
+            Some("abs")
+        );
+        assert_eq!(world.override_text(project_id("/escape.typ")), None);
+        assert_eq!(
+            world.override_text(project_id("/a/escape.typ")),
+            None,
+            "a rejected key must not leave a partial override behind"
+        );
+    }
+
+    #[test]
+    fn package_file_paths_are_display_paths_not_disk_paths() {
+        let spec: typst::syntax::package::PackageSpec =
+            "@preview/pkg:1.2.3".parse().expect("valid package spec");
+        let id = RootedPath::new(
+            VirtualRoot::Package(spec),
+            VirtualPath::new("src/lib.typ").expect("valid package path"),
+        )
+        .intern();
+        let world = TwWorld::new(
+            load_fonts(&[]),
+            Some(PathBuf::from("/root")),
+            Arc::new(Vec::new()),
+            String::new(),
+        );
+        assert_eq!(
+            world.file_path(id),
+            PathBuf::from("@preview/pkg:1.2.3/src/lib.typ"),
+            "package diagnostics name the package and virtual path, not a guessed disk path"
+        );
+    }
+
+    #[test]
+    fn font_cache_reuses_equivalent_directory_keys() {
+        let _guard = lock_cache_tests();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fonts = temp.path().join("fonts");
+        std::fs::create_dir_all(fonts.join("nested")).expect("font dirs");
+
+        let first = load_fonts(std::slice::from_ref(&fonts));
+        let dotted = load_fonts(&[fonts.join(".")]);
+        let collapsed = load_fonts(&[fonts.join("nested").join("..")]);
+        assert!(Arc::ptr_eq(&first, &dotted));
+        assert!(Arc::ptr_eq(&first, &collapsed));
+
+        // Missing directories cannot be canonicalized; lexical normalization
+        // still gives both spellings one key.
+        let missing = temp.path().join("missing");
+        let plain = load_fonts(std::slice::from_ref(&missing));
+        let with_parent = load_fonts(&[missing.join("nested").join("..")]);
+        assert!(Arc::ptr_eq(&plain, &with_parent));
+    }
+
+    #[test]
+    fn font_cache_is_bounded() {
+        let _guard = lock_cache_tests();
+        let temp = tempfile::tempdir().expect("tempdir");
+        for index in 0..FONT_CACHE_CAPACITY + 4 {
+            let dir = temp.path().join(format!("fonts-{index}"));
+            let _ = load_fonts(std::slice::from_ref(&dir));
+        }
+        let cache = lock_font_cache();
+        assert!(cache.entries.len() <= FONT_CACHE_CAPACITY);
+        assert_eq!(cache.entries.len(), cache.order.len());
+    }
+
+    #[test]
+    fn refresh_font_cache_makes_a_rescan_happen() {
+        let _guard = lock_cache_tests();
+        let temp = tempfile::tempdir().expect("tempdir");
+        let fonts = temp.path().join("fonts");
+        std::fs::create_dir_all(&fonts).expect("font dir");
+        let garbage = fonts.join("garbage.ttf");
+        std::fs::write(&garbage, b"not a font").expect("write garbage");
+
+        let cached = load_fonts(std::slice::from_ref(&fonts));
+        assert_eq!(cached.skipped_files, 1);
+
+        std::fs::remove_file(&garbage).expect("remove garbage");
+        let still_cached = load_fonts(std::slice::from_ref(&fonts));
+        assert!(Arc::ptr_eq(&cached, &still_cached));
+        assert_eq!(
+            still_cached.skipped_files, 1,
+            "the cache keeps serving the snapshot taken before the change"
+        );
+
+        refresh_font_cache();
+        let rescanned = load_fonts(std::slice::from_ref(&fonts));
+        assert!(!Arc::ptr_eq(&cached, &rescanned));
+        assert_eq!(rescanned.skipped_files, 0);
     }
 }

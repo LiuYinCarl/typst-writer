@@ -6,7 +6,9 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use tw_typst_engine::{CompileOutput, Engine, EngineConfig, EngineError, EngineEvent, Severity};
+use tw_typst_engine::{
+    CompileOutput, Engine, EngineConfig, EngineError, EngineEvent, Severity, SubmitOptions,
+};
 
 const TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -258,9 +260,15 @@ fn compile_blocking_times_out_on_zero_deadline() {
         .expect_err("zero deadline must time out");
     assert_eq!(error, EngineError::Timeout);
     // The engine keeps compiling the queued heavy document in the
-    // background; give it a way to finish quietly (dropped reply receivers
-    // are ignored by the actor).
-    let _ = engine.compile_blocking(TIMEOUT);
+    // background (the dropped reply receiver is ignored by the actor). After
+    // the timeout the engine must accept new work and produce a usable
+    // output for it.
+    engine.submit("Recovered after timeout".to_owned());
+    let recovered = engine.compile_blocking(TIMEOUT).expect("recovers");
+    assert!(errors(&recovered).is_empty(), "{:?}", recovered.diagnostics);
+    assert_eq!(recovered.pages.len(), 1);
+    let pdf = engine.export_pdf(TIMEOUT).expect("export recovers");
+    assert!(pdf.starts_with(b"%PDF"));
 }
 
 // 8. Bidirectional jumps on a body-text document.
@@ -468,6 +476,10 @@ fn engine_error_display_messages() {
         (EngineError::InvalidConfig("bad".to_owned()), "bad"),
         (EngineError::Timeout, "timed out"),
         (EngineError::ChannelClosed, "no longer running"),
+        (
+            EngineError::ThreadSpawn("no threads".to_owned()),
+            "no threads",
+        ),
         (EngineError::NoOutput, "no compiled document"),
         (EngineError::Pdf("boom".to_owned()), "boom"),
     ];
@@ -491,12 +503,245 @@ fn today_datetime_is_available() {
     assert_eq!(output.pages.len(), 1);
 }
 
-// The shadowed main source is readable from inside the document itself.
+// The entry identifier is unique, so a document next to a real main.typ
+// reads the real file when it asks for "main.typ" by name.
 #[test]
 fn main_source_is_readable_from_document() {
-    let (_engine, output) = compile("#read(\"main.typ\")");
+    let temp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(temp.path().join("main.typ"), "DISK-MAIN").expect("write real main.typ");
+    let engine = Engine::new(EngineConfig {
+        root_dir: Some(temp.path().to_path_buf()),
+        ..EngineConfig::default()
+    })
+    .expect("engine");
+    engine.submit("#assert.eq(str(read(\"main.typ\")), \"DISK-MAIN\")".to_owned());
+    let output = engine.compile_blocking(TIMEOUT).expect("compile succeeds");
     assert!(errors(&output).is_empty(), "{:?}", output.diagnostics);
     assert_eq!(output.pages.len(), 1);
+}
+
+// An entry named book.typ that imports main.typ must see the real main.typ,
+// not the entry source itself.
+#[test]
+fn book_entry_imports_the_real_main_typ() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        temp.path().join("main.typ"),
+        "#let from-disk = \"REAL-MAIN\"\n",
+    )
+    .expect("write real main.typ");
+
+    let entry = "#import \"main.typ\": from-disk\n#assert.eq(from-disk, \"REAL-MAIN\")\n";
+    std::fs::write(temp.path().join("book.typ"), entry).expect("write book.typ");
+
+    let engine = Engine::new(EngineConfig {
+        root_dir: Some(temp.path().to_path_buf()),
+        entry_path: Some(PathBuf::from("book.typ")),
+        ..EngineConfig::default()
+    })
+    .expect("engine");
+    engine.submit(entry.to_owned());
+    let output = engine.compile_blocking(TIMEOUT).expect("compile succeeds");
+    assert!(
+        errors(&output).is_empty(),
+        "book.typ must import the real main.typ: {:?}",
+        output.diagnostics
+    );
+    assert_eq!(output.pages.len(), 1);
+}
+
+// An entry in a subdirectory resolves imports relative to its own location,
+// including paths that climb to the project root through `..`.
+#[test]
+fn subdirectory_entry_resolves_parent_imports() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(temp.path().join("chapters")).expect("chapters dir");
+    std::fs::create_dir_all(temp.path().join("lib")).expect("lib dir");
+    std::fs::write(
+        temp.path().join("lib").join("shared.typ"),
+        "#let banner = [= Shared Banner]\n",
+    )
+    .expect("write shared");
+
+    let entry = "#import \"../lib/shared.typ\": banner\n#banner\n正文\n";
+    std::fs::write(temp.path().join("chapters").join("intro.typ"), entry).expect("write entry");
+
+    let engine = Engine::new(EngineConfig {
+        root_dir: Some(temp.path().to_path_buf()),
+        entry_path: Some(PathBuf::from("chapters/../chapters/intro.typ")),
+        ..EngineConfig::default()
+    })
+    .expect("engine");
+    engine.submit(entry.to_owned());
+    let output = engine.compile_blocking(TIMEOUT).expect("compile succeeds");
+    assert!(
+        errors(&output).is_empty(),
+        "parent imports must resolve from the entry directory: {:?}",
+        output.diagnostics
+    );
+    assert_eq!(output.pages.len(), 1);
+}
+
+// `submit_with_options` replaces root and entry together with the source, so
+// switching between two projects can never pair one source with the other
+// project's root or entry location.
+#[test]
+fn submit_with_options_switches_root_and_entry_atomically() {
+    let first = tempfile::tempdir().expect("first root");
+    let second = tempfile::tempdir().expect("second root");
+    for (root, marker) in [(&first, "ROOT-ONE"), (&second, "ROOT-TWO")] {
+        std::fs::create_dir_all(root.path().join("book")).expect("book dir");
+        std::fs::write(root.path().join("shared.txt"), marker).expect("write shared");
+    }
+
+    let engine = new_engine();
+    for (root, marker) in [(&first, "ROOT-ONE"), (&second, "ROOT-TWO")] {
+        let source =
+            format!("#assert.eq(str(read(\"../shared.txt\")), \"{marker}\")\n= {marker}\n");
+        let submission = engine
+            .submit_with_options(
+                source,
+                SubmitOptions {
+                    buffers: Vec::new(),
+                    root_dir: Some(root.path().to_path_buf()),
+                    entry_path: Some(PathBuf::from("book/main.typ")),
+                },
+            )
+            .expect("valid options");
+        assert!(submission > 0);
+        let output = engine.compile_blocking(TIMEOUT).expect("compile succeeds");
+        assert!(
+            errors(&output).is_empty(),
+            "{marker} must resolve its own shared file: {:?}",
+            output.diagnostics
+        );
+        assert_eq!(output.submission, submission);
+    }
+}
+
+#[test]
+fn submit_with_options_rejects_an_entry_outside_the_root() {
+    let engine = new_engine();
+    let error = engine
+        .submit_with_options(
+            "Hello".to_owned(),
+            SubmitOptions {
+                buffers: Vec::new(),
+                root_dir: None,
+                entry_path: Some(PathBuf::from("../main.typ")),
+            },
+        )
+        .expect_err("an escaping entry path is invalid");
+    assert!(matches!(error, EngineError::InvalidConfig(_)), "{error:?}");
+    // The rejected call must not have queued a submission.
+    assert!(
+        engine.last_output().is_none(),
+        "a rejected submit with options must not compile anything"
+    );
+}
+
+// `submit_with_root` carries the root in the same command as the source, so
+// the pair is compiled together; a source submitted against the other root
+// reports the mismatch instead of silently reading a stale root.
+#[test]
+fn submit_with_root_applies_the_root_with_its_source() {
+    let first = tempfile::tempdir().expect("first root");
+    let second = tempfile::tempdir().expect("second root");
+    std::fs::write(first.path().join("data.txt"), "A").expect("write A");
+    std::fs::write(second.path().join("data.txt"), "B").expect("write B");
+
+    let source_a = "#assert.eq(str(read(\"data.txt\")), \"A\")\n= A\n";
+    let source_b = "#assert.eq(str(read(\"data.txt\")), \"B\")\n= B\n";
+    let engine = new_engine();
+
+    let first_submission = engine.submit_with_root(
+        source_a.to_owned(),
+        Vec::new(),
+        Some(first.path().to_path_buf()),
+    );
+    let first_output = engine.compile_blocking(TIMEOUT).expect("compile succeeds");
+    assert!(
+        errors(&first_output).is_empty(),
+        "{:?}",
+        first_output.diagnostics
+    );
+    assert_eq!(first_output.submission, first_submission);
+
+    let second_submission = engine.submit_with_root(
+        source_b.to_owned(),
+        Vec::new(),
+        Some(second.path().to_path_buf()),
+    );
+    let second_output = engine.compile_blocking(TIMEOUT).expect("compile succeeds");
+    assert!(
+        errors(&second_output).is_empty(),
+        "{:?}",
+        second_output.diagnostics
+    );
+    assert_eq!(second_output.submission, second_submission);
+    assert!(second_submission > first_submission);
+
+    // The atomic pair is not interchangeable: source A under root B fails.
+    engine.submit_with_root(
+        source_a.to_owned(),
+        Vec::new(),
+        Some(second.path().to_path_buf()),
+    );
+    let mismatch = engine.compile_blocking(TIMEOUT).expect("compile completes");
+    assert!(
+        !errors(&mismatch).is_empty(),
+        "the source and root must be applied as one unit"
+    );
+}
+
+// Root isolation is lexical: Typst paths that climb out of the configured
+// root are rejected before any disk access.
+#[test]
+fn lexical_paths_cannot_escape_the_root() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path().join("project");
+    std::fs::create_dir_all(&root).expect("project dir");
+    std::fs::write(temp.path().join("secret.txt"), "outside the root").expect("secret");
+
+    let engine = Engine::new(EngineConfig {
+        root_dir: Some(root),
+        ..EngineConfig::default()
+    })
+    .expect("engine");
+    engine.submit("#read(\"../secret.txt\")".to_owned());
+    let output = engine.compile_blocking(TIMEOUT).expect("compile finishes");
+    assert!(
+        !errors(&output).is_empty(),
+        "a parent path must not resolve outside root_dir"
+    );
+}
+
+// Buffer keys accept Windows separators and dot segments, normalizing to the
+// same virtual path an import uses.
+#[test]
+fn buffer_keys_normalize_windows_separators_and_dot_segments() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    std::fs::create_dir_all(temp.path().join("chapter")).expect("chapter dir");
+    std::fs::write(temp.path().join("chapter").join("b.typ"), "= Disk\n").expect("write disk");
+
+    let engine = Engine::new(EngineConfig {
+        root_dir: Some(temp.path().to_path_buf()),
+        ..EngineConfig::default()
+    })
+    .expect("engine");
+    let entry = "#set page(width: 200pt, height: 400pt, margin: 8pt)\n#include \"chapter/b.typ\"\n";
+    let edited = "= Buffer\n\n#pagebreak()\nSecond page\n".to_owned();
+    engine.submit_with_buffers(
+        entry.to_owned(),
+        vec![("chapter\\sub\\..\\b.typ".to_owned(), edited)],
+    );
+    let output = engine.compile_blocking(TIMEOUT).expect("compile succeeds");
+    assert!(errors(&output).is_empty(), "{:?}", output.diagnostics);
+    assert_eq!(
+        output.pages.len(),
+        2,
+        "the backslash/dot key must override chapter/b.typ"
+    );
 }
 
 // Diagnostics originating in an included file carry that file's path.
@@ -598,6 +843,7 @@ fn public_types_are_nameable() {
         assert_eq!(config.font_dirs.get(3), expected_user_dir.as_ref());
     }
     assert_eq!(config.root_dir, None);
+    assert_eq!(config.entry_path, None);
 }
 
 // Multi-file documents: imports of files next to the main document resolve
@@ -759,4 +1005,298 @@ fn pinned_entry_jump_data_matches_the_entry_source() {
         range.start <= marker && marker <= range.end,
         "the click must land back on the entry's marker node, got {range:?}"
     );
+}
+
+// A second export with no pending changes reuses the latest output: the
+// version must not advance and no Compiled event may be published.
+#[test]
+fn export_pdf_reuses_the_latest_output_without_compiling() {
+    let engine = new_engine();
+    let events = engine.events();
+
+    let first_pdf = engine.export_pdf(TIMEOUT).expect("first export compiles");
+    assert!(first_pdf.starts_with(b"%PDF"));
+    let first = engine.last_output().expect("first output");
+    while events.try_recv().is_ok() {
+        // Drain the event published by the first export (and any queued
+        // submit event) so the next check only sees new work.
+    }
+
+    let second_pdf = engine.export_pdf(TIMEOUT).expect("second export reuses");
+    assert!(second_pdf.starts_with(b"%PDF"));
+    let second = engine.last_output().expect("second output");
+    assert_eq!(
+        first.version, second.version,
+        "an export with nothing pending must not recompile or re-render"
+    );
+    assert!(
+        events.try_recv().is_err(),
+        "an export with nothing pending must not publish an event"
+    );
+
+    // A blocking compile still guarantees a fresh compile (and its event),
+    // after which export again reuses the new output without moving it.
+    let compiled = engine
+        .compile_blocking(TIMEOUT)
+        .expect("blocking compile succeeds");
+    assert!(
+        compiled.version > second.version,
+        "compile_blocking always compiles fresh"
+    );
+    while events.try_recv().is_ok() {}
+    let version = compiled.version;
+    engine
+        .export_pdf(TIMEOUT)
+        .expect("export after blocking compile");
+    assert_eq!(
+        engine.last_output().expect("output").version,
+        version,
+        "export after a fresh compile must not compile again"
+    );
+    assert!(
+        events.try_recv().is_err(),
+        "export after a fresh compile must not publish another event"
+    );
+}
+
+// A pending source is compiled (and published) before export, and the PDF
+// reflects that newest content rather than an older document.
+#[test]
+fn export_pdf_compiles_pending_source_and_exports_the_newest_document() {
+    let engine = new_engine();
+    let events = engine.events();
+    engine.submit_with_root(
+        "#set page(width: 120pt, height: 40pt)\nFIRST".to_owned(),
+        Vec::new(),
+        None,
+    );
+    let first_pdf = engine.export_pdf(TIMEOUT).expect("first export");
+    let first = engine.last_output().expect("first output");
+    assert_eq!(first.pages[0].width_px, 240);
+    while events.try_recv().is_ok() {}
+
+    engine.submit("#set page(width: 210pt, height: 40pt)\nSECOND".to_owned());
+    let second_pdf = engine.export_pdf(TIMEOUT).expect("second export");
+    let second = engine.last_output().expect("second output");
+    assert!(
+        second.version > first.version,
+        "a pending submit must be compiled before export"
+    );
+    assert_eq!(
+        second.pages[0].width_px, 420,
+        "the newest source's page geometry must be exported"
+    );
+    assert_ne!(
+        first_pdf, second_pdf,
+        "the exported PDF must reflect the newest content"
+    );
+    let mut saw_new_version = false;
+    while let Ok(event) = events.try_recv() {
+        let EngineEvent::Compiled(output) = event;
+        if output.version == second.version {
+            saw_new_version = true;
+        }
+    }
+    assert!(
+        saw_new_version,
+        "compiling for export must publish the new version"
+    );
+}
+
+// A root change is pending state too: the next export must compile against
+// the new root, while a following export with nothing new does not.
+#[test]
+fn export_pdf_compiles_after_a_root_change() {
+    let first_root = tempfile::tempdir().expect("first root");
+    let second_root = tempfile::tempdir().expect("second root");
+    std::fs::write(first_root.path().join("data.txt"), "A").expect("write A");
+    std::fs::write(second_root.path().join("data.txt"), "B").expect("write B");
+
+    let source = "#let data = str(read(\"data.txt\"))\n#set page(width: if data == \"B\" { 300pt } else { 100pt }, height: 50pt)\n#data";
+    let engine = new_engine();
+    let events = engine.events();
+    engine.submit_with_root(
+        source.to_owned(),
+        Vec::new(),
+        Some(first_root.path().to_path_buf()),
+    );
+    engine.export_pdf(TIMEOUT).expect("export under first root");
+    let first = engine.last_output().expect("first output");
+    assert_eq!(first.pages[0].width_px, 200);
+    while events.try_recv().is_ok() {}
+
+    engine.set_root_dir(Some(second_root.path().to_path_buf()));
+    engine
+        .export_pdf(TIMEOUT)
+        .expect("export under second root");
+    let second = engine.last_output().expect("second output");
+    assert!(
+        second.version > first.version,
+        "a root change must be compiled before export"
+    );
+    assert!(errors(&second).is_empty(), "{:?}", second.diagnostics);
+    assert_eq!(
+        second.pages[0].width_px, 600,
+        "the export must use the new root's file contents"
+    );
+    assert!(
+        matches!(events.try_recv(), Ok(EngineEvent::Compiled(_))),
+        "the compile forced by the root change publishes its new version"
+    );
+    while events.try_recv().is_ok() {}
+
+    let version = second.version;
+    engine.export_pdf(TIMEOUT).expect("third export reuses");
+    assert_eq!(engine.last_output().expect("output").version, version);
+    assert!(
+        events.try_recv().is_err(),
+        "nothing changed after the root compile: no new event"
+    );
+}
+
+// Buffer replacements are part of the pending state exported by export_pdf.
+#[test]
+fn export_pdf_compiles_buffer_changes() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(temp.path().join("b.typ"), "= Disk\n").expect("write disk");
+
+    let engine = Engine::new(EngineConfig {
+        root_dir: Some(temp.path().to_path_buf()),
+        ..EngineConfig::default()
+    })
+    .expect("engine");
+    let entry = "#set page(width: 200pt, height: 400pt, margin: 8pt)\n#include \"b.typ\"\n";
+    let edited = "= Buffer\n\n#pagebreak()\nSecond page\n".to_owned();
+    engine.submit_with_buffers(entry.to_owned(), vec![("b.typ".to_owned(), edited)]);
+    engine.export_pdf(TIMEOUT).expect("export with buffer");
+    let buffered = engine.last_output().expect("buffered output");
+    assert!(errors(&buffered).is_empty(), "{:?}", buffered.diagnostics);
+    assert_eq!(
+        buffered.pages.len(),
+        2,
+        "the export must compile the buffered file, not the disk copy"
+    );
+
+    engine.submit(entry.to_owned());
+    engine
+        .export_pdf(TIMEOUT)
+        .expect("export after clearing buffers");
+    let disk = engine.last_output().expect("disk output");
+    assert!(errors(&disk).is_empty(), "{:?}", disk.diagnostics);
+    assert_eq!(
+        disk.pages.len(),
+        1,
+        "clearing the buffers restores the disk copy"
+    );
+    assert!(disk.version > buffered.version);
+}
+
+// Page fills with alpha arrive as straight RGBA8: a translucent red page
+// corner is (255, 0, 0, 128), not tiny-skia's premultiplied (128, 0, 0, 128).
+#[test]
+fn translucent_page_fill_is_exported_as_straight_rgba() {
+    let (_engine, output) =
+        compile("#set page(width: 100pt, height: 60pt, fill: rgb(255, 0, 0, 128), margin: 0pt)\n");
+    assert!(errors(&output).is_empty(), "{:?}", output.diagnostics);
+    let page = &output.pages[0];
+    assert_eq!(
+        &page.rgba[..4],
+        &[255, 0, 0, 128],
+        "a half-transparent red fill must be stored as straight RGBA"
+    );
+
+    let (_engine, output) =
+        compile("#set page(width: 100pt, height: 60pt, fill: rgb(255, 0, 0, 0), margin: 0pt)\n");
+    assert!(errors(&output).is_empty(), "{:?}", output.diagnostics);
+    assert_eq!(
+        &output.pages[0].rgba[..4],
+        &[0, 0, 0, 0],
+        "a fully transparent fill must clear colour channels"
+    );
+}
+
+// pixel_per_pt is the single scale factor for page bitmaps.
+#[test]
+fn pixel_per_pt_scales_page_bitmaps() {
+    for (scale, width_px, height_px) in [(0.5_f32, 50_u32, 25_u32), (1.0, 100, 50), (2.0, 200, 100)]
+    {
+        let engine = Engine::new(EngineConfig {
+            pixel_per_pt: scale,
+            ..EngineConfig::default()
+        })
+        .expect("engine");
+        engine.submit("#set page(width: 100pt, height: 50pt)\nHello".to_owned());
+        let output = engine.compile_blocking(TIMEOUT).expect("compile succeeds");
+        assert!(errors(&output).is_empty(), "{:?}", output.diagnostics);
+        let page = &output.pages[0];
+        assert_eq!(page.width_px, width_px, "width at {scale} px/pt");
+        assert_eq!(page.height_px, height_px, "height at {scale} px/pt");
+        assert_eq!(
+            page.rgba.len(),
+            width_px as usize * height_px as usize * 4,
+            "buffer size at {scale} px/pt"
+        );
+    }
+}
+
+// Concurrent submits must keep their submission numbers in enqueue order so
+// the newest number always owns the newest source. Each output's page width
+// encodes the marker of the source that produced it.
+#[test]
+fn concurrent_submits_keep_numbers_and_sources_together() {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Barrier, Mutex};
+
+    const THREADS: usize = 8;
+    let engine = Arc::new(new_engine());
+    let events = engine.events();
+    let barrier = Arc::new(Barrier::new(THREADS));
+    let markers = Arc::new(Mutex::new(HashMap::new()));
+
+    let handles: Vec<_> = (1..=THREADS)
+        .map(|marker| {
+            let engine = Arc::clone(&engine);
+            let barrier = Arc::clone(&barrier);
+            let markers = Arc::clone(&markers);
+            std::thread::spawn(move || {
+                barrier.wait();
+                let source = format!(
+                    "#set page(width: {}pt, height: 20pt)\n{marker}",
+                    100 + marker
+                );
+                let submission = engine.submit(source);
+                markers.lock().expect("markers").insert(submission, marker);
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle.join().expect("submit thread");
+    }
+
+    let output = engine
+        .compile_blocking(TIMEOUT)
+        .expect("final compile succeeds");
+    let markers = markers.lock().expect("markers");
+    assert_eq!(markers.len(), THREADS, "every submit got a distinct number");
+    assert_eq!(
+        output.submission, THREADS as u64,
+        "the final compile must use the highest submission token"
+    );
+    let marker = markers.get(&output.submission).expect("token has a marker");
+    assert_eq!(output.pages[0].width_px, (*marker + 100) as u32 * 2);
+    assert!(errors(&output).is_empty(), "{:?}", output.diagnostics);
+
+    // Also check every still-queued event: no output may pair a submission
+    // number with a source that belongs to another submission.
+    while let Ok(EngineEvent::Compiled(event_output)) = events.try_recv() {
+        let marker = markers
+            .get(&event_output.submission)
+            .expect("event token has a marker");
+        assert_eq!(
+            event_output.pages[0].width_px,
+            (*marker + 100) as u32 * 2,
+            "event {} mixed a submission with another source",
+            event_output.submission
+        );
+    }
 }

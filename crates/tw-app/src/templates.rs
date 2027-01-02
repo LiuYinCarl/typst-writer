@@ -103,10 +103,11 @@ const THUMBNAIL_TIMEOUT: Duration = Duration::from_secs(60);
 /// All failures (engine creation, compile timeout, empty output) collapse to
 /// `None`; the picker simply shows no thumbnail then.
 ///
-/// The function blocks its caller until the page is ready; the picker
-/// prefetches every thumbnail off the UI thread
-/// (`WorkspaceView::open_template_picker`) and fills its slots in as they
-/// arrive.
+/// The function blocks its caller until the page is ready. The picker's
+/// opener (`WorkspaceView::open_template_picker`) runs every template through
+/// this function in one background batch and writes the full thumbnail map
+/// back when the batch completes, so thumbnails become visible together
+/// rather than one at a time.
 pub fn render_thumbnail(id: &str) -> Option<Arc<RenderImage>> {
     let source = content(id);
     if source.is_empty() {

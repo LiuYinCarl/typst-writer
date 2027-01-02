@@ -9,9 +9,9 @@
 //! Conventions shared with the format module:
 //!
 //! - A range is valid when `start <= end <= text.len()` and both ends sit on
-//!   char boundaries. Invalid ranges yield a no-op plan that keeps the given
-//!   range as the selection, so callers can forward raw editor state
-//!   unfiltered.
+//!   char boundaries. Invalid ranges yield a no-op plan whose selection is
+//!   clamped onto a valid character boundary, so callers can forward raw
+//!   editor state unfiltered and always apply the returned [`EditPlan`].
 //! - A snippet may carry `|` cursor markers: the returned selection points
 //!   at the first marker's position and the markers themselves never land
 //!   in the document. Without a marker the selection collapses at the end
@@ -22,7 +22,8 @@ use std::path::Path;
 
 use tw_text::is_valid_range;
 
-use crate::format::EditPlan;
+pub use crate::plan::escape_typst_string;
+use crate::plan::{EditPlan, safe_range};
 
 /// 行内公式：光标落在两个美元符号之间。
 pub const INLINE_MATH: &str = "$|$";
@@ -49,10 +50,11 @@ pub const HORIZONTAL_RULE: &str = "#line(length: 100%)|";
 /// Never: an invalid `range` yields a no-op plan.
 pub fn insert_snippet(text: &str, range: Range<usize>, snippet: &str) -> EditPlan {
     if !is_valid_range(text, range.clone()) {
+        let selection = safe_range(text, range);
         return EditPlan {
-            replaced: range.start..range.start,
+            replaced: selection.start..selection.start,
             replacement: String::new(),
-            selection: range,
+            selection,
         };
     }
     let marker = snippet.find('|');
@@ -75,10 +77,11 @@ pub fn insert_snippet(text: &str, range: Range<usize>, snippet: &str) -> EditPla
 /// a no-op plan.
 pub fn insert_literal(text: &str, range: Range<usize>, literal: &str) -> EditPlan {
     if !is_valid_range(text, range.clone()) {
+        let selection = safe_range(text, range);
         return EditPlan {
-            replaced: range.start..range.start,
+            replaced: selection.start..selection.start,
             replacement: String::new(),
-            selection: range,
+            selection,
         };
     }
     let anchor = range.start + literal.len();
@@ -106,10 +109,11 @@ pub fn wrap_selection_with(
     suffix: &str,
 ) -> EditPlan {
     if !is_valid_range(text, range.clone()) {
+        let selection = safe_range(text, range);
         return EditPlan {
-            replaced: range.start..range.start,
+            replaced: selection.start..selection.start,
             replacement: String::new(),
-            selection: range,
+            selection,
         };
     }
     let mut replacement =
@@ -126,16 +130,22 @@ pub fn wrap_selection_with(
     }
 }
 
+/// Largest accepted row or column count for [`table_skeleton`]. The table
+/// dialog and agent boundary use the same ceiling; clamping here as well
+/// keeps direct callers from allocating an unbounded grid.
+pub const TABLE_DIMENSION_MAX: usize = 20;
+
 /// Build a directly compilable `#table(...)` skeleton with a header row.
 ///
 /// `rows` counts every row including the header, so `rows = 3` yields one
 /// header row plus two data rows and `rows: 3` in the call. `rows` and
-/// `cols` saturate at 1, because a zero-dimension table cannot compile;
-/// capping the dimensions is the caller's concern (the table dialog clamps
-/// them before calling).
+/// `cols` are clamped into `1..=TABLE_DIMENSION_MAX`: zero-dimension tables
+/// cannot compile, and an unbounded grid from a direct caller could exhaust
+/// memory. Interactive callers validate the dimensions first and report an
+/// error instead of silently clamping.
 pub fn table_skeleton(rows: usize, cols: usize) -> String {
-    let rows = rows.max(1);
-    let cols = cols.max(1);
+    let rows = rows.clamp(1, TABLE_DIMENSION_MAX);
+    let cols = cols.clamp(1, TABLE_DIMENSION_MAX);
     let mut out = format!("#table(\n  columns: {cols},\n  rows: {rows},\n");
     // Header row: one labeled placeholder cell per column.
     out.push_str("  ");
@@ -179,20 +189,6 @@ pub fn is_supported_image(path: &Path) -> bool {
 /// a sensible default width.
 pub fn image_snippet(reference: &str) -> String {
     format!("#image(\"{}\", width: 80%)", escape_typst_string(reference))
-}
-
-/// Escape a value embedded in a Typst string literal (`"..."`): backslash
-/// and double quote are the two characters that would terminate or corrupt
-/// the literal.
-pub fn escape_typst_string(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
-    for ch in value.chars() {
-        if ch == '\\' || ch == '"' {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out
 }
 
 #[cfg(test)]
@@ -294,12 +290,17 @@ mod tests {
         for range in [reversed(3, 1), 0..4] {
             let plan = insert_snippet("abc", range.clone(), INLINE_MATH);
             assert_eq!(plan.replacement, "");
-            assert_eq!(plan.selection, range);
+            // The no-op plan still has an applicable, clamped selection and
+            // replaces an empty valid span rather than the invalid range.
+            assert!(plan.selection.end <= 3);
+            assert!(plan.replaced.start <= 3 && plan.replaced.start == plan.replaced.end);
+            assert_eq!(plan.replaced.start, plan.selection.start);
             assert_eq!(applied("abc", &plan), "abc");
         }
         // Byte 1 sits inside 你, so the range is not char-aligned.
         let plan = insert_snippet("你好", 1..3, INLINE_MATH);
         assert_eq!(plan.replacement, "");
+        assert!(plan.selection.end <= "你好".len());
     }
 
     // ------------------------------------------------------------------
@@ -325,7 +326,8 @@ mod tests {
     fn wrap_invalid_range_yields_a_noop_plan() {
         let plan = wrap_selection_with("abc", 2..9, "[", "]");
         assert_eq!(plan.replacement, "");
-        assert_eq!(plan.selection, 2..9);
+        assert_eq!(plan.selection, 2..3);
+        assert_eq!(plan.replaced, 2..2);
         assert_eq!(applied("abc", &plan), "abc");
     }
 
@@ -357,6 +359,22 @@ mod tests {
         assert_eq!(
             table_skeleton(0, 0),
             "#table(\n  columns: 1,\n  rows: 1,\n  [表头 1],\n)"
+        );
+    }
+
+    #[test]
+    fn skeleton_clamps_oversized_dimensions_before_allocating() {
+        let capped = table_skeleton(TABLE_DIMENSION_MAX, TABLE_DIMENSION_MAX);
+        assert_eq!(
+            table_skeleton(usize::MAX, usize::MAX),
+            capped,
+            "huge dimensions clamp to the shared ceiling instead of looping"
+        );
+        assert!(capped.contains(&format!("columns: {TABLE_DIMENSION_MAX}")));
+        assert!(capped.contains(&format!("rows: {TABLE_DIMENSION_MAX}")));
+        assert_eq!(
+            capped.matches("[ ]").count(),
+            (TABLE_DIMENSION_MAX - 1) * TABLE_DIMENSION_MAX
         );
     }
 
